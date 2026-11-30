@@ -1014,11 +1014,6 @@ function userQuote(sm: SessionManager, text: string) {
   return { text, timestamp: entry.timestamp, id: entry.id };
 }
 
-/** The timestamp of the user entry with this text, on or off the branch. */
-function userEntryTimestamp(sm: SessionManager, text: string): string {
-  return userEntry(sm, text).timestamp;
-}
-
 function userEntry(sm: SessionManager, text: string) {
   const entry = sm
     .getEntries()
