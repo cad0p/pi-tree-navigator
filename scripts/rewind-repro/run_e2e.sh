@@ -15,9 +15,9 @@
 #                   every call, navigate_tree included, is a nested call of a
 #                   codemode script; on: codemode next to the direct tools;
 #                   off: no codemode — see README.md, "Codemode")
-#                   [--readonly-bash]   (let bash calls that only read run, so
-#                   the run shows how the model searches its session file;
-#                   see recorder.ts readonlyBash)
+#                   [--readonly-bash]   (run every bash call in a read-only
+#                   bubblewrap sandbox, so the run shows how the model
+#                   searches its session file; see recorder.ts sandboxedBash)
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"

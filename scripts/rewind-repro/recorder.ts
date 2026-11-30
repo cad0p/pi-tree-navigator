@@ -18,62 +18,33 @@ import { appendFileSync } from "node:fs";
  * script can run them. They cannot touch the machine, but they can cost money.
  */
 /**
- * PI_REPRO_READONLY_BASH=1 (run_e2e.sh --readonly-bash, #147): let a bash
- * call run when every command in it only reads, so a run can measure how the
- * model searches its session file. Pipes, `&&`, `||` and `;` are allowed
- * between commands; any write redirection, command substitution, background
- * job or loop blocks the whole call. python3 runs only when its code names
- * none of the write or process calls below.
+ * PI_REPRO_READONLY_BASH=1 (run_e2e.sh --readonly-bash, #147): let every bash
+ * call run, inside a bubblewrap sandbox, so a run can measure how the model
+ * searches its session file. The whole filesystem is mounted read-only; /tmp
+ * and /run are private tmpfs, which hides the host's unix sockets (systemd,
+ * D-Bus, docker, gpg-agent, X11) that a read-only mount would still let a
+ * client connect to; every namespace is unshared (no network, no view of the
+ * host's processes). Writes fail with "Read-only file system" whatever
+ * the command is. No allowlist decides which commands may run: an allowlist
+ * of "read-only" commands both let writes through (`sed w`, `sort -o`, a
+ * heredoc piped to `sh`) and refused plain reads (a `jq` filter with `|`).
  */
-const READONLY_COMMANDS = new Set([
-  "grep",
-  "rg",
-  "jq",
-  "head",
-  "tail",
-  "wc",
-  "cut",
-  "sort",
-  "uniq",
-  "tr",
-  "cat",
-  "ls",
-  "echo",
-  "printf",
-  "date",
-  "cd",
-  "sed",
-  "python3",
-]);
-const PYTHON_DENY =
-  /\b(?:os|subprocess|shutil|socket|pathlib)\b|\.write|\bremove|\bunlink|\bexec\(|\beval\(|__import__|open\([^)]*,\s*["'][wax+]/;
+export const SANDBOX_PREFIX = [
+  "bwrap",
+  "--ro-bind / /",
+  "--dev /dev",
+  "--proc /proc",
+  "--tmpfs /tmp",
+  "--tmpfs /run",
+  "--unshare-all",
+  "--die-with-parent",
+  "--new-session",
+  "-- bash -c",
+].join(" ");
 
-export function readonlyBash(command: string): boolean {
-  // Drop the harmless redirections, then refuse anything that writes or
-  // runs something the parser below cannot see.
-  const cmd = command
-    .replace(/\s2>\s*\/dev\/null/g, " ")
-    .replace(/\s2>&1/g, " ");
-  // Substitution runs even inside an unquoted heredoc body: check it all.
-  if (/`|\$\(|<\(/.test(cmd)) return false;
-  if (/\bpython3\b/.test(cmd) && PYTHON_DENY.test(cmd)) return false;
-  // A heredoc body is python's code, not commands: the shell checks below
-  // look only at what comes before it.
-  const head = cmd.split(/<<-?\s*['"]?\w+['"]?/)[0];
-  if (/>|(^|[^&])&($|[^&])/.test(head)) return false;
-  if (/\b(?:for|while|until|do|done|xargs|tee|eval|exec)\b/.test(head)) {
-    return false;
-  }
-  if (/\bsed\b[^|;&]*\s-[a-zA-Z]*i/.test(head)) return false;
-  for (const segment of head.split(/\|\||&&|[|;\n]/)) {
-    const words = segment.trim().split(/\s+/);
-    while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
-      words.shift();
-    }
-    if (words.length === 0 || words[0] === "") continue;
-    if (!READONLY_COMMANDS.has(words[0])) return false;
-  }
-  return true;
+/** The command run by `bash -c` inside the sandbox, single-quoted. */
+export function sandboxedBash(command: string): string {
+  return `${SANDBOX_PREFIX} '${command.replace(/'/g, `'\\''`)}'`;
 }
 
 const ALLOWED = new Set([
@@ -129,9 +100,10 @@ export default function (pi: ExtensionAPI) {
     if (
       process.env.PI_REPRO_READONLY_BASH === "1" &&
       event.toolName === "bash" &&
-      typeof event.input?.command === "string" &&
-      readonlyBash(event.input.command)
+      typeof event.input?.command === "string"
     ) {
+      // The log above has the model's own command; this is what runs.
+      event.input.command = sandboxedBash(event.input.command);
       return;
     }
     if (
