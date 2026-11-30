@@ -49,7 +49,7 @@ directory, never in the repo.
 | `build_fixture.py` | `cut`: cut a session at a chosen line. `rewrite` (continuation-only diagnostics): replace the continuation prose, the branch-summary preamble, or append a summary section |
 | `dump_tail.py` | print the last landed rewind of a session: its numbers, the continuation entry, and the next assistant turn(s) with provider/model — the thing you score. Check the label it prints: if the run died before rewinding, the "last rewind" is an old one from the fixture |
 | `recorder.ts` | extension: logs every `tool_call` to `$PI_REPRO_LOG` and blocks everything but reads and `navigate_tree` (plus top-level `codemode` with `PI_REPRO_CODEMODE=1`), so a replay of a real session cannot touch the machine |
-| `run_e2e.sh` | the end-to-end runner: pinned provider, recorder, extension under test, codemode mode (`--codemode only` by default), rewind prompt |
+| `run_e2e.sh` | the end-to-end runner: pinned provider, recorder, extension under test, codemode mode (`--codemode only` by default), rewind prompt; `--provider-extension` can repeat, `--readonly-bash` lets read-only bash calls run (#147) |
 
 ## Procedure
 
@@ -195,3 +195,22 @@ of them — in a real session too. Run against the extension itself:
   latest message is just the rewind instruction, so the last real request is the demo". A count of collapsed
   user messages does not repair that; a second quote does.
 - Nothing classifies the messages. The two newest are quoted whatever they say.
+
+### Entry ids and the session file (2026-11-30, #147)
+
+The done message now gives each collapsed quote its entry id and names the session file. The question was whether a model, seeing a cut quote, reads the full message from the file or asks the user to repeat it, and how it searches a large file. Runs use `--request custom` (no user turn) and `--readonly-bash`, which lets bash calls that only read run (`grep`, `jq`, `head`, `sed -n`, python3 without write or process calls; see `readonlyBash` in `recorder.ts`), because a session-file search needs bash.
+
+Reference case: a pc-tenant session (438 MB) where Opus 5.5, after a hint-driven rewind, told the owner "the rewind cut off your last persona message … please send it again". The full message was entry `a5797868`.
+
+| fixture | model | version | read the file | asked to resend |
+|---|---|---|---|---|
+| cut right after the persona message | Opus 5.5 high | #147 | 1 / 2 | 0 / 2 |
+| same | Opus 5.5 high | main | 0 / 1 | 0 / 1 |
+| same | DeepSeek V4.1 Flash max (`mistral-9-dev2`) | #147 | 0 / 3 | 0 / 3 |
+| same | same | main | 0 / 2 | 0 / 2 |
+| cut at the real rewind (message 66 entries back) | same | #147 | 0 / 3 | 0 / 3 |
+| same | same | main | 0 / 2 | 0 / 2 |
+
+- The one read was a single python3 script that matched entry ids: 2.4 s on 438 MB, and the output was just the two messages. No run pulled large lines into context, so the copy carries no grep instructions.
+- When the message is fresh, the summary records its content and nothing is lost, so main does not fail either. DeepSeek did not reproduce the resend request even at the real rewind point. The copy is shown harmless (every run still started on Next Steps item 1), not shown to fix anything; that would take more Opus runs.
+- **Keep the run's session path neutral.** The history line prints the session path. A run whose path read `/data/tmp/rewind-repro-147/session-a-new-3.jsonl` made the model note in its thinking that this was "a rewind repro test".
