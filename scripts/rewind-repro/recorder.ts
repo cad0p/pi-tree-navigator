@@ -1,5 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, lstatSync } from "node:fs";
+import { dirname } from "node:path";
 
 /**
  * rewind-repro recorder: logs every tool call to $PI_REPRO_LOG and blocks the
@@ -20,31 +22,101 @@ import { appendFileSync } from "node:fs";
 /**
  * PI_REPRO_READONLY_BASH=1 (run_e2e.sh --readonly-bash, #147): let every bash
  * call run, inside a bubblewrap sandbox, so a run can measure how the model
- * searches its session file. The whole filesystem is mounted read-only; /tmp
- * and /run are private tmpfs, which hides the host's unix sockets (systemd,
- * D-Bus, docker, gpg-agent, X11) that a read-only mount would still let a
- * client connect to; every namespace is unshared (no network, no view of the
- * host's processes). Writes fail with "Read-only file system" whatever
- * the command is. No allowlist decides which commands may run: an allowlist
- * of "read-only" commands both let writes through (`sed w`, `sort -o`, a
- * heredoc piped to `sh`) and refused plain reads (a `jq` filter with `|`).
+ * searches its session file. No allowlist decides which commands may run: an
+ * allowlist of "read-only" commands both let writes through (`sed w`,
+ * `sort -o`, a heredoc piped to `sh`) and refused plain reads (a `jq` filter
+ * with `|`).
+ *
+ * - The whole filesystem is mounted read-only. /tmp and /run are private,
+ *   empty and writable, so a write fails with "Read-only file system"
+ *   everywhere else.
+ * - The directory of the run's session file is mounted back read-only, so the
+ *   file the done message names stays readable when the run lives under /tmp.
+ * - Every namespace is unshared: no network, abstract sockets included, and no
+ *   view of the host's processes.
+ * - A read-only mount still lets a client connect to a unix socket file. The
+ *   private /tmp and /run hide most of them (systemd, D-Bus, docker, X11);
+ *   every other socket listening when the call starts (`ss -xlH`: a browser's
+ *   SingletonSocket, a password manager's, a gpg-agent's) has /dev/null
+ *   mounted over it. A socket created after the call starts is not covered.
+ * - Reads are not restricted: the model can read any file the user can,
+ *   secrets included, and the environment is inherited. That is what the
+ *   `read` tool already allows; with no network, the transcript is the only
+ *   way out.
  */
-export const SANDBOX_PREFIX = [
+const SANDBOX_HEAD = [
   "bwrap",
   "--ro-bind / /",
   "--dev /dev",
   "--proc /proc",
   "--tmpfs /tmp",
   "--tmpfs /run",
+];
+const SANDBOX_TAIL = [
   "--unshare-all",
   "--die-with-parent",
   "--new-session",
   "-- bash -c",
-].join(" ");
+];
 
-/** The command run by `bash -c` inside the sandbox, single-quoted. */
-export function sandboxedBash(command: string): string {
-  return `${SANDBOX_PREFIX} '${command.replace(/'/g, `'\\''`)}'`;
+function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * `ss` also lists sockets whose path does not exist here (bound in another
+ * mount namespace, or already removed): bwrap cannot mount over those.
+ */
+function isSocketFile(path: string): boolean {
+  try {
+    return lstatSync(path).isSocket();
+  } catch {
+    return false;
+  }
+}
+
+/** Listening unix sockets outside the private /tmp and /run. */
+export function hostSocketPaths(): string[] {
+  let out = "";
+  try {
+    out = execFileSync("ss", ["-xlH"], { encoding: "utf8" });
+  } catch {
+    return [];
+  }
+  const paths = new Set<string>();
+  for (const line of out.split("\n")) {
+    const local = line.trim().split(/\s+/)[4];
+    if (
+      local?.startsWith("/") &&
+      !/^\/(?:tmp|run)(?:\/|$)/.test(local) &&
+      isSocketFile(local)
+    ) {
+      paths.add(local);
+    }
+  }
+  return [...paths];
+}
+
+/**
+ * The command run by `bash -c` inside the sandbox, single-quoted.
+ * `keep`: directories mounted back read-only over the private /tmp and /run.
+ * `mask`: socket paths that get /dev/null mounted over them.
+ */
+export function sandboxedBash(
+  command: string,
+  opts: { keep?: readonly string[]; mask?: readonly string[] } = {},
+): string {
+  return [
+    ...SANDBOX_HEAD,
+    ...(opts.keep ?? []).map(
+      (dir) => `--ro-bind-try ${shellQuote(dir)} ${shellQuote(dir)}`,
+    ),
+    ...(opts.mask ?? []).map(
+      (socket) => `--ro-bind-try /dev/null ${shellQuote(socket)}`,
+    ),
+    ...SANDBOX_TAIL,
+    shellQuote(command),
+  ].join(" ");
 }
 
 const ALLOWED = new Set([
@@ -80,7 +152,7 @@ export default function (pi: ExtensionAPI) {
     });
     return { action: "handled" };
   });
-  pi.on("tool_call", (event: any) => {
+  pi.on("tool_call", (event: any, ctx: any) => {
     const parent =
       typeof event.parentToolCallId === "string" &&
       event.parentToolCallId.length > 0
@@ -103,7 +175,11 @@ export default function (pi: ExtensionAPI) {
       typeof event.input?.command === "string"
     ) {
       // The log above has the model's own command; this is what runs.
-      event.input.command = sandboxedBash(event.input.command);
+      const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+      event.input.command = sandboxedBash(event.input.command, {
+        keep: typeof sessionFile === "string" ? [dirname(sessionFile)] : [],
+        mask: hostSocketPaths(),
+      });
       return;
     }
     if (
