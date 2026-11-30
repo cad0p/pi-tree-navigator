@@ -1,7 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { execFileSync } from "node:child_process";
-import { appendFileSync, lstatSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, lstatSync, readFileSync } from "node:fs";
 
 /**
  * rewind-repro recorder: logs every tool call to $PI_REPRO_LOG and blocks the
@@ -27,18 +25,23 @@ import { dirname } from "node:path";
  * `sort -o`, a heredoc piped to `sh`) and refused plain reads (a `jq` filter
  * with `|`).
  *
- * - The whole filesystem is mounted read-only. /tmp and /run are private,
- *   empty and writable, so a write fails with "Read-only file system"
- *   everywhere else.
- * - The directory of the run's session file is mounted back read-only, so the
- *   file the done message names stays readable when the run lives under /tmp.
+ * - The whole filesystem is mounted read-only. /tmp, /run and /dev are the
+ *   sandbox's own and writable; a write anywhere else fails with "Read-only
+ *   file system".
+ * - The run's session file alone is mounted back, read-only, so the file the
+ *   done message names stays readable when it lives under /tmp. Only the file:
+ *   its directory may be /tmp itself.
  * - Every namespace is unshared: no network, abstract sockets included, and no
  *   view of the host's processes.
  * - A read-only mount still lets a client connect to a unix socket file. The
- *   private /tmp and /run hide most of them (systemd, D-Bus, docker, X11);
- *   every other socket listening when the call starts (`ss -xlH`: a browser's
- *   SingletonSocket, a password manager's, a gpg-agent's) has /dev/null
- *   mounted over it. A socket created after the call starts is not covered.
+ *   private /tmp and /run hide most of them (systemd, D-Bus, docker, X11).
+ *   Every other socket file bound on the host when the call starts (read from
+ *   /proc/net/unix: a browser's SingletonSocket, a password manager's, a
+ *   gpg-agent's) has /dev/null mounted over it. When /proc/net/unix cannot be
+ *   read, the call is blocked. Not covered: a socket created after the scan, a
+ *   hard link to a socket made on the host beforehand, a path with a newline.
+ *   A socket whose directory disappears between the scan and the mount makes
+ *   bwrap refuse the call ("Can't mkdir parents"): it fails closed.
  * - Reads are not restricted: the model can read any file the user can,
  *   secrets included, and the environment is inherited. That is what the
  *   `read` tool already allows; with no network, the transcript is the only
@@ -64,8 +67,8 @@ function shellQuote(text: string): string {
 }
 
 /**
- * `ss` also lists sockets whose path does not exist here (bound in another
- * mount namespace, or already removed): bwrap cannot mount over those.
+ * /proc/net/unix also lists sockets whose path does not exist here (bound in
+ * another mount namespace, or already removed): bwrap cannot mount over those.
  */
 function isSocketFile(path: string): boolean {
   try {
@@ -75,31 +78,40 @@ function isSocketFile(path: string): boolean {
   }
 }
 
-/** Listening unix sockets outside the private /tmp and /run. */
-export function hostSocketPaths(): string[] {
-  let out = "";
-  try {
-    out = execFileSync("ss", ["-xlH"], { encoding: "utf8" });
-  } catch {
-    return [];
-  }
+/**
+ * Socket files bound on the host outside the private /tmp and /run, from
+ * /proc/net/unix (the path is everything after the seventh column, spaces
+ * included). `undefined` when the table cannot be read.
+ */
+export function hostSocketPaths(
+  table: string | undefined = readProcNetUnix(),
+): string[] | undefined {
+  if (table === undefined) return undefined;
   const paths = new Set<string>();
-  for (const line of out.split("\n")) {
-    const local = line.trim().split(/\s+/)[4];
+  for (const line of table.split("\n").slice(1)) {
+    const path = line.match(/^(?:\S+\s+){7}(\/.*)$/)?.[1];
     if (
-      local?.startsWith("/") &&
-      !/^\/(?:tmp|run)(?:\/|$)/.test(local) &&
-      isSocketFile(local)
+      path &&
+      !/^\/(?:tmp|run)(?:\/|$)/.test(path) &&
+      isSocketFile(path)
     ) {
-      paths.add(local);
+      paths.add(path);
     }
   }
   return [...paths];
 }
 
+function readProcNetUnix(): string | undefined {
+  try {
+    return readFileSync("/proc/net/unix", "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The command run by `bash -c` inside the sandbox, single-quoted.
- * `keep`: directories mounted back read-only over the private /tmp and /run.
+ * `keep`: files mounted back read-only over the private /tmp and /run.
  * `mask`: socket paths that get /dev/null mounted over them.
  */
 export function sandboxedBash(
@@ -109,7 +121,7 @@ export function sandboxedBash(
   return [
     ...SANDBOX_HEAD,
     ...(opts.keep ?? []).map(
-      (dir) => `--ro-bind-try ${shellQuote(dir)} ${shellQuote(dir)}`,
+      (path) => `--ro-bind-try ${shellQuote(path)} ${shellQuote(path)}`,
     ),
     ...(opts.mask ?? []).map(
       (socket) => `--ro-bind-try /dev/null ${shellQuote(socket)}`,
@@ -175,10 +187,18 @@ export default function (pi: ExtensionAPI) {
       typeof event.input?.command === "string"
     ) {
       // The log above has the model's own command; this is what runs.
+      const mask = hostSocketPaths();
+      if (mask === undefined) {
+        return {
+          block: true,
+          reason:
+            "repro mode: /proc/net/unix could not be read, so the sandbox cannot hide the host's sockets. Nothing was run. Continue.",
+        };
+      }
       const sessionFile = ctx?.sessionManager?.getSessionFile?.();
       event.input.command = sandboxedBash(event.input.command, {
-        keep: typeof sessionFile === "string" ? [dirname(sessionFile)] : [],
-        mask: hostSocketPaths(),
+        keep: typeof sessionFile === "string" ? [sessionFile] : [],
+        mask,
       });
       return;
     }
