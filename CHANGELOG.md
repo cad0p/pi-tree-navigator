@@ -30,6 +30,7 @@ All notable changes to this project will be documented in this file.
 - *(rewind-hint)* A landed rewind re-arms the crossing (closes #137)
 - *(estimate)* Anchor estimates use the real count of a reply below the anchor (closes #138)
 - *(rewind)* Keep the anchor's whole turn so its calls keep their results (closes #97)
+- *(rewind)* The done message gives each quoted user message's entry id and names the session file (closes #147)
 
 ### ⚙️ Miscellaneous Tasks
 
