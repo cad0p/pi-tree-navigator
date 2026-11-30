@@ -1,5 +1,5 @@
+import { appendFileSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, lstatSync, readFileSync } from "node:fs";
 
 /**
  * rewind-repro recorder: logs every tool call to $PI_REPRO_LOG and blocks the
@@ -26,11 +26,13 @@ import { appendFileSync, lstatSync, readFileSync } from "node:fs";
  * with `|`).
  *
  * - The whole filesystem is mounted read-only. /tmp, /run and /dev are the
- *   sandbox's own and writable; a write anywhere else fails with "Read-only
- *   file system".
- * - The run's session file alone is mounted back, read-only, so the file the
- *   done message names stays readable when it lives under /tmp. Only the file:
- *   its directory may be /tmp itself.
+ *   sandbox's own and writable, and so are a few /proc/self files of the
+ *   sandbox's own processes (comm, oom_score_adj); a write anywhere else fails
+ *   with "Read-only file system".
+ * - When the run's session file is under /tmp or /run (as named, or with
+ *   symlinks resolved), that file alone is mounted back, read-only, so the
+ *   file the done message names stays readable. Only the file: its directory
+ *   may be /tmp itself.
  * - Every namespace is unshared: no network, abstract sockets included, and no
  *   view of the host's processes.
  * - A read-only mount still lets a client connect to a unix socket file. The
@@ -38,10 +40,11 @@ import { appendFileSync, lstatSync, readFileSync } from "node:fs";
  *   Every other socket file bound on the host when the call starts (read from
  *   /proc/net/unix: a browser's SingletonSocket, a password manager's, a
  *   gpg-agent's) has /dev/null mounted over it. When /proc/net/unix cannot be
- *   read, the call is blocked. Not covered: a socket created after the scan, a
- *   hard link to a socket made on the host beforehand, a path with a newline.
- *   A socket whose directory disappears between the scan and the mount makes
- *   bwrap refuse the call ("Can't mkdir parents"): it fails closed.
+ *   read or has an unexpected header, the call is blocked. Not covered: a
+ *   socket created after the scan, a hard link to a socket made on the host
+ *   beforehand, a path with a newline. A socket or its directory that
+ *   disappears between the scan and the mount makes bwrap refuse the call
+ *   ("Can't mkdir parents", "Can't create file"): it fails closed.
  * - Reads are not restricted: the model can read any file the user can,
  *   secrets included, and the environment is inherited. That is what the
  *   `read` tool already allows; with no network, the transcript is the only
@@ -78,23 +81,26 @@ function isSocketFile(path: string): boolean {
   }
 }
 
+const UNIX_TABLE_HEADER =
+  /^Num\s+RefCount\s+Protocol\s+Flags\s+Type\s+St\s+Inode\s+Path\s*$/;
+
 /**
  * Socket files bound on the host outside the private /tmp and /run, from
  * /proc/net/unix (the path is everything after the seventh column, spaces
- * included). `undefined` when the table cannot be read.
+ * included). `undefined` when the table cannot be read or its header is not
+ * the expected one.
  */
 export function hostSocketPaths(
   table: string | undefined = readProcNetUnix(),
 ): string[] | undefined {
   if (table === undefined) return undefined;
+  const lines = table.split("\n");
+  // Another column layout would mask nothing: treat it as unreadable.
+  if (!UNIX_TABLE_HEADER.test(lines[0] ?? "")) return undefined;
   const paths = new Set<string>();
-  for (const line of table.split("\n").slice(1)) {
+  for (const line of lines.slice(1)) {
     const path = line.match(/^(?:\S+\s+){7}(\/.*)$/)?.[1];
-    if (
-      path &&
-      !/^\/(?:tmp|run)(?:\/|$)/.test(path) &&
-      isSocketFile(path)
-    ) {
+    if (path && !/^\/(?:tmp|run)(?:\/|$)/.test(path) && isSocketFile(path)) {
       paths.add(path);
     }
   }
@@ -110,18 +116,48 @@ function readProcNetUnix(): string | undefined {
 }
 
 /**
+ * The session file mounts: `[source, destination]` pairs. The private /tmp
+ * and /run hide a session file there, so its real path (symlinks resolved) is
+ * mounted back when that is under them, and so is the path pi gave, when that
+ * is under them and differs (a symlink in /tmp). Anywhere else the read-only
+ * root already shows it, and mounting onto a symlink there would make bwrap
+ * refuse every call.
+ */
+export function hiddenSessionFile(sessionFile: unknown): [string, string][] {
+  if (typeof sessionFile !== "string") return [];
+  let real: string;
+  try {
+    real = realpathSync(sessionFile);
+  } catch {
+    return [];
+  }
+  const hidden = (path: string) => /^\/(?:tmp|run)\//.test(path);
+  const mounts: [string, string][] = [];
+  if (hidden(real)) mounts.push([real, real]);
+  if (sessionFile !== real && hidden(sessionFile)) {
+    mounts.push([real, sessionFile]);
+  }
+  return mounts;
+}
+
+/**
  * The command run by `bash -c` inside the sandbox, single-quoted.
- * `keep`: files mounted back read-only over the private /tmp and /run.
+ * `keep`: `[source, destination]` files mounted read-only over the private
+ * /tmp and /run.
  * `mask`: socket paths that get /dev/null mounted over them.
  */
 export function sandboxedBash(
   command: string,
-  opts: { keep?: readonly string[]; mask?: readonly string[] } = {},
+  opts: {
+    keep?: readonly (readonly [string, string])[];
+    mask?: readonly string[];
+  } = {},
 ): string {
   return [
     ...SANDBOX_HEAD,
     ...(opts.keep ?? []).map(
-      (path) => `--ro-bind-try ${shellQuote(path)} ${shellQuote(path)}`,
+      ([source, destination]) =>
+        `--ro-bind-try ${shellQuote(source)} ${shellQuote(destination)}`,
     ),
     ...(opts.mask ?? []).map(
       (socket) => `--ro-bind-try /dev/null ${shellQuote(socket)}`,
@@ -195,9 +231,8 @@ export default function (pi: ExtensionAPI) {
             "repro mode: /proc/net/unix could not be read, so the sandbox cannot hide the host's sockets. Nothing was run. Continue.",
         };
       }
-      const sessionFile = ctx?.sessionManager?.getSessionFile?.();
       event.input.command = sandboxedBash(event.input.command, {
-        keep: typeof sessionFile === "string" ? [sessionFile] : [],
+        keep: hiddenSessionFile(ctx?.sessionManager?.getSessionFile?.()),
         mask,
       });
       return;
