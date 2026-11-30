@@ -2177,6 +2177,11 @@ export interface RewindDoneUserMessage {
   text: string;
   /** The entry's ISO timestamp. */
   timestamp?: string;
+  /**
+   * The entry id (#147): the quote is cut, the full text is this entry in the
+   * session file.
+   */
+  id?: string;
 }
 
 /**
@@ -2199,6 +2204,11 @@ export interface RewindDoneFacts {
   nextStep?: string;
   /** Late messages re-appended after the branch_summary: new input. */
   lateCount?: number;
+  /**
+   * The session file (#147): the collapsed work is still there, every branch.
+   * Absent for a session that is not saved to a file.
+   */
+  sessionFile?: string;
 }
 
 function quoteSnippet(text: string, max: number): string {
@@ -2246,7 +2256,7 @@ function userMessageAt(
   const text = userMessageText(entries[index]);
   return text === undefined
     ? undefined
-    : { text, timestamp: entries[index].timestamp };
+    : { text, timestamp: entries[index].timestamp, id: entries[index].id };
 }
 
 /** The first list item under the summary's `## Next Steps`. */
@@ -2287,12 +2297,23 @@ export function collectRewindDoneFacts(
   };
 }
 
-function stamp(timestamp: string | undefined, chars: number): string {
-  if (!timestamp || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(timestamp)) {
-    return "";
+function stamp(
+  timestamp: string | undefined,
+  chars: number,
+  id?: string,
+): string {
+  const parts: string[] = [];
+  if (timestamp && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(timestamp)) {
+    const value = timestamp.slice(0, chars).replace("T", " ");
+    parts.push(chars > 10 ? `${value} UTC` : value);
   }
-  const value = timestamp.slice(0, chars).replace("T", " ");
-  return chars > 10 ? ` (${value} UTC)` : ` (${value})`;
+  if (id) parts.push(`entry ${id}`);
+  return parts.length > 0 ? ` (${parts.join(", ")})` : "";
+}
+
+/** Where the collapsed work can still be read (#147). */
+export function buildSessionHistoryLine(sessionFile: string): string {
+  return `The full session history, with your messages and the user's, is in ${sessionFile}.`;
 }
 
 export function buildRewindDoneText(
@@ -2310,10 +2331,14 @@ export function buildRewindDoneText(
   const step = facts.nextStep
     ? `Next Steps item 1: "${quoteSnippet(facts.nextStep, DONE_NEXT_STEP_QUOTE_CHARS)}"`
     : undefined;
+  const history = facts.sessionFile
+    ? buildSessionHistoryLine(facts.sessionFile)
+    : undefined;
   if (late > 0) {
     // The late messages are the newest user input: nothing is quoted as
     // "the latest user message", and the summary's work comes after them.
     parts.push(buildLateEntriesNote(late));
+    if (history) parts.push(history);
     parts.push(
       step
         ? `Then your next action is ${step}`
@@ -2325,21 +2350,30 @@ export function buildRewindDoneText(
     ? `"${quoteSnippet(facts.retained.text, DONE_RETAINED_QUOTE_CHARS)}"${stamp(facts.retained.timestamp, 10)}`
     : undefined;
   const quote = (message: RewindDoneUserMessage) =>
-    `"${quoteSnippet(message.text, DONE_LATEST_QUOTE_CHARS)}"${stamp(message.timestamp, 16)}`;
+    `"${quoteSnippet(message.text, DONE_LATEST_QUOTE_CHARS)}"${stamp(message.timestamp, 16, message.id)}`;
   const older = retained
     ? ` ${retained} is older; it is not a new request.`
     : "";
+  // The history line sits right under the quotes it completes (#147).
+  const withHistory = (text: string) =>
+    history ? `${text}\n${history}` : text;
   if (facts.latest) {
     parts.push(
-      (facts.previous
-        ? `The latest user messages are ${quote(facts.previous)} and ${quote(facts.latest)}, inside the collapsed work.`
-        : `The latest user message is ${quote(facts.latest)}, inside the collapsed work.`) +
-        older,
+      withHistory(
+        (facts.previous
+          ? `The latest user messages are ${quote(facts.previous)} and ${quote(facts.latest)}, inside the collapsed work.`
+          : `The latest user message is ${quote(facts.latest)}, inside the collapsed work.`) +
+          older,
+      ),
     );
   } else if (retained) {
     parts.push(
-      `The user message ${retained} predates this branch_summary; it is not a new request.`,
+      withHistory(
+        `The user message ${retained} predates this branch_summary; it is not a new request.`,
+      ),
     );
+  } else if (history) {
+    parts.push(history);
   }
   parts.push(
     step
@@ -3091,12 +3125,15 @@ export function createNavigateTreeExtension(
     // What the continuation quotes (#135). Guarded: the branch has landed.
     let doneFacts: RewindDoneFacts = {};
     try {
-      doneFacts = collectRewindDoneFacts(
-        entries,
-        sm.getBranch(branchPoint),
-        pending.rewindEntryId,
-        summaryText,
-      );
+      doneFacts = {
+        ...collectRewindDoneFacts(
+          entries,
+          sm.getBranch(branchPoint),
+          pending.rewindEntryId,
+          summaryText,
+        ),
+        sessionFile: sm.getSessionFile(),
+      };
     } catch {
       doneFacts = {};
     }

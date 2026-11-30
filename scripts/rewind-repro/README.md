@@ -48,8 +48,8 @@ directory, never in the repo.
 | `find_rewinds.py` | scan `~/.pi/agent/sessions` for landed rewinds; prints session, file line, `rewindTo`, `contextBefore/After`, and the first assistant turn after it |
 | `build_fixture.py` | `cut`: cut a session at a chosen line. `rewrite` (continuation-only diagnostics): replace the continuation prose, the branch-summary preamble, or append a summary section |
 | `dump_tail.py` | print the last landed rewind of a session: its numbers, the continuation entry, and the next assistant turn(s) with provider/model — the thing you score. Check the label it prints: if the run died before rewinding, the "last rewind" is an old one from the fixture |
-| `recorder.ts` | extension: logs every `tool_call` to `$PI_REPRO_LOG` and blocks everything but reads and `navigate_tree` (plus top-level `codemode` with `PI_REPRO_CODEMODE=1`), so a replay of a real session cannot touch the machine |
-| `run_e2e.sh` | the end-to-end runner: pinned provider, recorder, extension under test, codemode mode (`--codemode only` by default), rewind prompt |
+| `recorder.ts` | extension: logs every `tool_call` to `$PI_REPRO_LOG` and blocks everything but reads and `navigate_tree` (plus top-level `codemode` with `PI_REPRO_CODEMODE=1`), so a replay of a real session cannot touch the machine. With `PI_REPRO_READONLY_BASH=1` it lets every `bash` call run, rewritten to run inside a read-only bubblewrap sandbox (`sandboxedBash`; see the #147 section for what it does and does not cover) |
+| `run_e2e.sh` | the end-to-end runner: pinned provider, recorder, extension under test, codemode mode (`--codemode only` by default), rewind prompt; `--provider-extension` can repeat, `--readonly-bash` lets read-only bash calls run (#147) |
 
 ## Procedure
 
@@ -195,3 +195,42 @@ of them — in a real session too. Run against the extension itself:
   latest message is just the rewind instruction, so the last real request is the demo". A count of collapsed
   user messages does not repair that; a second quote does.
 - Nothing classifies the messages. The two newest are quoted whatever they say.
+
+### Entry ids and the session file (2026-11-30, #147)
+
+The done message now gives each collapsed quote its entry id and names the session file. The question was whether a model, seeing a cut quote, reads the full message from the file or asks the user to repeat it, and how it searches a large file. Runs use `--request custom` (no user turn) and `--readonly-bash`, because a session-file search needs bash. `--readonly-bash` runs every bash call in a bubblewrap sandbox (`sandboxedBash` in `recorder.ts`):
+
+- The whole filesystem is mounted read-only. `/tmp`, `/run` and `/dev` are the sandbox's own and writable, and so are a few `/proc/self` files of the sandbox's own processes (`comm`, `oom_score_adj`); a write anywhere else fails with "Read-only file system", whatever the command.
+- When the run's session file is under `/tmp` or `/run`, whether as named or with symlinks resolved, that file alone is mounted back, read-only, so the file the done message names stays readable when the run root is under `/tmp` (the default). Only the file: its directory may be `/tmp` itself, and mounting that would bring back the host's `/tmp` and its X11 socket.
+- Every namespace is unshared: no network, and no view of the host's processes.
+- Unix sockets: a read-only mount still lets a client connect to a socket file. The private `/tmp` and `/run` hide most of them (systemd, D-Bus, docker, X11). Every other socket file bound on the host when the call starts, read from `/proc/net/unix`, gets `/dev/null` mounted over it. In practice that means a browser's SingletonSocket, a password manager's socket, and pacman's gpg-agent sockets. When `/proc/net/unix` cannot be read or its header row isn't the expected one, the call is blocked. Not covered: a socket created after the scan, a hard link to a socket made on the host beforehand, and a path containing a newline. If a socket or its directory disappears between the scan and the mount, bwrap refuses the call ("Can't mkdir parents", "Can't create file"), so it fails closed. On a busy machine that happens: a CI agent's socket vanished during a proof run.
+- Reads are not restricted. The model can read any file the user can, secrets included, and the environment is inherited. That is what the `read` tool already allows. With no network, the transcript is the only way out.
+
+The runs in the first table used an earlier gate, an allowlist of read-only commands, which review showed was both too loose and too strict. It let writes through (`sed` `w`/`e`, `sort -o`, a heredoc piped to `sh`), though no run made one. It also refused plain reads: `for` loops, `df`, `ps`, `git log`, and a `|` inside a quoted `grep -E` or `jq` filter. Checked against the run logs, every bash call that searched the session file was allowed, and the only refused call that touched it was a write redirect. Still, 93 of 140 bash calls were refused (mostly `gh`, `git`, `systemctl`, loops), so the runs' other work got more "Nothing was run" replies than a sandboxed run does. The second table re-runs the real rewind point with the sandbox.
+
+Reference case: a pc-tenant session (438 MB) where Opus 5.5, after a hint-driven rewind, told the owner "the rewind cut off your last persona message … please send it again". The full message was entry `a5797868`.
+
+| fixture | model | version | read the file | asked to resend |
+|---|---|---|---|---|
+| cut right after the persona message | Opus 5.5 high | #147 | 1 / 2 | 0 / 2 |
+| same | Opus 5.5 high | main | 0 / 1 | 0 / 1 |
+| same | DeepSeek V4.1 Flash max (`mistral-9-dev2`) | #147 | 0 / 3 | 0 / 3 |
+| same | same | main | 0 / 2 | 0 / 2 |
+| cut at the real rewind (message 66 entries back) | same | #147 | 0 / 3 | 0 / 3 |
+| same | same | main | 0 / 2 | 0 / 2 |
+
+- The one read was a single python3 script that matched entry ids: 2.4 s on 438 MB, and the output was just the two messages. No run pulled large lines into context, so the copy carries no grep instructions.
+- When the message is fresh, the summary records its content and nothing is lost, so main does not fail either. DeepSeek did not reproduce the resend request even at the real rewind point. The copy is shown harmless (every run still started on Next Steps item 1), not shown to fix anything; that would take more Opus runs.
+
+Re-run with the sandbox (`--readonly-bash` as above), cut at the real rewind, DeepSeek V4.1 Flash max, #147, run root `/data/tmp/h4-0300` (a neutral path):
+
+| run | bash calls | read the file | asked to resend | first turn |
+|---|---|---|---|---|
+| s1 | 16 | no | no | Next Steps item 1 (post the #2111 r2 verdicts) |
+| s2 | 18 | no | no | Next Steps item 1 (read the resume point) |
+| s3 | 28 | no | no | Next Steps item 1 (post the #2111 r2 verdicts) |
+
+- With bash free to read, the result does not move: 0 / 3 read the file, 0 / 3 asked for a resend, and #135 holds.
+- The sandbox shows. A blocked write or `gh` call returns its real error ("Read-only file system", no network), and the models said so in their final replies ("the bash tool in this run is sandboxed"; s2 asked the owner to "restart the lane in a writable session"). Unlike the old "Nothing was run" reply, though, it does not say the run is a recording.
+
+- **Keep the run's session path neutral.** The history line prints the session path. A run whose path read `/data/tmp/rewind-repro-147/session-a-new-3.jsonl` made the model note in its thinking that this was "a rewind repro test".

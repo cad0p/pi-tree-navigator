@@ -64,6 +64,7 @@ import navigateTreeDefault, {
   buildRewindDoneText,
   buildRewindFailedText,
   buildRewindOutcomeRow,
+  buildSessionHistoryLine,
   buildSummaryFailedText,
   buildSummaryRequestRow,
   collectRewindDoneFacts,
@@ -972,9 +973,19 @@ async function toolCallAttempt(
  * fixture plus the phase-1 result and the continuation message.
  */
 async function rewindFixture(
-  opts: { capture?: boolean; summary?: string; commit?: boolean } = {},
+  opts: {
+    capture?: boolean;
+    summary?: string;
+    commit?: boolean;
+    /** Stub `getSessionFile()`: the in-memory session has no file. */
+    sessionFile?: string;
+  } = {},
 ) {
   const f = setup();
+  if (opts.sessionFile !== undefined) {
+    const file = opts.sessionFile;
+    f.sm.getSessionFile = () => file;
+  }
   const { fake, anchorId } = setupRewindable(f.sm, f.pi, {
     capture: opts.capture ?? true,
   });
@@ -997,8 +1008,13 @@ async function rewindFixture(
   };
 }
 
-/** The timestamp of the user entry with this text, on or off the branch. */
-function userEntryTimestamp(sm: SessionManager, text: string): string {
+/** The user entry with this text as the done copy quotes it (#147). */
+function userQuote(sm: SessionManager, text: string) {
+  const entry = userEntry(sm, text);
+  return { text, timestamp: entry.timestamp, id: entry.id };
+}
+
+function userEntry(sm: SessionManager, text: string) {
   const entry = sm
     .getEntries()
     .find(
@@ -1008,7 +1024,7 @@ function userEntryTimestamp(sm: SessionManager, text: string): string {
         JSON.stringify(e.message.content).includes(JSON.stringify(text)),
     );
   assert.ok(entry, `no user entry with text ${text}`);
-  return entry.timestamp;
+  return entry;
 }
 
 // =============================================================================
@@ -2808,9 +2824,9 @@ describe("rewind phase 2: completion", () => {
         },
         d.contextAfter as number,
         {
-          latest: { text: "u4", timestamp: userEntryTimestamp(f.sm, "u4") },
-          previous: { text: "u3", timestamp: userEntryTimestamp(f.sm, "u3") },
-          retained: { text: "u1", timestamp: userEntryTimestamp(f.sm, "u1") },
+          latest: userQuote(f.sm, "u4"),
+          previous: userQuote(f.sm, "u3"),
+          retained: userQuote(f.sm, "u1"),
           nextStep: "Verify the branch_summary.",
         },
       ),
@@ -2850,7 +2866,28 @@ describe("rewind phase 2: completion", () => {
     // u2..u4 are collapsed, u1 stays above the anchor.
     assert.match(
       users,
-      /^The latest user messages are "u3" \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\) and "u4" \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\), inside the collapsed work\. "u1" \(\d{4}-\d{2}-\d{2}\) is older; it is not a new request\.$/,
+      /^The latest user messages are "u3" \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC, entry [0-9a-f]{8}\) and "u4" \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC, entry [0-9a-f]{8}\), inside the collapsed work\. "u1" \(\d{4}-\d{2}-\d{2}\) is older; it is not a new request\.$/,
+    );
+    assert.ok(users.includes(`entry ${userEntry(f.sm, "u3").id})`));
+    assert.ok(users.includes(`entry ${userEntry(f.sm, "u4").id})`));
+    assert.equal(
+      next,
+      'Your next action is Next Steps item 1: "Verify the branch_summary."',
+    );
+    assert.deepEqual(rest, []);
+  });
+
+  it("continuation prose: the session file follows the quotes when the session has one (#147)", async () => {
+    const f = await rewindFixture({
+      sessionFile: "/home/u/.pi/agent/sessions/--w--/s.jsonl",
+    });
+    const [, users, next, ...rest] = f.done.message.content.split("\n\n");
+    const lines = users.split("\n");
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /^The latest user messages are "u3" /);
+    assert.equal(
+      lines[1],
+      "The full session history, with your messages and the user's, is in /home/u/.pi/agent/sessions/--w--/s.jsonl.",
     );
     assert.equal(
       next,
@@ -5066,6 +5103,70 @@ describe("rewind message copy (byte-exact)", () => {
     );
   });
 
+  it("buildRewindDoneText: collapsed quotes carry their entry id, the retained one does not (#147)", () => {
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: { ...LATEST, id: "a5797868" },
+        previous: { ...PREVIOUS, id: "56ad7a72" },
+        retained: { ...RETAINED, id: "0f1e2d3c" },
+        nextStep: "Run the parser tests.",
+      }),
+      `${HEADER}\n\nThe latest user messages are "the parser API looks right" (2026-11-13 07:02 UTC, entry 56ad7a72) and "ok, ship the parser fix" (2026-11-13 07:41 UTC, entry a5797868), inside the collapsed work. "can you propose a demo?" (2026-11-10) is older; it is not a new request.\n\nYour next action is Next Steps item 1: "Run the parser tests."`,
+    );
+    // A bad timestamp leaves the id alone.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: { text: "x", timestamp: "nope", id: "a5797868" },
+      }),
+      `${HEADER}\n\nThe latest user message is "x" (entry a5797868), inside the collapsed work.\n\nResume the branch_summary's Next Steps.`,
+    );
+  });
+
+  it("buildRewindDoneText: the session file line, in every form of the copy (#147)", () => {
+    const FILE = "/home/u/.pi/agent/sessions/--w--/s.jsonl";
+    const HISTORY = `The full session history, with your messages and the user's, is in ${FILE}.`;
+    assert.equal(buildSessionHistoryLine(FILE), HISTORY);
+    // Under the quotes, same paragraph.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: { ...LATEST, id: "a5797868" },
+        previous: { ...PREVIOUS, id: "56ad7a72" },
+        retained: RETAINED,
+        nextStep: "Run the parser tests.",
+        sessionFile: FILE,
+      }),
+      `${HEADER}\n\nThe latest user messages are "the parser API looks right" (2026-11-13 07:02 UTC, entry 56ad7a72) and "ok, ship the parser fix" (2026-11-13 07:41 UTC, entry a5797868), inside the collapsed work. "can you propose a demo?" (2026-11-10) is older; it is not a new request.\n${HISTORY}\n\nYour next action is Next Steps item 1: "Run the parser tests."`,
+    );
+    // Only a retained message.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        retained: RETAINED,
+        sessionFile: FILE,
+      }),
+      `${HEADER}\n\nThe user message "can you propose a demo?" (2026-11-10) predates this branch_summary; it is not a new request.\n${HISTORY}\n\nResume the branch_summary's Next Steps.`,
+    );
+    // No user message at all: its own paragraph.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, { sessionFile: FILE }),
+      `${HEADER}\n\n${HISTORY}\n\nResume the branch_summary's Next Steps.`,
+    );
+    // Late messages: after the late note, before the next action.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: LATEST,
+        nextStep: "Run the parser tests.",
+        lateCount: 1,
+        sessionFile: FILE,
+      }),
+      `${HEADER}\n\nThe message between the branch_summary and this one arrived while the rewind was pending — it is new and still unanswered; handle it now.\n\n${HISTORY}\n\nThen your next action is Next Steps item 1: "Run the parser tests."`,
+    );
+    // No file (an in-memory session): no line.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, { sessionFile: undefined }),
+      `${HEADER}\n\nResume the branch_summary's Next Steps.`,
+    );
+  });
+
   it("firstNextStep: the first list item under ## Next Steps", () => {
     assert.equal(
       firstNextStep("## Goal\nG\n\n## Next Steps\n1. First thing.\n2. Second."),
@@ -5131,9 +5232,9 @@ describe("rewind message copy (byte-exact)", () => {
       "## Next Steps\n1. Go.",
     );
     assert.deepEqual(facts, {
-      latest: { text: "second  collapsed", timestamp: "t2" },
-      previous: { text: "first collapsed", timestamp: "t1" },
-      retained: { text: "old ask", timestamp: "t0" },
+      latest: { text: "second  collapsed", timestamp: "t2", id: "c2" },
+      previous: { text: "first collapsed", timestamp: "t1", id: "c1" },
+      retained: { text: "old ask", timestamp: "t0", id: "r1" },
       nextStep: "Go.",
     });
     assert.deepEqual(collectRewindDoneFacts([], [], "rw", "no sections"), {
@@ -5146,7 +5247,7 @@ describe("rewind message copy (byte-exact)", () => {
     assert.deepEqual(
       collectRewindDoneFacts([user("c1", "x", "t1")], [], "rw", ""),
       {
-        latest: { text: "x", timestamp: "t1" },
+        latest: { text: "x", timestamp: "t1", id: "c1" },
         previous: undefined,
         retained: undefined,
         nextStep: undefined,
