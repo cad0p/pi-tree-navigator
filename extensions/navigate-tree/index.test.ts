@@ -3810,6 +3810,275 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
     assertNotBranched(f.sm);
   });
 
+  it("an entry that takes the leaf after the call keeps the rewind turn a rewind turn (#149)", async () => {
+    // pi-subagents books a background agent's spend mid-turn with
+    // `pi.appendUsage`, so the leaf at execute time is a usage entry, not the
+    // assistant that streamed the rewind call. Reading the leaf as
+    // `rewindEntryId` made the rewind's own `turn_end` (which reports the
+    // message entry id) read as a summary attempt whose instruction never
+    // came — and its ending hid the assistant while rewriting its result.
+    const f = setup();
+    const { anchorId } = setupRewindable(f.sm, f.pi, { capture: true });
+    const call = appendToolCallAssistant(f.sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    f.sm.appendUsage(
+      "subagent",
+      "mistral",
+      "deepseek-v4-1-flash",
+      usageOf(1_000),
+      "agent-1",
+    );
+    const result = await f.tool.execute(
+      "tc-rewind",
+      REWIND_ARGS,
+      undefined,
+      undefined,
+      f.ctx,
+    );
+    appendToolResult(
+      f.sm,
+      "tc-rewind",
+      TOOL_NAME,
+      result.content[0].text,
+      result.details,
+    );
+    const boundary = await fireTurnEndAll(f.pi, f.ctx, call.message, {
+      commit: true,
+    });
+    assert.equal(outcomeEntries(f.sm).length, 0, "no ending");
+    assert.equal(boundary.continue, true, "the summary is asked for");
+    assert.ok(
+      boundary.entries.some(
+        (d) => d.customType === SUMMARY_REQUEST_CUSTOM_TYPE,
+      ),
+      "the instruction is delivered",
+    );
+    assertNotBranched(f.sm);
+    assert.ok(!hiddenIds(f.sm).has(call.id), "the rewind turn stays visible");
+    // The pending rewind is keyed on the assistant, not on the usage entry:
+    // the summary turn lands the branch and the continuation, which is only
+    // possible when the instruction really went out on this turn.
+    const attempt = await summaryTurn(f);
+    assert.equal(
+      rewindMessages(f.pi)[0].message.details.status,
+      "done",
+      "the summary turn completes the rewind",
+    );
+    assert.notEqual(attempt.entryId, undefined);
+    const summary = f.sm
+      .getEntries()
+      .find((entry) => entry.type === "branch_summary");
+    assert.ok(summary, "the branch_summary landed");
+    assert.ok(
+      f.sm.getBranch().some((e) => e.id === anchorId),
+      "the anchor's turn is kept",
+    );
+    // A late entry that took the leaf is new input, not collapsed work: it
+    // must reach the new branch (#149 — collectLateEntries now starts at the
+    // assistant, so it covers what landed before the tool ran).
+    const g = setup();
+    setupRewindable(g.sm, g.pi, { capture: true });
+    const call2 = appendToolCallAssistant(g.sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    g.sm.appendCustomMessageEntry("agent-result", "subagent B finished", true);
+    const result2 = await g.tool.execute(
+      "tc-rewind",
+      REWIND_ARGS,
+      undefined,
+      undefined,
+      g.ctx,
+    );
+    appendToolResult(
+      g.sm,
+      "tc-rewind",
+      TOOL_NAME,
+      result2.content[0].text,
+      result2.details,
+    );
+    await fireTurnEndAll(g.pi, g.ctx, call2.message, { commit: true });
+    assert.equal(outcomeEntries(g.sm).length, 0, "no ending");
+    await summaryTurn(g);
+    assert.equal(
+      rewindMessages(g.pi)[0].message.details.status,
+      "done",
+      "the custom message did not break the rewind turn",
+    );
+    assert.ok(
+      g.sm
+        .getBranch()
+        .some(
+          (entry) =>
+            entry.type === "custom_message" &&
+            entry.customType === "agent-result",
+        ),
+      "the late custom message rides onto the rewound branch",
+    );
+  });
+
+  it("planEnding never hides the assistant whose tool result it rewrites (#149)", () => {
+    // The invariant behind the poisoned session: a rewritten tool_result
+    // needs its tool_use in the same visible context, or the provider rejects
+    // every later request. The live shape is the #149 one — the recorded
+    // `rewindEntryId` is a usage entry, the ending's extraHidden lists the
+    // assistant and its result — so the positional owner is the only thing
+    // that names the assistant here.
+    const sm = SessionManager.inMemory("/tmp");
+    const call = appendToolCallAssistant(sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    const usageId = sm.appendUsage(
+      "subagent",
+      "mistral",
+      "deepseek-v4-1-flash",
+      usageOf(1_000),
+      "agent-1",
+    ).id;
+    const resultId = appendToolResult(sm, "tc-rewind", TOOL_NAME, "accepted");
+    const plan = __testHooks.planEnding(
+      sm,
+      {
+        toolCallId: "tc-rewind",
+        rewindEntryId: usageId,
+        rewindTo: "start",
+        newLabel: "milestone",
+        hiddenEntryIds: [],
+      },
+      "failed",
+      "the summary request could not be delivered",
+      "Summarization failed: the summary request could not be delivered. Nothing was collapsed. Try again.",
+      [call.id, resultId],
+    );
+    assert.deepEqual(
+      plan.edits.map((edit) => edit.targetId),
+      [resultId],
+      "the call keeps its tool_use; only the result is rewritten",
+    );
+    assert.deepEqual(plan.data.hiddenIds, []);
+    // Applied, the projection has the tool_use before its rewritten result.
+    for (const edit of plan.edits) {
+      sm.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    const messages = sm.buildSessionContext().messages;
+    const at = messages.findIndex(
+      (m) =>
+        m.role === "toolResult" &&
+        (m as { toolCallId?: string }).toolCallId === "tc-rewind",
+    );
+    assert.ok(at > 0);
+    const previous = messages[at - 1];
+    assert.equal(previous.role, "assistant");
+    assert.ok(
+      (previous.content as Array<{ type: string; id?: string }>).some(
+        (b) => b.type === "toolCall" && b.id === "tc-rewind",
+      ),
+      "the rewritten result keeps its tool_use",
+    );
+  });
+
+  it("rewindAssistantEntryId walks past results and bookkeeping entries (#149)", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const call = appendToolCallAssistant(sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    // The leaf when the rewind ran: a sibling's result, then a usage entry.
+    appendToolResult(sm, "tc-sibling", "read", "got it");
+    sm.appendUsage(
+      "subagent",
+      "mistral",
+      "deepseek-v4-1-flash",
+      usageOf(9),
+      "a",
+    );
+    assert.equal(
+      __testHooks.rewindAssistantEntryId(
+        sm,
+        sm.getLeafId() as string,
+        "tc-rewind",
+      ),
+      call.id,
+      "the assistant that carries the call, not the leaf",
+    );
+    // Never past an assistant: an older turn can reuse the id.
+    appendToolCallAssistant(sm, [{ id: "tc-other", name: "read" }]);
+    assert.equal(
+      __testHooks.rewindAssistantEntryId(
+        sm,
+        sm.getLeafId() as string,
+        "tc-rewind",
+      ),
+      sm.getLeafId(),
+      "fall open to the leaf when the nearest assistant lacks the call",
+    );
+  });
+
+  it("planEnding keeps the result hidden when an earlier edit already hid its owner (#149)", () => {
+    // The overflow path hides the rewind's own turn when it is squeezed, so
+    // the owner can already be hidden when the ending plans its rewrite.
+    // Dropping our hide cannot undo it (the last edit wins) and resurrecting
+    // content another edit removed is not this ending's call: what poisons a
+    // session is a *visible* result under a hidden tool_use, so the result
+    // stays hidden. pi-ai fills in a "No result provided" for the harmless
+    // direction.
+    const planFor = (hideResult: boolean) => {
+      const sm = SessionManager.inMemory("/tmp");
+      const call = appendToolCallAssistant(sm, [
+        { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+      ]);
+      const resultId = appendToolResult(sm, "tc-rewind", TOOL_NAME, "ok");
+      sm.appendContextEdit(call.id, null);
+      if (hideResult) sm.appendContextEdit(resultId, null);
+      const plan = __testHooks.planEnding(
+        sm,
+        {
+          toolCallId: "tc-rewind",
+          rewindEntryId: call.id,
+          rewindTo: "start",
+          newLabel: "milestone",
+          hiddenEntryIds: [call.id],
+        },
+        "failed",
+        "the turn was squeezed",
+        "Summarization failed: the turn was squeezed. Nothing was collapsed. Try again.",
+      );
+      return { sm, call, resultId, plan };
+    };
+    // Both already hidden: nothing to do, and nothing re-exposed.
+    const both = planFor(true);
+    assert.deepEqual(both.plan.edits, [], "no rewrite under a hidden owner");
+    // Owner hidden, result visible: the result is hidden instead of rewritten.
+    const only = planFor(false);
+    assert.deepEqual(
+      only.plan.edits.map((edit) => edit.targetId),
+      [only.resultId],
+      "the result is hidden, not rewritten",
+    );
+    assert.equal(only.plan.edits[0]?.replacement, null);
+    for (const edit of only.plan.edits) {
+      only.sm.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    const messages = only.sm.buildSessionContext().messages;
+    assert.equal(
+      messages.some(
+        (m) =>
+          m.role === "toolResult" &&
+          (m as { toolCallId?: string }).toolCallId === "tc-rewind",
+      ),
+      false,
+      "no orphan result in the projection",
+    );
+    assert.equal(
+      messages.some(
+        (m) =>
+          m.role === "assistant" &&
+          JSON.stringify(m.content).includes("tc-rewind"),
+      ),
+      false,
+      "the hidden owner stays hidden",
+    );
+  });
+
   it("ends when the rewind call is no longer on the active branch", async () => {
     const f = await pending();
     const a4 = f.sm

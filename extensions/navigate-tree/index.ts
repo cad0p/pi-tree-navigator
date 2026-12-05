@@ -57,6 +57,7 @@ import {
   buildSessionContext,
   buildSessionProjection,
   CONFIG_DIR_NAME,
+  type ContextEditEntryDraft,
   collectEntriesForBranchSummary,
   convertToLlm,
   type ExtensionAPI,
@@ -1929,6 +1930,98 @@ function findInFlightAssistantToolCalls(
 }
 
 /**
+ * The assistant entry that issued a rewind, resolved from the leaf (#149).
+ * The leaf at execute time is NOT reliably that assistant: any entry another
+ * extension appends between the assistant message and the tool run takes the
+ * leaf over — pi-subagents books a background agent's spend mid-turn with
+ * `pi.appendUsage`, a provider switch appends a `model_change`, a steer a
+ * `custom_message`. Recording the leaf as `rewindEntryId` then makes the
+ * rewind's own `turn_end` (which reports the *message* entry id) look like a
+ * summary attempt whose instruction never came, and its ending hides the
+ * assistant while rewriting its result into an orphan `tool_result` that
+ * every later request 400s on. Walk up from the leaf to the nearest assistant
+ * that carries `toolCallId`; fail open to `leafId`.
+ */
+function rewindAssistantEntryId(
+  sm: Pick<SessionManager, "getEntry">,
+  leafId: string,
+  toolCallId: string,
+): string {
+  const seen = new Set<string>();
+  let id: string | null = leafId;
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    let entry: SessionEntry | undefined;
+    try {
+      entry = sm.getEntry(id);
+    } catch {
+      return leafId;
+    }
+    if (!entry) return leafId;
+    if (entry.type === "message") {
+      const message = entry.message as { role?: unknown; content?: unknown };
+      if (message.role === "assistant") {
+        return Array.isArray(message.content) &&
+          (message.content as unknown[]).some(
+            (block) =>
+              !!block &&
+              typeof block === "object" &&
+              (block as { type?: unknown }).type === "toolCall" &&
+              (block as { id?: unknown }).id === toolCallId,
+          )
+          ? entry.id
+          : leafId;
+      }
+      // Tool results and user messages sit between the call and later runs
+      // (a batch's earlier results, a steer); they do not own a tool_use.
+      // Never walk past an assistant: an older turn may have reused the id.
+    }
+    id = entry.parentId;
+  }
+  return leafId;
+}
+
+/**
+ * The assistant entry on `branch` whose `tool_use` a tool result answers
+ * (#149), or `undefined`. A tool_result must keep the assistant that issued
+ * its call in the same visible context: hiding one without the other is an
+ * orphan the provider rejects.
+ */
+function toolCallOwnerEntryId(
+  branch: readonly SessionEntry[],
+  toolResultEntryId: string,
+): string | undefined {
+  const at = branch.findIndex((entry) => entry.id === toolResultEntryId);
+  if (at < 0) return undefined;
+  const result = branch[at];
+  if (result?.type !== "message" || result.message.role !== "toolResult") {
+    return undefined;
+  }
+  const toolCallId = (result.message as { toolCallId?: unknown }).toolCallId;
+  if (typeof toolCallId !== "string") return undefined;
+  for (let i = at - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry?.type !== "message") continue;
+    const message = entry.message as { role?: unknown; content?: unknown };
+    if (message.role !== "assistant" || !Array.isArray(message.content)) {
+      continue;
+    }
+    if (
+      (message.content as unknown[]).some(
+        (block) =>
+          !!block &&
+          typeof block === "object" &&
+          (block as { type?: unknown }).type === "toolCall" &&
+          (block as { id?: unknown }).id === toolCallId,
+      )
+    ) {
+      return entry.id;
+    }
+  }
+  return undefined;
+}
+
+/**
  * The rewind's tool-result entry on `branch` (#90), by position: the first
  * result for `toolCallId` after the assistant that issued the rewind
  * (`afterEntryId`), or the nearest one before its instruction
@@ -2017,7 +2110,9 @@ function compactedAfter(
 interface EndingPlan {
   edits: Array<{
     targetId: string;
-    replacement: { content: Array<{ type: "text"; text: string }> } | null;
+    // A hide (null), the failure text, or the entry's own content when an
+    // earlier edit already hid the assistant a rewritten result needs.
+    replacement: ContextEditEntryDraft["replacement"];
   }>;
   data: RewindOutcomeData;
 }
@@ -2092,10 +2187,58 @@ function planEnding(
           });
   }
   if (toolResultEntryId) {
-    edits.push({
-      targetId: toolResultEntryId,
-      replacement: { content: [{ type: "text", text }] },
-    });
+    // The rewrite keeps this tool_result visible, so the assistant that
+    // issued its tool_use must stay visible with it (#149): hiding that
+    // assistant leaves an orphan tool_result, and the provider rejects every
+    // later request ("unexpected `tool_use_id` ... must have a corresponding
+    // `tool_use` block in the previous message") — one bad ending poisoned
+    // the whole session. Keep both candidates: the assistant recorded for the
+    // rewind, and the nearest one the result answers by position (a reused or
+    // "" tool-call id leaves the two ambiguous). An ending never has a reason
+    // to hide the rewind's own turn — only the failed attempts after it.
+    const ownerId = toolCallOwnerEntryId(branch, toolResultEntryId);
+    const keepVisible = [rewind.rewindEntryId, ownerId].filter(
+      (id): id is string => typeof id === "string",
+    );
+    for (const id of keepVisible) {
+      const at = hiddenIds.indexOf(id);
+      if (at >= 0) hiddenIds.splice(at, 1);
+      const editAt = edits.findIndex((edit) => edit.targetId === id);
+      if (editAt >= 0) edits.splice(editAt, 1);
+    }
+    // What poisons a session is a *visible* tool_result whose tool_use is
+    // hidden. The other direction is harmless: pi-ai inserts a "No result
+    // provided" result for a visible tool_use that lost its result. So when a
+    // durable edit already hid the owner — the overflow path hides the
+    // rewind's own turn when it is squeezed — keep the result hidden instead
+    // of resurrecting content another edit deliberately removed.
+    const ownerHidden = ownerId !== undefined && lastEdit.get(ownerId) === null;
+    if (ownerHidden) {
+      if (lastEdit.get(toolResultEntryId) === null) {
+        if (!hiddenIds.includes(toolResultEntryId)) {
+          hiddenIds.push(toolResultEntryId);
+        }
+      } else {
+        edits.push({ targetId: toolResultEntryId, replacement: null });
+        if (!hiddenIds.includes(toolResultEntryId)) {
+          hiddenIds.push(toolResultEntryId);
+        }
+      }
+    }
+    if (!ownerHidden) {
+      // The rewrite replaces any hide the ending planned for this result:
+      // one entry, one edit, and `hiddenIds` names only what stays hidden.
+      const hideAt = hiddenIds.indexOf(toolResultEntryId);
+      if (hideAt >= 0) hiddenIds.splice(hideAt, 1);
+      const plannedAt = edits.findIndex(
+        (edit) => edit.targetId === toolResultEntryId,
+      );
+      if (plannedAt >= 0) edits.splice(plannedAt, 1);
+      edits.push({
+        targetId: toolResultEntryId,
+        replacement: { content: [{ type: "text", text }] },
+      });
+    }
   }
   return {
     edits,
@@ -3449,7 +3592,10 @@ export function createNavigateTreeExtension(
 
     // The turn that issued the rewind: answer it with the instruction.
     // Matched by entry id when pi resolves it: a summary attempt may call a
-    // tool with the same ("" or reused) id as the rewind.
+    // tool with the same ("" or reused) id as the rewind, and it can end
+    // before the instruction was ever delivered — taking it for the rewind
+    // turn would answer the wrong turn. `rewindEntryId` is the assistant that
+    // carries the call (#149), so the match holds.
     const isRewindTurn =
       typeof event.messageEntryId === "string"
         ? event.messageEntryId === pending.rewindEntryId
@@ -4739,6 +4885,13 @@ Operations (set \`action\`):
       if (!oldLeaf || oldLeaf === target || oldLeaf === branchPoint) {
         return toolError(`Already at '${p.rewindTo}' — nothing to summarize.`);
       }
+      // The assistant that streamed the rewind call, which `turn_end` reports
+      // as the message entry id (#149). Not `oldLeaf`: another extension's
+      // entry can take the leaf between the message and this run, and then the
+      // rewind's own turn reads as a summary attempt (see
+      // `rewindAssistantEntryId`). The collapsed segment still starts at the
+      // real leaf, so nothing after the call is stranded.
+      const rewindEntryId = rewindAssistantEntryId(sm, oldLeaf, callerId);
 
       // Anchor cap (#141): the branch a rewind leaves keeps the anchors up
       // to and including `rewindTo`, plus the `newLabel` it writes. At the
@@ -4775,27 +4928,27 @@ Operations (set \`action\`):
       // because the floor rejection copy reports per-anchor percentages from
       // the same maps.
       //
-      // The leaf at execute time is the assistant that just streamed the
-      // rewind tool call. Its `usage.input` is the *minimum* of recent API
-      // calls in this turn, so estimating from it understates what the
-      // user just saw. Use the chain up to its parent (which has the prior
-      // assistant's usage as baseline) so beforeTokens matches the value
-      // `list` would have reported on the previous turn.
-      const oldLeafEntry = sm.getEntry(oldLeaf);
+      // The assistant that just streamed the rewind tool call. Its
+      // `usage.input` is the *minimum* of recent API calls in this turn, so
+      // estimating from it understates what the user just saw. Use the chain
+      // up to its parent (which has the prior assistant's usage as baseline)
+      // so beforeTokens matches the value `list` would have reported on the
+      // previous turn.
+      const rewindEntry = sm.getEntry(rewindEntryId);
       const allEntries = sm.getEntries();
       const byId = new Map<string, SessionEntry>();
       for (const e of allEntries) byId.set(e.id, e);
       const modelId = ctxModelId(ctx);
       let beforeTokens: number;
       if (
-        oldLeafEntry &&
-        oldLeafEntry.type === "message" &&
-        oldLeafEntry.message.role === "assistant" &&
-        oldLeafEntry.parentId
+        rewindEntry &&
+        rewindEntry.type === "message" &&
+        rewindEntry.message.role === "assistant" &&
+        rewindEntry.parentId
       ) {
         // The live-branch estimate stays classic: the tail after the
         // newest reply is small, so a measured reply adds nothing.
-        beforeTokens = estimateAtEntry(allEntries, oldLeafEntry.parentId, byId);
+        beforeTokens = estimateAtEntry(allEntries, rewindEntry.parentId, byId);
       } else {
         beforeTokens = estimateActiveBranchTokens(sm);
       }
@@ -4872,7 +5025,7 @@ Operations (set \`action\`):
       // blocked.
       pendingRewinds.set(sessionId, {
         toolCallId: callerId,
-        rewindEntryId: oldLeaf,
+        rewindEntryId,
         target,
         branchPoint,
         rewindTo: p.rewindTo,
@@ -4981,6 +5134,9 @@ export const __testHooks = {
   captureSession,
   countBackgroundMessages,
   findInFlightAssistantToolCalls,
+  rewindAssistantEntryId,
+  toolCallOwnerEntryId,
+  planEnding,
   planWithhold,
   /**
    * A copy of one extension instance's forced-rewind record (#107). The D8
