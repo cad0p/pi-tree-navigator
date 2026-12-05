@@ -57,6 +57,7 @@ import {
   buildSessionContext,
   buildSessionProjection,
   CONFIG_DIR_NAME,
+  type ContextEditEntryDraft,
   collectEntriesForBranchSummary,
   convertToLlm,
   type ExtensionAPI,
@@ -2106,7 +2107,9 @@ function compactedAfter(
 interface EndingPlan {
   edits: Array<{
     targetId: string;
-    replacement: { content: Array<{ type: "text"; text: string }> } | null;
+    // A hide (null), the failure text, or the entry's own content when an
+    // earlier edit already hid the assistant a rewritten result needs.
+    replacement: ContextEditEntryDraft["replacement"];
   }>;
   data: RewindOutcomeData;
 }
@@ -2190,21 +2193,47 @@ function planEnding(
     // rewind, and the nearest one the result answers by position (a reused or
     // "" tool-call id leaves the two ambiguous). An ending never has a reason
     // to hide the rewind's own turn — only the failed attempts after it.
-    const keepVisible = [rewind.rewindEntryId].filter(
+    const ownerId = toolCallOwnerEntryId(branch, toolResultEntryId);
+    const keepVisible = [rewind.rewindEntryId, ownerId].filter(
       (id): id is string => typeof id === "string",
     );
-    const ownerId = toolCallOwnerEntryId(branch, toolResultEntryId);
-    if (ownerId) keepVisible.push(ownerId);
     for (const id of keepVisible) {
       const at = hiddenIds.indexOf(id);
       if (at >= 0) hiddenIds.splice(at, 1);
       const editAt = edits.findIndex((edit) => edit.targetId === id);
       if (editAt >= 0) edits.splice(editAt, 1);
     }
-    edits.push({
-      targetId: toolResultEntryId,
-      replacement: { content: [{ type: "text", text }] },
-    });
+    // An earlier durable edit may already hide the owner — the overflow path
+    // hides the rewind's own turn when it is squeezed. Dropping our hide would
+    // not help (the last edit wins), so show it again with its own content:
+    // the rewrite below must never expose an orphan tool_result.
+    let revealable = true;
+    if (ownerId && lastEdit.get(ownerId) === null) {
+      const owner = branch.find((entry) => entry.id === ownerId);
+      if (owner?.type === "message" && owner.message.role === "assistant") {
+        edits.push({
+          targetId: ownerId,
+          replacement: { content: owner.message.content },
+        });
+      } else {
+        // Cannot show the owner again: leave the result hidden too.
+        revealable = false;
+      }
+    }
+    if (revealable) {
+      // The rewrite replaces any hide the ending planned for this result:
+      // one entry, one edit, and `hiddenIds` names only what stays hidden.
+      const hideAt = hiddenIds.indexOf(toolResultEntryId);
+      if (hideAt >= 0) hiddenIds.splice(hideAt, 1);
+      const plannedAt = edits.findIndex(
+        (edit) => edit.targetId === toolResultEntryId,
+      );
+      if (plannedAt >= 0) edits.splice(plannedAt, 1);
+      edits.push({
+        targetId: toolResultEntryId,
+        replacement: { content: [{ type: "text", text }] },
+      });
+    }
   }
   return {
     edits,
