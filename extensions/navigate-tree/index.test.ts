@@ -3977,63 +3977,105 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
     );
   });
 
-  it("planEnding shows the owner again when an earlier edit already hid it (#149)", () => {
-    // The overflow path hides the rewind's own turn when it is squeezed, so
-    // the owner can already be hidden when the ending plans its rewrite.
-    // Dropping our hide is not enough — the last edit wins — so the ending
-    // restores the assistant and the pair stays valid.
+  it("rewindAssistantEntryId walks past results and bookkeeping entries (#149)", () => {
     const sm = SessionManager.inMemory("/tmp");
     const call = appendToolCallAssistant(sm, [
       { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
     ]);
-    const resultId = appendToolResult(sm, "tc-rewind", TOOL_NAME, "accepted");
-    sm.appendContextEdit(call.id, null);
-    sm.appendContextEdit(resultId, null);
-    assert.equal(hiddenIds(sm).has(call.id), true);
-    const plan = __testHooks.planEnding(
-      sm,
-      {
-        toolCallId: "tc-rewind",
-        rewindEntryId: call.id,
-        rewindTo: "start",
-        newLabel: "milestone",
-        hiddenEntryIds: [call.id, resultId],
-      },
-      "failed",
-      "the test squeezed the turn",
-      "Summarization failed: the test squeezed the turn. Nothing was collapsed. Try again.",
+    // The leaf when the rewind ran: a sibling's result, then a usage entry.
+    appendToolResult(sm, "tc-sibling", "read", "got it");
+    sm.appendUsage(
+      "subagent",
+      "mistral",
+      "deepseek-v4-1-flash",
+      usageOf(9),
+      "a",
     );
-    assert.deepEqual(
-      plan.edits.map((edit) => edit.targetId),
-      [call.id, resultId],
-      "the owner is shown again ahead of the rewrite",
-    );
-    assert.ok(
-      plan.edits[0]?.replacement !== null,
-      "the owner is restored, not hidden",
-    );
-    for (const edit of plan.edits) {
-      sm.appendContextEdit(edit.targetId, edit.replacement);
-    }
-    assert.equal(hiddenIds(sm).has(call.id), false);
-    const messages = sm.buildSessionContext().messages;
-    const at = messages.findIndex(
-      (m) =>
-        m.role === "toolResult" &&
-        (m as { toolCallId?: string }).toolCallId === "tc-rewind",
-    );
-    assert.ok(at > 0);
-    const previous = messages[at - 1] as {
-      role?: string;
-      content?: Array<{ type: string; id?: string }>;
-    };
-    assert.equal(previous.role, "assistant");
     assert.equal(
-      previous.content?.some(
-        (b) => b.type === "toolCall" && b.id === "tc-rewind",
+      __testHooks.rewindAssistantEntryId(
+        sm,
+        sm.getLeafId() as string,
+        "tc-rewind",
       ),
-      true,
-      "the restored assistant carries the tool_use again",
+      call.id,
+      "the assistant that carries the call, not the leaf",
+    );
+    // Never past an assistant: an older turn can reuse the id.
+    appendToolCallAssistant(sm, [{ id: "tc-other", name: "read" }]);
+    assert.equal(
+      __testHooks.rewindAssistantEntryId(
+        sm,
+        sm.getLeafId() as string,
+        "tc-rewind",
+      ),
+      sm.getLeafId(),
+      "fall open to the leaf when the nearest assistant lacks the call",
+    );
+  });
+
+  it("planEnding keeps the result hidden when an earlier edit already hid its owner (#149)", () => {
+    // The overflow path hides the rewind's own turn when it is squeezed, so
+    // the owner can already be hidden when the ending plans its rewrite.
+    // Dropping our hide cannot undo it (the last edit wins) and resurrecting
+    // content another edit removed is not this ending's call: what poisons a
+    // session is a *visible* result under a hidden tool_use, so the result
+    // stays hidden. pi-ai fills in a "No result provided" for the harmless
+    // direction.
+    const planFor = (hideResult: boolean) => {
+      const sm = SessionManager.inMemory("/tmp");
+      const call = appendToolCallAssistant(sm, [
+        { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+      ]);
+      const resultId = appendToolResult(sm, "tc-rewind", TOOL_NAME, "ok");
+      sm.appendContextEdit(call.id, null);
+      if (hideResult) sm.appendContextEdit(resultId, null);
+      const plan = __testHooks.planEnding(
+        sm,
+        {
+          toolCallId: "tc-rewind",
+          rewindEntryId: call.id,
+          rewindTo: "start",
+          newLabel: "milestone",
+          hiddenEntryIds: [call.id],
+        },
+        "failed",
+        "the turn was squeezed",
+        "Summarization failed: the turn was squeezed. Nothing was collapsed. Try again.",
+      );
+      return { sm, call, resultId, plan };
+    };
+    // Both already hidden: nothing to do, and nothing re-exposed.
+    const both = planFor(true);
+    assert.deepEqual(both.plan.edits, [], "no rewrite under a hidden owner");
+    // Owner hidden, result visible: the result is hidden instead of rewritten.
+    const only = planFor(false);
+    assert.deepEqual(
+      only.plan.edits.map((edit) => edit.targetId),
+      [only.resultId],
+      "the result is hidden, not rewritten",
+    );
+    assert.equal(only.plan.edits[0]?.replacement, null);
+    for (const edit of only.plan.edits) {
+      only.sm.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    const messages = only.sm.buildSessionContext().messages;
+    assert.equal(
+      messages.some(
+        (m) =>
+          m.role === "toolResult" &&
+          (m as { toolCallId?: string }).toolCallId === "tc-rewind",
+      ),
+      false,
+      "no orphan result in the projection",
+    );
+    assert.equal(
+      messages.some(
+        (m) =>
+          m.role === "assistant" &&
+          JSON.stringify(m.content).includes("tc-rewind"),
+      ),
+      false,
+      "the hidden owner stays hidden",
     );
   });
 

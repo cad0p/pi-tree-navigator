@@ -1960,18 +1960,21 @@ function rewindAssistantEntryId(
     if (!entry) return leafId;
     if (entry.type === "message") {
       const message = entry.message as { role?: unknown; content?: unknown };
-      if (message.role !== "assistant" || !Array.isArray(message.content)) {
-        return leafId;
+      if (message.role === "assistant") {
+        return Array.isArray(message.content) &&
+          (message.content as unknown[]).some(
+            (block) =>
+              !!block &&
+              typeof block === "object" &&
+              (block as { type?: unknown }).type === "toolCall" &&
+              (block as { id?: unknown }).id === toolCallId,
+          )
+          ? entry.id
+          : leafId;
       }
-      return (message.content as unknown[]).some(
-        (block) =>
-          !!block &&
-          typeof block === "object" &&
-          (block as { type?: unknown }).type === "toolCall" &&
-          (block as { id?: unknown }).id === toolCallId,
-      )
-        ? entry.id
-        : leafId;
+      // Tool results and user messages sit between the call and later runs
+      // (a batch's earlier results, a steer); they do not own a tool_use.
+      // Never walk past an assistant: an older turn may have reused the id.
     }
     id = entry.parentId;
   }
@@ -2203,24 +2206,26 @@ function planEnding(
       const editAt = edits.findIndex((edit) => edit.targetId === id);
       if (editAt >= 0) edits.splice(editAt, 1);
     }
-    // An earlier durable edit may already hide the owner — the overflow path
-    // hides the rewind's own turn when it is squeezed. Dropping our hide would
-    // not help (the last edit wins), so show it again with its own content:
-    // the rewrite below must never expose an orphan tool_result.
-    let revealable = true;
-    if (ownerId && lastEdit.get(ownerId) === null) {
-      const owner = branch.find((entry) => entry.id === ownerId);
-      if (owner?.type === "message" && owner.message.role === "assistant") {
-        edits.push({
-          targetId: ownerId,
-          replacement: { content: owner.message.content },
-        });
+    // What poisons a session is a *visible* tool_result whose tool_use is
+    // hidden. The other direction is harmless: pi-ai inserts a "No result
+    // provided" result for a visible tool_use that lost its result. So when a
+    // durable edit already hid the owner — the overflow path hides the
+    // rewind's own turn when it is squeezed — keep the result hidden instead
+    // of resurrecting content another edit deliberately removed.
+    const ownerHidden = ownerId !== undefined && lastEdit.get(ownerId) === null;
+    if (ownerHidden) {
+      if (lastEdit.get(toolResultEntryId) === null) {
+        if (!hiddenIds.includes(toolResultEntryId)) {
+          hiddenIds.push(toolResultEntryId);
+        }
       } else {
-        // Cannot show the owner again: leave the result hidden too.
-        revealable = false;
+        edits.push({ targetId: toolResultEntryId, replacement: null });
+        if (!hiddenIds.includes(toolResultEntryId)) {
+          hiddenIds.push(toolResultEntryId);
+        }
       }
     }
-    if (revealable) {
+    if (!ownerHidden) {
       // The rewrite replaces any hide the ending planned for this result:
       // one entry, one edit, and `hiddenIds` names only what stays hidden.
       const hideAt = hiddenIds.indexOf(toolResultEntryId);
@@ -3587,7 +3592,10 @@ export function createNavigateTreeExtension(
 
     // The turn that issued the rewind: answer it with the instruction.
     // Matched by entry id when pi resolves it: a summary attempt may call a
-    // tool with the same ("" or reused) id as the rewind.
+    // tool with the same ("" or reused) id as the rewind, and it can end
+    // before the instruction was ever delivered — taking it for the rewind
+    // turn would answer the wrong turn. `rewindEntryId` is the assistant that
+    // carries the call (#149), so the match holds.
     const isRewindTurn =
       typeof event.messageEntryId === "string"
         ? event.messageEntryId === pending.rewindEntryId
