@@ -189,17 +189,18 @@ interface FakePi {
 }
 
 /**
- * `pi.events`, as the extension uses it (#151). pi's real bus wraps each
- * handler in an async try/catch and does not wait for it, so a synchronous
- * producer (pi-fallback-provider answering a request) delivers inside the
- * `emit` call; the fake calls subscribers synchronously, which is that case.
+ * `pi.events` (#151): a per-channel bus that records what this instance
+ * emitted and dispatches like the real one. pi's `emit` hands the payload to
+ * every `on` subscriber; its handler wrapper is async, so a synchronous
+ * handler body runs inside the `emit` call — the fake dispatches
+ * synchronously and does not model the wrapper's error swallowing.
  */
 interface FakeEvents {
-  /** `[channel, data]` for every `emit`, in order. */
+  /** `[channel, data]` for every `emit` this instance made, in order. */
   emitted: Array<[string, unknown]>;
   /** Subscribed channels, in subscription order. */
   channels(): string[];
-  /** Deliver `data` on `channel` to every subscriber, as the bus does. */
+  /** Dispatch `data` on `channel` without recording it: another extension's emit. */
   deliver(channel: string, data: unknown): void;
 }
 
@@ -247,17 +248,19 @@ function makeFakePi(sm: SessionManager): FakePi {
   const entryRenderers = new Map<string, (...args: never[]) => unknown>();
   const emitted: Array<[string, unknown]> = [];
   const subscribers = new Map<string, Set<(data: unknown) => void>>();
+  const dispatch = (channel: string, data: unknown): void => {
+    for (const handler of subscribers.get(channel) ?? []) handler(data);
+  };
   const events: FakeEvents = {
     emitted,
     channels: () => [...subscribers.keys()],
-    deliver(channel, data) {
-      for (const handler of subscribers.get(channel) ?? []) handler(data);
-    },
+    deliver: dispatch,
   };
   const pi = {
     events: {
       emit(channel: string, data: unknown) {
         emitted.push([channel, data]);
+        dispatch(channel, data);
       },
       on(channel: string, handler: (data: unknown) => void) {
         const set = subscribers.get(channel) ?? new Set();
@@ -8077,6 +8080,37 @@ describe("rewind hint: fallback-provider alias providers (#151)", () => {
     }
   });
 
+  it("the session_start request round trip resolves the base entry", async () => {
+    // No `deliver` here: a stand-in producer answers the consumer's own
+    // `session_start` request over the bus, as pi-fallback-provider#26's
+    // phase-1 registration does, so the first turn already resolves the map.
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({
+          modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+        }),
+      );
+      const { sm, pi, ctx } = setup();
+      anchorStart(sm, pi);
+      ctx.model = { api: "openai-responses", provider: ALIAS, id: DEEPSEEK };
+      pi.pi.events.on(REQUEST_EVENT, () => {
+        pi.pi.events.emit(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      });
+      await runSessionStart(pi, ctx, fixture);
+      assert.deepEqual(pi.events.emitted, [
+        [REQUEST_EVENT, undefined],
+        [ALIASES_EVENT, { aliases: { [ALIAS]: BASE } }],
+      ]);
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
   it("an alias provider resolves the base provider's entry", async () => {
     const { fixture, pi, ctx } = await aliasSetup({
       modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
@@ -9032,6 +9066,10 @@ describe("rewind-driven compaction (#101)", () => {
       piSettings?: Record<string, unknown>;
       anchor?: boolean;
       issuerTokens?: number;
+      /** Live model override, e.g. an alias provider (#151). */
+      model?: { provider: string; id: string };
+      /** Alias map the session starts with, as the producer's reply lands it. */
+      aliases?: Record<string, string>;
     } = {},
   ): Promise<Forced> {
     const fixture = makeConfigFixture();
@@ -9042,6 +9080,14 @@ describe("rewind-driven compaction (#101)", () => {
     if (opts.piSettings) writePiSettings(fixture, opts.piSettings);
     const f = setup({ contextWindow: WINDOW });
     (f.ctx.model as { maxTokens?: number }).maxTokens = 64_000;
+    if (opts.model) {
+      Object.assign(f.ctx.model as Record<string, unknown>, opts.model);
+    }
+    if (opts.aliases) {
+      f.pi.events.deliver("pi-fallback-provider:aliases", {
+        aliases: opts.aliases,
+      });
+    }
     f.ctx.cwd = fixture.projectDir;
     await runSessionStart(f.pi, f.ctx, fixture);
     const t = appendTurn(f.sm, "u1", "a1", 5_000);
@@ -10611,6 +10657,75 @@ Active anchors (root → leaf, % of 100k):
       ]);
     } finally {
       cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D10 (#151): an alias provider's base entry warns once, not per provider id", async () => {
+    const model = { provider: "opencode-go-2", id: "deepseek-v4.1-flash" };
+    const aliases = { "opencode-go-2": "opencode-go" };
+    // Only the base key is configured: the live alias model resolves it, and
+    // that is one reserve, so one row — the one naming the key the user wrote.
+    const f = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+        },
+      },
+      model,
+      aliases,
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+    // Both keys configured with their own values: each keeps its own row.
+    const g = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+          "opencode-go-2/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 12_000,
+          },
+        },
+      },
+      model,
+      aliases,
+    });
+    try {
+      assert.deepEqual(g.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            12_000,
+            16_384,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(g.fixture);
     }
   });
 

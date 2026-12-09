@@ -77,6 +77,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+  aliasBaseKey,
   loadTreeNavigatorConfig,
   MAX_ANCHORS_DEFAULT,
   resolveRewindHintReserve,
@@ -4291,6 +4292,12 @@ export function createNavigateTreeExtension(
       for (const key of hintByModel.keys()) keys.add(key);
       const overrides = settings.getSettings().compaction?.modelOverrides;
       for (const key of Object.keys(overrides ?? {})) keys.add(key);
+      // Rows first, so an alias provider's row can be dropped when it only
+      // restates its base provider's (#151 review): a live `opencode-go-2`
+      // model whose reserve comes from the `opencode-go` entry says the same
+      // thing as that entry's own row, and names a key the user never wrote.
+      // Two keys the user configured keep their own rows.
+      const rows: Array<{ key: string; hint: number; piReserve: number }> = [];
       for (const key of keys) {
         const slash = key.indexOf("/");
         if (slash <= 0) continue;
@@ -4309,11 +4316,29 @@ export function createNavigateTreeExtension(
             id: key.slice(slash + 1),
           });
           if (hint !== null && hint < piReserve) {
-            warnings.push(buildReserveOrderWarning(hint, piReserve, key));
+            rows.push({ key, hint, piReserve });
           }
         } catch {
           // Invalid pi setting for this model: pi reports it itself.
         }
+      }
+      for (const row of rows) {
+        const baseKey = aliasBaseKey(row.key, aliasProviders);
+        const covered =
+          baseKey !== undefined &&
+          !hintByModel.has(row.key) &&
+          hintByModel.has(baseKey) &&
+          rows.some(
+            (other) =>
+              other.key === baseKey &&
+              other.hint === row.hint &&
+              other.piReserve === row.piReserve,
+          );
+
+        if (covered) continue;
+        warnings.push(
+          buildReserveOrderWarning(row.hint, row.piReserve, row.key),
+        );
       }
     } catch {
       // Invalid pi settings: pi reports them itself.

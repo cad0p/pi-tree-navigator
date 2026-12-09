@@ -372,8 +372,10 @@ export function resolveRewindHintReserve(
 /**
  * `<base>/<modelId>` for a `provider/modelId` key whose provider is an
  * alias, or `undefined` when it is not one (or the key has no provider).
+ * Exported for the reserve-order warning, which must know whether an alias
+ * key's reserve came from its own entry or its base provider's (#151).
  */
-function aliasBaseKey(
+export function aliasBaseKey(
   modelKey: string,
   aliasProviders: ReadonlyMap<string, string>,
 ): string | undefined {
