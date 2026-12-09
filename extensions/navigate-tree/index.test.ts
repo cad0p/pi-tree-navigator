@@ -10827,6 +10827,48 @@ Active anchors (root → leaf, % of 100k):
     }
   });
 
+  it("D10 (#151): a pi-only per-model reserve keeps both rows", async () => {
+    // Neither model is a hint entry: both keys reached the loop through pi's
+    // own `compaction.modelOverrides`, so the alias row inherits no base hint
+    // entry and must not be collapsed into the base row (r4 of the review).
+    const f = await forcedSetup({
+      config: { rewindHintReserveTokens: 20_000 },
+      piSettings: {
+        compaction: {
+          enabled: false,
+          modelOverrides: {
+            "opencode-go/deepseek-v4.1-flash": { reserveTokens: 30_000 },
+            "opencode-go-2/deepseek-v4.1-flash": { reserveTokens: 30_000 },
+          },
+        },
+      },
+      model: { provider: "opencode-go-2", id: "deepseek-v4.1-flash" },
+      aliases: { "opencode-go-2": "opencode-go" },
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            20_000,
+            30_000,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            20_000,
+            30_000,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
   it("renders D8 as one error-styled row; the forced message keeps pi's default box", async () => {
     const f = await forcedSetup();
     try {

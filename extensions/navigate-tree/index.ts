@@ -4324,15 +4324,21 @@ export function createNavigateTreeExtension(
       }
       for (const row of rows) {
         const baseKey = aliasBaseKey(row.key, aliasProviders);
-        // A row the user wrote for that key always keeps its own row; an
-        // alias row only restates its base row when the base row carries the
-        // same reserve pair (the hint is that entry's, by construction).
+        // An alias row is dropped only when it inherits the base key's hint
+        // entry and carries that row's same reserve pair: then it is the same
+        // reserve under an id the user never wrote. A key the user configured
+        // keeps its own row, and a base key that reached `rows` through pi's
+        // own `compaction.modelOverrides` is not a hint entry, so its alias
+        // row stays too.
         const covered =
-          !hintByModel.has(row.key) &&
           baseKey !== undefined &&
+          !hintByModel.has(row.key) &&
+          hintByModel.has(baseKey) &&
           rows.some(
             (other) =>
-              other.key === baseKey && other.piReserve === row.piReserve,
+              other.key === baseKey &&
+              other.hint === row.hint &&
+              other.piReserve === row.piReserve,
           );
         if (covered) continue;
         warnings.push(
