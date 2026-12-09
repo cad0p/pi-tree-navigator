@@ -195,6 +195,14 @@ interface FakePi {
  * handler body runs inside the `emit` call — the fake dispatches
  * synchronously and does not model the wrapper's error swallowing.
  */
+/**
+ * The pi-fallback-provider alias channels (#151), pinned to the contract of
+ * cad0p/pi-fallback-provider#26 by literal: a rename in the extension must
+ * fail here, not follow along.
+ */
+const ALIASES_EVENT = "pi-fallback-provider:aliases";
+const ALIASES_REQUEST_EVENT = "pi-fallback-provider:aliases:request";
+
 interface FakeEvents {
   /** `[channel, data]` for every `emit` this instance made, in order. */
   emitted: Array<[string, unknown]>;
@@ -8043,8 +8051,6 @@ describe("rewind hint: fallback-provider alias providers (#151)", () => {
   const DEEPSEEK = "deepseek-v4.1-flash";
   const BASE_KEY = `${BASE}/${DEEPSEEK}`;
   const ALIAS_KEY = `${ALIAS}/${DEEPSEEK}`;
-  const ALIASES_EVENT = "pi-fallback-provider:aliases";
-  const REQUEST_EVENT = "pi-fallback-provider:aliases:request";
 
   /** A session whose live model is the alias provider's clone of DeepSeek. */
   async function aliasSetup(config: unknown): Promise<{
@@ -8074,7 +8080,7 @@ describe("rewind hint: fallback-provider alias providers (#151)", () => {
       assert.deepEqual(pi.events.channels(), [ALIASES_EVENT]);
       await runSessionStart(pi, ctx, fixture);
       // One request, no payload (the contract's request event).
-      assert.deepEqual(pi.events.emitted, [[REQUEST_EVENT, undefined]]);
+      assert.deepEqual(pi.events.emitted, [[ALIASES_REQUEST_EVENT, undefined]]);
     } finally {
       cleanupConfigFixture(fixture);
     }
@@ -8095,12 +8101,12 @@ describe("rewind hint: fallback-provider alias providers (#151)", () => {
       const { sm, pi, ctx } = setup();
       anchorStart(sm, pi);
       ctx.model = { api: "openai-responses", provider: ALIAS, id: DEEPSEEK };
-      pi.pi.events.on(REQUEST_EVENT, () => {
+      pi.pi.events.on(ALIASES_REQUEST_EVENT, () => {
         pi.pi.events.emit(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
       });
       await runSessionStart(pi, ctx, fixture);
       assert.deepEqual(pi.events.emitted, [
-        [REQUEST_EVENT, undefined],
+        [ALIASES_REQUEST_EVENT, undefined],
         [ALIASES_EVENT, { aliases: { [ALIAS]: BASE } }],
       ]);
       ctx.setContextUsage(usageAt(92));
@@ -9068,8 +9074,10 @@ describe("rewind-driven compaction (#101)", () => {
       issuerTokens?: number;
       /** Live model override, e.g. an alias provider (#151). */
       model?: { provider: string; id: string };
-      /** Alias map the session starts with, as the producer's reply lands it. */
+      /** Alias map already registered when the session starts (#151). */
       aliases?: Record<string, string>;
+      /** Alias map a stand-in producer answers the session_start request with. */
+      answersRequest?: Record<string, string>;
     } = {},
   ): Promise<Forced> {
     const fixture = makeConfigFixture();
@@ -9084,8 +9092,12 @@ describe("rewind-driven compaction (#101)", () => {
       Object.assign(f.ctx.model as Record<string, unknown>, opts.model);
     }
     if (opts.aliases) {
-      f.pi.events.deliver("pi-fallback-provider:aliases", {
-        aliases: opts.aliases,
+      f.pi.events.deliver(ALIASES_EVENT, { aliases: opts.aliases });
+    }
+    if (opts.answersRequest) {
+      const map = opts.answersRequest;
+      f.pi.pi.events.on(ALIASES_REQUEST_EVENT, () => {
+        f.pi.pi.events.emit(ALIASES_EVENT, { aliases: map });
       });
     }
     f.ctx.cwd = fixture.projectDir;
@@ -10690,6 +10702,43 @@ Active anchors (root → leaf, % of 100k):
     } finally {
       cleanupConfigFixture(f.fixture);
     }
+    // The same value on both keys is still two keys the user wrote: two rows.
+    const same = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+          "opencode-go-2/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+        },
+      },
+      model,
+      aliases,
+    });
+    try {
+      assert.deepEqual(same.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(same.fixture);
+    }
     // Both keys configured with their own values: each keeps its own row.
     const g = await forcedSetup({
       config: {
@@ -10726,6 +10775,55 @@ Active anchors (root → leaf, % of 100k):
       ]);
     } finally {
       cleanupConfigFixture(g.fixture);
+    }
+  });
+
+  it("D10 (#151): a differing per-provider pi reserve keeps both rows", async () => {
+    // The alias map arrives only through the session_start request round trip
+    // (no pre-delivered map), so an emit ordered after the warnings leaves
+    // both rows out. pi's own per-model reserve for the alias provider is
+    // higher than the base provider's, so the alias row and the base row say
+    // different things and neither may be dropped.
+    const f = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+        },
+      },
+      piSettings: {
+        compaction: {
+          enabled: false,
+          modelOverrides: {
+            "opencode-go-2/deepseek-v4.1-flash": { reserveTokens: 20_000 },
+          },
+        },
+      },
+      model: { provider: "opencode-go-2", id: "deepseek-v4.1-flash" },
+      answersRequest: { "opencode-go-2": "opencode-go" },
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            10_000,
+            20_000,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
     }
   });
 

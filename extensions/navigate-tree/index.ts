@@ -4324,17 +4324,16 @@ export function createNavigateTreeExtension(
       }
       for (const row of rows) {
         const baseKey = aliasBaseKey(row.key, aliasProviders);
+        // A row the user wrote for that key always keeps its own row; an
+        // alias row only restates its base row when the base row carries the
+        // same reserve pair (the hint is that entry's, by construction).
         const covered =
-          baseKey !== undefined &&
           !hintByModel.has(row.key) &&
-          hintByModel.has(baseKey) &&
+          baseKey !== undefined &&
           rows.some(
             (other) =>
-              other.key === baseKey &&
-              other.hint === row.hint &&
-              other.piReserve === row.piReserve,
+              other.key === baseKey && other.piReserve === row.piReserve,
           );
-
         if (covered) continue;
         warnings.push(
           buildReserveOrderWarning(row.hint, row.piReserve, row.key),
