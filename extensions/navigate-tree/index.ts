@@ -77,6 +77,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+  aliasBaseKey,
   loadTreeNavigatorConfig,
   MAX_ANCHORS_DEFAULT,
   resolveRewindHintReserve,
@@ -209,6 +210,42 @@ const LIST_HINT_MAX_LENGTH = 50;
 // can afford a longer hint than `list`'s per-row preview.
 const ANCHOR_HINT_MAX_LENGTH = 60;
 const ORIG_PROMPT_KEY = Symbol.for("navigate-tree.orig-prompt");
+
+/**
+ * pi-fallback-provider's alias-map channel (#151, the cross-extension
+ * contract of cad0p/pi-fallback-provider#26): the full
+ * `{ alias provider id → base provider id }` map, never a delta, re-emitted
+ * after every registration change and in reply to a request. The bus has no
+ * replay, so this extension asks once per session (`session_start`).
+ */
+const ALIAS_MAP_EVENT = "pi-fallback-provider:aliases";
+const ALIAS_MAP_REQUEST_EVENT = "pi-fallback-provider:aliases:request";
+
+/**
+ * Read one `pi-fallback-provider:aliases` payload (#151). `null` when the
+ * shape is not the contract's — the caller keeps the map it has, so a bad
+ * emit cannot silently drop alias resolution for the session. Entries whose
+ * base is not a non-empty string are skipped, never turned into a lookup.
+ */
+function parseAliasProviders(
+  data: unknown,
+): ReadonlyMap<string, string> | null {
+  if (typeof data !== "object" || data === null) return null;
+  const aliases = (data as { aliases?: unknown }).aliases;
+  if (
+    typeof aliases !== "object" ||
+    aliases === null ||
+    Array.isArray(aliases)
+  ) {
+    return null;
+  }
+  const map = new Map<string, string>();
+  for (const [alias, base] of Object.entries(aliases)) {
+    if (alias === "" || typeof base !== "string" || base === "") continue;
+    map.set(alias, base);
+  }
+  return map;
+}
 
 // Two warnings: list-site (read-only path; warns about the next turn's
 // context view) and rewind-site (wrote to disk; leads with that). Both
@@ -2676,6 +2713,7 @@ export function createNavigateTreeExtension(
         rewindHintModelReserveTokens: hintByModel,
       },
       `${model.provider}/${model.id}`,
+      aliasProviders,
     );
     if (reserve === null) return null;
     const pc = piCompaction(sm, model);
@@ -4050,6 +4088,18 @@ export function createNavigateTreeExtension(
   let rewindHintReserveTokens: number | null = null;
   let hintByModel: ReadonlyMap<string, number | null> = new Map();
   let hintTracker = new RewindHintTracker();
+  // pi-fallback-provider alias providers (#151, cad0p/pi-fallback-provider#26):
+  // an alias registers its models under its own provider id (`opencode-go-2`),
+  // so a `modelOverrides` entry keyed by the base provider (`opencode-go`)
+  // matched nothing. The map arrives on the event bus and is read per
+  // `turn_end`, like `hintByModel`: an alias sync mid-session applies on the
+  // next turn. Empty when that extension is absent, or has no aliases — the
+  // exact-key behavior then stands.
+  let aliasProviders: ReadonlyMap<string, string> = new Map();
+  pi.events.on(ALIAS_MAP_EVENT, (data) => {
+    const parsed = parseAliasProviders(data);
+    if (parsed !== null) aliasProviders = parsed;
+  });
 
   // Auto start-anchor closure state (#55). All of it is keyed by session id
   // and NEVER cleared in-process: once a session has settled (write or
@@ -4149,6 +4199,11 @@ export function createNavigateTreeExtension(
   // precedent), and `loadTreeNavigatorConfig` is async. The settled set is
   // deliberately NOT reset: it is per-session state keyed by session id.
   pi.on("session_start", async (_event, ctx) => {
+    // Aliases may have been registered before this extension loaded, or
+    // re-synced while it was unloaded, and the bus has no replay (#151): ask
+    // for the current map. The reply lands on the subscription in the hint
+    // state, before any `turn_end` resolves a reserve.
+    pi.events.emit(ALIAS_MAP_REQUEST_EVENT, undefined);
     const cwd = ctx.cwd;
     const projectTrusted = ctx.isProjectTrusted();
     const hasUI = ctx.hasUI;
@@ -4237,6 +4292,12 @@ export function createNavigateTreeExtension(
       for (const key of hintByModel.keys()) keys.add(key);
       const overrides = settings.getSettings().compaction?.modelOverrides;
       for (const key of Object.keys(overrides ?? {})) keys.add(key);
+      // Rows first, so an alias provider's row can be dropped when it only
+      // restates its base provider's (#151 review): a live `opencode-go-2`
+      // model whose reserve comes from the `opencode-go` entry says the same
+      // thing as that entry's own row, and names a key the user never wrote.
+      // Two keys the user configured keep their own rows.
+      const rows: Array<{ key: string; hint: number; piReserve: number }> = [];
       for (const key of keys) {
         const slash = key.indexOf("/");
         if (slash <= 0) continue;
@@ -4248,17 +4309,41 @@ export function createNavigateTreeExtension(
               rewindHintModelReserveTokens: hintByModel,
             },
             key,
+            aliasProviders,
           );
           const piReserve = settings.getCompactionReserveTokens({
             provider: key.slice(0, slash),
             id: key.slice(slash + 1),
           });
           if (hint !== null && hint < piReserve) {
-            warnings.push(buildReserveOrderWarning(hint, piReserve, key));
+            rows.push({ key, hint, piReserve });
           }
         } catch {
           // Invalid pi setting for this model: pi reports it itself.
         }
+      }
+      for (const row of rows) {
+        const baseKey = aliasBaseKey(row.key, aliasProviders);
+        // An alias row is dropped only when it inherits the base key's hint
+        // entry and carries that row's same reserve pair: then it is the same
+        // reserve under an id the user never wrote. A key the user configured
+        // keeps its own row, and a base key that reached `rows` through pi's
+        // own `compaction.modelOverrides` is not a hint entry, so its alias
+        // row stays too.
+        const covered =
+          baseKey !== undefined &&
+          !hintByModel.has(row.key) &&
+          hintByModel.has(baseKey) &&
+          rows.some(
+            (other) =>
+              other.key === baseKey &&
+              other.hint === row.hint &&
+              other.piReserve === row.piReserve,
+          );
+        if (covered) continue;
+        warnings.push(
+          buildReserveOrderWarning(row.hint, row.piReserve, row.key),
+        );
       }
     } catch {
       // Invalid pi settings: pi reports them itself.
@@ -4455,6 +4540,7 @@ export function createNavigateTreeExtension(
         rewindHintModelReserveTokens: hintByModel,
       },
       modelKey,
+      aliasProviders,
     );
     // A rewind owns this turn (its call, a summary attempt, or the
     // completion): a rewind hint would be stale or push a second

@@ -25,13 +25,15 @@
  *     branch. `anchor` and a `rewind` that would exceed it are refused, so
  *     the stack of branch summaries a rewind keeps stays bounded. Default 10.
  *   - `modelOverrides` (issue #86): per-model `rewindHintReserveTokens`,
- *     keyed by exact `provider/modelId`, mirroring pi's
+ *     keyed by `provider/modelId`, mirroring pi's
  *     `compaction.modelOverrides`. Layers merge per key (project entry over
  *     global entry), then a matching entry beats the base value — so a
  *     global model entry beats a project-wide base, as in pi. Entry values
  *     follow the base field's rules; an invalid entry disables the hint for
  *     that model. A non-object `modelOverrides` or entry warns and is
  *     ignored; an entry without `rewindHintReserveTokens` is ignored.
+ *     Aliased providers (#151) resolve the base provider's key when the
+ *     exact key has no entry (see `resolveRewindHintReserve`).
  *
  * Failure semantics (issues #44/#55; authoritative):
  *   - File-level problems (non-ENOENT read failure, invalid JSON, non-object
@@ -338,6 +340,13 @@ function hintReserve(field: HintField): number | null {
  * The reserve for `modelKey` (`provider/modelId`, #86): a matching
  * `modelOverrides` entry wins (including `null` from a sentinel or an
  * invalid entry), else the base `rewindHintReserveTokens`.
+ *
+ * Aliased providers (#151): pi-fallback-provider serves an extra account
+ * under an alias provider id — `opencode-go-2` for `opencode-go` — and its
+ * models report the alias as their provider, so `aliasProviders` (its
+ * published alias → base map) lets one entry keyed by the base provider
+ * cover every alias. The exact key always wins: the base key is only tried
+ * when the exact key has no entry and the provider is an alias.
  */
 export function resolveRewindHintReserve(
   config: {
@@ -345,12 +354,37 @@ export function resolveRewindHintReserve(
     rewindHintModelReserveTokens: ReadonlyMap<string, number | null>;
   },
   modelKey: string | undefined,
+  aliasProviders?: ReadonlyMap<string, string>,
 ): number | null {
-  if (modelKey !== undefined) {
-    const byModel = config.rewindHintModelReserveTokens;
-    if (byModel.has(modelKey)) return byModel.get(modelKey) ?? null;
+  const byModel = config.rewindHintModelReserveTokens;
+  if (modelKey === undefined) return config.rewindHintReserveTokens;
+  if (byModel.has(modelKey)) return byModel.get(modelKey) ?? null;
+  const baseKey =
+    aliasProviders === undefined
+      ? undefined
+      : aliasBaseKey(modelKey, aliasProviders);
+  if (baseKey !== undefined && byModel.has(baseKey)) {
+    return byModel.get(baseKey) ?? null;
   }
   return config.rewindHintReserveTokens;
+}
+
+/**
+ * `<base>/<modelId>` for a `provider/modelId` key whose provider is an
+ * alias, or `undefined` when it is not one (or the key has no provider).
+ * Exported for the reserve-order warning, which must know whether an alias
+ * key's reserve came from its own entry or its base provider's (#151).
+ */
+export function aliasBaseKey(
+  modelKey: string,
+  aliasProviders: ReadonlyMap<string, string>,
+): string | undefined {
+  const slash = modelKey.indexOf("/");
+  if (slash <= 0) return undefined;
+  const base = aliasProviders.get(modelKey.slice(0, slash));
+  return base === undefined
+    ? undefined
+    : `${base}/${modelKey.slice(slash + 1)}`;
 }
 
 type LayerName = "global" | "project";
