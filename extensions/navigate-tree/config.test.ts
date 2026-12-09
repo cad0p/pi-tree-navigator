@@ -1130,6 +1130,115 @@ describe("modelOverrides (#86)", () => {
         40000,
       );
     });
+
+    // Aliased providers (#151): pi-fallback-provider's alias → base map.
+    describe("aliased providers (#151)", () => {
+      const BASE = "opencode-go";
+      const ALIAS = "opencode-go-2";
+      const MODEL = "deepseek-v4.1-flash";
+      const aliases = new Map<string, string>([[ALIAS, BASE]]);
+
+      it("resolves the base provider's entry through the alias map", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${ALIAS}/${MODEL}`, aliases),
+          50000,
+        );
+      });
+
+      it("an exact alias key beats the base entry", () => {
+        const both = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+            [`${ALIAS}/${MODEL}`, 25000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(both, `${ALIAS}/${MODEL}`, aliases),
+          25000,
+        );
+        // An alias entry that disables the hint does not fall back either.
+        const off = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+            [`${ALIAS}/${MODEL}`, null],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(off, `${ALIAS}/${MODEL}`, aliases),
+          null,
+        );
+      });
+
+      it("a disabled base entry disables the alias too", () => {
+        const disabled = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, null],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(disabled, `${ALIAS}/${MODEL}`, aliases),
+          null,
+        );
+      });
+
+      it("without a map only the exact key matches", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${ALIAS}/${MODEL}`),
+          40000,
+        );
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${ALIAS}/${MODEL}`, new Map()),
+          40000,
+        );
+      });
+
+      it("a provider outside the map does not resolve a base entry", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(aliased, `other/${MODEL}`, aliases),
+          40000,
+        );
+        // The base provider itself is not in the map: exact key only.
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${BASE}/${MODEL}`, aliases),
+          50000,
+        );
+      });
+
+      it("a key without a provider never resolves a base entry", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(resolveRewindHintReserve(aliased, MODEL, aliases), 40000);
+        assert.equal(
+          resolveRewindHintReserve(aliased, `/${MODEL}`, aliases),
+          40000,
+        );
+      });
+    });
   });
 
   describe("loader", () => {

@@ -184,6 +184,23 @@ interface FakePi {
   messageRenderers: Map<string, (...args: never[]) => unknown>;
   /** `registerEntryRenderer` registrations, keyed by customType. */
   entryRenderers: Map<string, (...args: never[]) => unknown>;
+  /** The extension event bus (#151): what this instance emitted and hears. */
+  events: FakeEvents;
+}
+
+/**
+ * `pi.events`, as the extension uses it (#151). pi's real bus wraps each
+ * handler in an async try/catch and does not wait for it, so a synchronous
+ * producer (pi-fallback-provider answering a request) delivers inside the
+ * `emit` call; the fake calls subscribers synchronously, which is that case.
+ */
+interface FakeEvents {
+  /** `[channel, data]` for every `emit`, in order. */
+  emitted: Array<[string, unknown]>;
+  /** Subscribed channels, in subscription order. */
+  channels(): string[];
+  /** Deliver `data` on `channel` to every subscriber, as the bus does. */
+  deliver(channel: string, data: unknown): void;
 }
 
 /**
@@ -228,7 +245,29 @@ function makeFakePi(sm: SessionManager): FakePi {
   const appendEntryCalls: Array<[string, unknown]> = [];
   const messageRenderers = new Map<string, (...args: never[]) => unknown>();
   const entryRenderers = new Map<string, (...args: never[]) => unknown>();
+  const emitted: Array<[string, unknown]> = [];
+  const subscribers = new Map<string, Set<(data: unknown) => void>>();
+  const events: FakeEvents = {
+    emitted,
+    channels: () => [...subscribers.keys()],
+    deliver(channel, data) {
+      for (const handler of subscribers.get(channel) ?? []) handler(data);
+    },
+  };
   const pi = {
+    events: {
+      emit(channel: string, data: unknown) {
+        emitted.push([channel, data]);
+      },
+      on(channel: string, handler: (data: unknown) => void) {
+        const set = subscribers.get(channel) ?? new Set();
+        set.add(handler);
+        subscribers.set(channel, set);
+        return () => {
+          set.delete(handler);
+        };
+      },
+    },
     appendEntry(customType: string, data?: unknown) {
       appendEntryCalls.push([customType, data]);
       sm.appendCustomEntry(customType, data);
@@ -281,6 +320,7 @@ function makeFakePi(sm: SessionManager): FakePi {
     appendEntryCalls,
     messageRenderers,
     entryRenderers,
+    events,
   };
 }
 
@@ -7994,6 +8034,153 @@ describe("rewind hint: per-model modelOverrides (#86)", () => {
   });
 });
 
+describe("rewind hint: fallback-provider alias providers (#151)", () => {
+  const BASE = "opencode-go";
+  const ALIAS = "opencode-go-2";
+  const DEEPSEEK = "deepseek-v4.1-flash";
+  const BASE_KEY = `${BASE}/${DEEPSEEK}`;
+  const ALIAS_KEY = `${ALIAS}/${DEEPSEEK}`;
+  const ALIASES_EVENT = "pi-fallback-provider:aliases";
+  const REQUEST_EVENT = "pi-fallback-provider:aliases:request";
+
+  /** A session whose live model is the alias provider's clone of DeepSeek. */
+  async function aliasSetup(config: unknown): Promise<{
+    fixture: ConfigFixture;
+    pi: FakePi;
+    ctx: FakeCtx;
+  }> {
+    const fixture = makeConfigFixture();
+    writeGlobalConfig(fixture, JSON.stringify(config));
+    const { sm, pi, ctx } = setup();
+    anchorStart(sm, pi);
+    ctx.model = {
+      api: "openai-responses",
+      provider: ALIAS,
+      id: DEEPSEEK,
+    };
+    await runSessionStart(pi, ctx, fixture);
+    return { fixture, pi, ctx };
+  }
+
+  it("subscribes at load and asks for the map on session_start", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      const { pi, ctx } = setup();
+      // Subscribed before any session event: pi has no replay, so a map
+      // emitted while this extension was unloaded is only reachable this way.
+      assert.deepEqual(pi.events.channels(), [ALIASES_EVENT]);
+      await runSessionStart(pi, ctx, fixture);
+      // One request, no payload (the contract's request event).
+      assert.deepEqual(pi.events.emitted, [[REQUEST_EVENT, undefined]]);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("an alias provider resolves the base provider's entry", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      // 92% of 1M = 80k left: no base reserve exists, so a hint here can only
+      // come from the base-provider entry reached through the alias map.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+      assert.equal(
+        (pi.sendMessageCalls[0][0] as { content: unknown }).content,
+        expectedHint(92),
+      );
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("an exact alias key beats the base entry", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: {
+        [BASE_KEY]: { rewindHintReserveTokens: 100_000 },
+        [ALIAS_KEY]: { rewindHintReserveTokens: 50_000 },
+      },
+    });
+    try {
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      // 80k left: inside the 100k base entry, outside the 50k alias entry.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 0);
+      // 40k left: inside the alias entry.
+      ctx.setContextUsage(usageAt(96));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("without the alias map the exact-key rule is unchanged", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      // pi-fallback-provider absent (or too old to publish the map): the
+      // base-provider entry must not match the alias provider.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 0);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("a map update mid-session applies on the next turn", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      // Before the reply lands, the alias is not in the map.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 0);
+      // The reply arrives between two turns: the next turn reads it.
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+      // A later sync re-emits the full map, so a removed alias stops
+      // resolving on the next turn (climbing out of the reserve re-arms the
+      // crossing first, so a second hint is possible at all).
+      ctx.setContextUsage(usageAt(10));
+      fireTurnEnd(pi, ctx);
+      pi.events.deliver(ALIASES_EVENT, { aliases: {} });
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("a malformed payload keeps the last good map", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      // None of these is the contract's shape: a bad emit must not silently
+      // drop alias resolution for the rest of the session.
+      for (const payload of [undefined, null, {}, { aliases: [] }, "x", 7]) {
+        pi.events.deliver(ALIASES_EVENT, payload);
+      }
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+});
+
 describe("automatic start anchor (#55)", () => {
   const ENV_KEY = "PI_NAVIGATE_TREE_START_ANCHOR";
 
@@ -9022,6 +9209,54 @@ Active anchors (root → leaf, % of 100k):
       assert.equal(f.pi.sendMessageCalls.length, 0, "no hint");
     } finally {
       cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("an alias-only modelOverrides entry turns it on for the alias provider (#151)", async () => {
+    // The live model is an alias provider id (pi-fallback-provider clones the
+    // base catalog as `opencode-go-2`); the entry is keyed by the base
+    // provider, so only the published alias map makes it match.
+    const aliasModel = {
+      provider: "opencode-go-2",
+      id: "deepseek-v4.1-flash",
+    };
+    const aliasConfig = {
+      modelOverrides: {
+        "opencode-go/deepseek-v4.1-flash": { rewindHintReserveTokens: 20_000 },
+      },
+    };
+    function aliasOverflow(f: Forced) {
+      Object.assign(f.ctx.model as Record<string, unknown>, aliasModel);
+      const message = {
+        ...assistantMessage([], "error", 0),
+        provider: aliasModel.provider,
+        model: aliasModel.id,
+        errorMessage: "prompt is too long: 106000 tokens > 100000 maximum",
+      };
+      return { id: f.sm.appendMessage(message as never), message };
+    }
+    // No map: the base-provider entry does not match, so the run is not
+    // rescued (exactly the behavior before #151).
+    const f = await forcedSetup({ config: aliasConfig });
+    try {
+      const { message } = aliasOverflow(f);
+      const { settle } = await runErrorEnd(f, message);
+      assert.deepEqual(settle.entries, []);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+    // With the map, the same entry applies to the alias model.
+    const g = await forcedSetup({ config: aliasConfig });
+    try {
+      g.pi.events.deliver("pi-fallback-provider:aliases", {
+        aliases: { [aliasModel.provider]: "opencode-go" },
+      });
+      const { message } = aliasOverflow(g);
+      const { settle } = await runErrorEnd(g, message);
+      assert.equal(settle.continue, true);
+      assert.equal(forcedDrafts(settle)[0].details.status, "forced");
+    } finally {
+      cleanupConfigFixture(g.fixture);
     }
   });
 
