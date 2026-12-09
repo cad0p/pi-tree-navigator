@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 - *(rewind)* Rewind-driven compaction — force a rewind on context overflow (closes #101)
 - *(anchor)* Automatic start anchor at the first user prompt by default (closes #116, closes #104)
 - *(anchor)* Cap the active branch at maxAnchors (default 10) (closes #141)
+- *(hint)* Resolve modelOverrides through pi-fallback-provider alias providers (closes #151)
 
 ### 🐛 Bug Fixes
 
