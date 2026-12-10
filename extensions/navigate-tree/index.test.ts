@@ -79,6 +79,7 @@ import navigateTreeDefault, {
   estimateAtEntry,
   extractSummaryText,
   firstNextStep,
+  lastPromptTokens,
   MAX_HINT_WALK_DEPTH,
   MAX_SESSION_REFS,
   MAX_SUMMARY_ATTEMPTS,
@@ -355,6 +356,7 @@ interface FakeCtx {
         provider: string;
         id: string;
         contextWindow?: number;
+        cost?: Record<string, number>;
       }
     | undefined;
   /** UI availability as pi exposes it on the extension ctx. */
@@ -12692,6 +12694,15 @@ interface FakeTimer {
 
 const MINUTE = 60_000;
 
+/** Opus 5.5 prices, $/M (#157). */
+const OPUS_COST = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
+
+/**
+ * Default idle-harness context (#157): 200k at the leaf, 6k at `start`, so
+ * the rewind pays for itself at Opus prices.
+ */
+const IDLE_TOKEN_COUNTS = [6_000, 100_000, 150_000, 200_000];
+
 function idleHarness(
   opts: {
     hasUI?: boolean;
@@ -12700,6 +12711,8 @@ function idleHarness(
     loadFails?: boolean;
     rewindable?: boolean;
     tokenCounts?: number[];
+    /** The model's price table; `null` for a model without one. */
+    cost?: Record<string, number> | null;
   } = {},
 ) {
   const sm = SessionManager.inMemory("/tmp");
@@ -12750,12 +12763,18 @@ function idleHarness(
   });
   const tool = pi.registered[0];
   const ctx = makeCtx(sm, { hasUI: opts.hasUI ?? true });
+  if (ctx.model && opts.cost !== null) {
+    ctx.model.cost = opts.cost ?? OPUS_COST;
+  }
   Object.assign(ctx, {
     isIdle: () => state.idle,
     hasPendingMessages: () => state.pendingMessages,
   });
   if (opts.rewindable ?? true) {
-    setupRewindable(sm, pi, { capture: true, tokenCounts: opts.tokenCounts });
+    setupRewindable(sm, pi, {
+      capture: true,
+      tokenCounts: opts.tokenCounts ?? IDLE_TOKEN_COUNTS,
+    });
   }
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
   const fire = async (event: string, payload: Record<string, unknown> = {}) => {
@@ -12833,7 +12852,15 @@ describe("idle rewind (#153)", () => {
     ];
     assert.deepEqual(options, { triggerTurn: true });
     assert.equal(message.display, true);
-    assert.deepEqual(message.details, { maxBackgroundWait: 30 });
+    const details = message.details as {
+      maxBackgroundWait: number;
+      economics: Record<string, unknown>;
+    };
+    assert.equal(details.maxBackgroundWait, 30);
+    // The gate's numbers (#157): 200k at the leaf, 6k kept, Opus prices.
+    assert.equal(details.economics.promptTokens, 200_000);
+    assert.equal(details.economics.afterTokens, 7_200);
+    assert.equal(details.economics.fire, true);
     assert.ok(
       message.content.startsWith(
         "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nActive anchors (root → leaf, % of 1.0M):\n",
@@ -12956,14 +12983,100 @@ describe("idle rewind (#153)", () => {
 
   it("an anchor counted by another model's larger tokenizer does not block it (#154)", async () => {
     // The anchor's reply counted 200k, the live ones 150k: before − target
-    // is negative, but 40k characters were collapsed.
+    // is negative, but 400k characters (~100k tokens) were collapsed.
     const h = idleHarness({
       tokenCounts: [200_000, 150_000, 150_100, 150_200],
     });
-    appendTurn(h.sm, "u9", "x".repeat(40_000), 150_300);
+    appendTurn(h.sm, "u9", "x".repeat(400_000), 150_300);
     await h.run();
     await h.advance(60 * MINUTE);
     assert.equal(h.idleSends().length, 1);
+  });
+
+  describe("expected-savings gate (#157)", () => {
+    /** A reply whose provider usage measured this prompt. */
+    const appendMeasured = (
+      sm: SessionManager,
+      usage: { input: number; cacheRead: number; cacheWrite: number },
+      stopReason = "endTurn",
+    ) => {
+      sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "u" }],
+      } as never);
+      return sm.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "a" }],
+        api: "anthropic",
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+        stopReason,
+        timestamp: Date.now(),
+        usage: {
+          ...usage,
+          output: 10,
+          totalTokens: usage.input + usage.cacheRead + usage.cacheWrite + 10,
+          cost: ZERO_COST,
+        },
+      } as never);
+    };
+    const fires = async (h: ReturnType<typeof idleHarness>) => {
+      await h.run();
+      await h.advance(60 * MINUTE);
+      return h.idleSends().length;
+    };
+
+    it("fires on a large context at Opus prices", async () => {
+      assert.equal(await fires(idleHarness()), 1);
+    });
+
+    it("skips a context too small to pay, past the token floor", async () => {
+      // 30k at the leaf, 6k at start: 24k clears the 4k floor, not $0.05.
+      const h = idleHarness({ tokenCounts: [6_000, 10_000, 20_000, 30_000] });
+      assert.equal(await fires(h), 0);
+    });
+
+    it("skips a model without prices, or with zero prices", async () => {
+      assert.equal(await fires(idleHarness({ cost: null })), 0);
+      const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      assert.equal(await fires(idleHarness({ cost: free })), 0);
+    });
+
+    it("prices the miss at input when the model has no cache-write price", async () => {
+      const h = idleHarness({ cost: { ...OPUS_COST, cacheWrite: 0 } });
+      assert.equal(await fires(h), 1);
+    });
+
+    it("reads prices from the current model (model switch)", async () => {
+      const h = idleHarness();
+      // A model ~40x cheaper than Opus: the same rewind no longer pays.
+      if (h.ctx.model) {
+        h.ctx.model.cost = {
+          input: 0.1,
+          output: 0.5,
+          cacheRead: 0.01,
+          cacheWrite: 0.125,
+        };
+      }
+      assert.equal(await fires(h), 0);
+    });
+
+    it("uses the last reply's measured prompt over the estimate", async () => {
+      const small = idleHarness();
+      appendMeasured(small.sm, {
+        input: 5,
+        cacheRead: 25_000,
+        cacheWrite: 1_000,
+      });
+      assert.equal(await fires(small), 0);
+      const large = idleHarness();
+      appendMeasured(large.sm, {
+        input: 5,
+        cacheRead: 195_000,
+        cacheWrite: 1_000,
+      });
+      assert.equal(await fires(large), 1);
+    });
   });
 
   it("stays off while the tool is inactive", async () => {
@@ -12990,7 +13103,10 @@ describe("idle rewind (#153)", () => {
       { content: string; details: unknown },
     ];
     assert.ok(message.content.includes("No activity for 2m "));
-    assert.deepEqual(message.details, { maxBackgroundWait: 2 });
+    assert.equal(
+      (message.details as { maxBackgroundWait: number }).maxBackgroundWait,
+      2,
+    );
   });
 
   describe("modes", () => {
@@ -13075,25 +13191,27 @@ describe("idle rewind (#153)", () => {
   });
 
   describe("cache-miss note", () => {
-    it("is appended before the message with the latest missCost, when notices are on", async () => {
+    it("is appended before the message with the gate's missAvoided, when notices are on (#157)", async () => {
       const h = idleHarness({
         settings: { cacheWarming: "idle", notices: { cacheMisses: true } },
       });
       await h.run();
+      // pi's own estimate no longer feeds the note.
       await h.fire("cache_warming_decision", { missCost: 0.5, warmCost: 0.04 });
-      await h.fire("cache_warming_decision", {
-        missCost: 0.84,
-        warmCost: 0.04,
-      });
       await h.advance(60 * MINUTE);
+      // 5 $/M × (200k − 7.2k) = $0.964.
       assert.deepEqual(h.pi.appendEntryCalls, [
         [
           IDLE_REWIND_NOTE_TYPE,
           {
-            text: "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply (~$0.84)",
+            text: "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply (~$0.96)",
           },
         ],
       ]);
+      const [message] = h.idleSends()[0] as [
+        { details: { economics: { missAvoided: number } } },
+      ];
+      assert.ok(Math.abs(message.details.economics.missAvoided - 0.964) < 1e-9);
       assert.equal(h.idleSends().length, 1);
       const noteIndex = h.sm
         .getEntries()
@@ -13103,22 +13221,14 @@ describe("idle rewind (#153)", () => {
       assert.ok(noteIndex >= 0);
     });
 
-    it("drops a cost under a cent, and an estimate from a previous stretch", async () => {
+    it("reads the legacy showCacheMissNotices setting", async () => {
       const h = idleHarness({
         settings: { cacheWarming: "idle", showCacheMissNotices: true },
       });
-      await h.fire("cache_warming_decision", { missCost: 2 });
       await h.run();
-      await h.fire("cache_warming_decision", { missCost: 0.004 });
       await h.advance(60 * MINUTE);
-      assert.deepEqual(h.pi.appendEntryCalls, [
-        [
-          IDLE_REWIND_NOTE_TYPE,
-          {
-            text: "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply",
-          },
-        ],
-      ]);
+      assert.equal(h.pi.appendEntryCalls.length, 1);
+      assert.equal(h.idleSends().length, 1);
     });
 
     it("is not written with notices off", async () => {
@@ -13477,5 +13587,48 @@ describe("anchor cache marker in the summary request (#159)", () => {
       await fireRequest(f.pi, f.ctx, { model: "gpt", input: [] }),
       undefined,
     );
+  });
+});
+
+describe("lastPromptTokens (#157)", () => {
+  const reply = (
+    sm: SessionManager,
+    usage: Record<string, number>,
+    stopReason = "endTurn",
+  ) =>
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "a" }],
+      api: "anthropic",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      stopReason,
+      timestamp: Date.now(),
+      usage: { ...usageOf(0), ...usage },
+    } as never);
+
+  it("is input + cacheRead + cacheWrite of the latest measured reply", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    reply(sm, { input: 1, cacheRead: 10, cacheWrite: 100 });
+    assert.equal(lastPromptTokens(sm), 111);
+    reply(sm, { input: 2, cacheRead: 20, cacheWrite: 200 });
+    assert.equal(lastPromptTokens(sm), 222);
+  });
+
+  it("skips aborted and errored replies, and replies without the counts", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    reply(sm, { input: 3, cacheRead: 30, cacheWrite: 300 });
+    reply(sm, { input: 9_999 }, "aborted");
+    reply(sm, { input: 9_999 }, "error");
+    reply(sm, { totalTokens: 50_000 });
+    assert.equal(lastPromptTokens(sm), 333);
+  });
+
+  it("is undefined with no measured reply, or across a branch summary", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    assert.equal(lastPromptTokens(sm), undefined);
+    const id = reply(sm, { input: 4, cacheRead: 40, cacheWrite: 400 });
+    sm.branchWithSummary(id, "summary");
+    assert.equal(lastPromptTokens(sm), undefined);
   });
 });

@@ -1,5 +1,6 @@
 /**
- * Tests for the idle-rewind copy builders (#153). Byte-exact: the strings
+ * Tests for the idle-rewind copy builders (#153) and the expected-savings
+ * gate (#157). Byte-exact: the strings
  * are model-facing (the message, the done line) or user-facing (the note,
  * the warning).
  */
@@ -10,10 +11,17 @@ import {
   buildIdleRewindNoteText,
   buildIdleRewindText,
   buildIdleRewindWarning,
+  evaluateIdleRewind,
   formatIdleMinutes,
+  IDLE_REWIND_APPENDED_TOKENS,
   IDLE_REWIND_CUSTOM_TYPE,
   IDLE_REWIND_DONE_TEXT,
+  IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS,
   IDLE_REWIND_NOTE_TYPE,
+  IDLE_REWIND_OUTPUT_TOKENS,
+  IDLE_REWIND_RETURN_PROBABILITY,
+  IDLE_REWIND_SUMMARY_TOKENS,
+  type IdleRewindPrice,
   PI_IDLE_WARMING_MINUTES,
 } from "./idle-rewind.ts";
 import { buildRewindDoneText } from "./index.ts";
@@ -115,5 +123,105 @@ describe("idle-rewind copy (#153)", () => {
       lateCount: 1,
     });
     assert.ok(!late.includes(IDLE_REWIND_DONE_TEXT));
+  });
+});
+
+describe("idle-rewind expected savings (#157)", () => {
+  // Opus 5.5, $/M: input 4, output 20, cache read 0.2, cache write 5.
+  const OPUS = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
+  const linear =
+    (rates: typeof OPUS): IdleRewindPrice =>
+    (t) =>
+      ((t.input ?? 0) * rates.input +
+        (t.output ?? 0) * rates.output +
+        (t.cacheRead ?? 0) * rates.cacheRead +
+        (t.cacheWrite ?? 0) * rates.cacheWrite) /
+      1_000_000;
+  const opus = linear(OPUS);
+  const near = (actual: number, expected: number) =>
+    assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≠ ${expected}`);
+
+  it("constants mirror pi's cache warming and the measured return rate", () => {
+    assert.equal(IDLE_REWIND_RETURN_PROBABILITY, 0.65);
+    assert.equal(IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS, 0.05);
+    assert.equal(IDLE_REWIND_SUMMARY_TOKENS, 1_200);
+    assert.equal(IDLE_REWIND_APPENDED_TOKENS, 2_000);
+    assert.deepEqual(IDLE_REWIND_OUTPUT_TOKENS, {
+      idle: 300,
+      summary: 1_500,
+      after: 200,
+    });
+  });
+
+  it("prices the three turns and the avoided miss", () => {
+    // P 70k, 44k collapsed: K 26k, S 27.2k.
+    const e = evaluateIdleRewind(70_000, 44_000, opus, true);
+    assert.equal(e.promptTokens, 70_000);
+    assert.equal(e.afterTokens, 27_200);
+    near(e.missAvoided, (5 * (70_000 - 27_200)) / 1e6);
+    near(
+      e.rewindCost,
+      (0.2 * 70_000 + 20 * 300) / 1e6 +
+        (0.2 * 70_000 + 20 * 1_500) / 1e6 +
+        (0.2 * 26_000 + 5 * 2_000 + 20 * 200) / 1e6,
+    );
+    near(e.expectedSavings, 0.65 * e.missAvoided - e.rewindCost);
+    assert.equal(e.returnProbability, 0.65);
+    assert.equal(e.economicsAvailable, true);
+    assert.equal(e.fire, true);
+  });
+
+  it("Opus break-even: 70k fires, 60k does not (26k kept)", () => {
+    assert.equal(evaluateIdleRewind(70_000, 44_000, opus, true).fire, true);
+    assert.equal(evaluateIdleRewind(60_000, 34_000, opus, true).fire, false);
+  });
+
+  it("a small context does not pay", () => {
+    const e = evaluateIdleRewind(30_000, 24_000, opus, true);
+    assert.equal(e.economicsAvailable, true);
+    assert.equal(e.fire, false);
+    assert.ok(e.expectedSavings < 0.05);
+  });
+
+  it("a large context pays", () => {
+    const e = evaluateIdleRewind(200_000, 194_000, opus, true);
+    near(e.missAvoided, (5 * (200_000 - 7_200)) / 1e6);
+    assert.equal(e.fire, true);
+  });
+
+  it("uses input when the model has no cache-write price", () => {
+    const noWrite = linear({ ...OPUS, cacheWrite: 0 });
+    const e = evaluateIdleRewind(200_000, 194_000, noWrite, false);
+    near(e.missAvoided, (4 * (200_000 - 7_200)) / 1e6);
+    near(
+      e.rewindCost,
+      (0.2 * 200_000 + 20 * 300) / 1e6 +
+        (0.2 * 200_000 + 20 * 1_500) / 1e6 +
+        (0.2 * 6_000 + 4 * 2_000 + 20 * 200) / 1e6,
+    );
+    assert.equal(e.fire, true);
+  });
+
+  it("economics unavailable never fires: free model, no prompt", () => {
+    const free = evaluateIdleRewind(
+      200_000,
+      194_000,
+      linear({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+      false,
+    );
+    assert.equal(free.economicsAvailable, false);
+    assert.equal(free.fire, false);
+    const empty = evaluateIdleRewind(0, 0, opus, true);
+    assert.equal(empty.economicsAvailable, false);
+    assert.equal(empty.fire, false);
+  });
+
+  it("savings past the prompt keep the summary, never a negative miss", () => {
+    const e = evaluateIdleRewind(10_000, 50_000, opus, true);
+    assert.equal(e.afterTokens, 1_200);
+    const tiny = evaluateIdleRewind(1_000, 900, opus, true);
+    assert.equal(tiny.afterTokens, 1_000);
+    assert.equal(tiny.missAvoided, 0);
+    assert.equal(tiny.fire, false);
   });
 });
