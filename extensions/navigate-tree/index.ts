@@ -77,6 +77,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { anchorBlockKey, markAnchorInPayload } from "./anchor-cache.ts";
 import {
   aliasBaseKey,
   IDLE_REWIND_DEFAULT_MODE,
@@ -1722,6 +1723,11 @@ interface PendingRewind {
    */
   idleStarted?: boolean;
   /**
+   * The anchor cache marker (#159) of the latest summary request: where it
+   * went ("identity" freed, or "none" freed), or why it was skipped.
+   */
+  anchorMarker?: string;
+  /**
    * An ending returned as boundary drafts, not yet seen committed (#90): pi
    * drops a boundary's whole list when any handler's draft is invalid, so
    * the next event checks for the outcome entry and re-applies the ending
@@ -2720,6 +2726,8 @@ interface RewindCacheCheck {
   reportedCache: boolean;
   /** The summary request's timestamp, for the idle part of the note. */
   previousAt: number | undefined;
+  /** {@link PendingRewind.anchorMarker} of the rewind, for the note. */
+  anchorMarker: string | undefined;
 }
 
 /** Per-session idle-rewind state (#153). */
@@ -3549,7 +3557,13 @@ export function createNavigateTreeExtension(
     } catch {
       afterTokens = 0;
     }
-    armRewindCacheCheck(sm, sessionId, summaryId, summaryEntryId);
+    armRewindCacheCheck(
+      sm,
+      sessionId,
+      summaryId,
+      summaryEntryId,
+      pending.anchorMarker,
+    );
     const refreshed = refreshAgentMessages(sm);
     // A landed rewind re-arms the hint (#137): when the kept context is still
     // inside the reserve, no later observation climbs above it, so without
@@ -5153,6 +5167,33 @@ export function createNavigateTreeExtension(
     }
   });
 
+  // The anchor cache marker (#159): in the summary request only, a marker
+  // on the rewind's branch point so the turn after the rewind reads the kept
+  // context from the cache. Anthropic Messages payloads only; see
+  // anchor-cache.ts.
+  pi.on("before_provider_request", (event, ctx) => {
+    try {
+      const sm = ctx.sessionManager as SessionManager;
+      const pending = pendingRewinds.get(sm.getSessionId());
+      if (pending?.instructionSent !== true) return;
+      const entry = sm.getEntry(pending.branchPoint ?? pending.target);
+      const key = entry ? anchorBlockKey(entry) : undefined;
+      if (!key) {
+        pending.anchorMarker = "no-key";
+        return;
+      }
+      const result = markAnchorInPayload(event.payload, key);
+      if (!result.placed) {
+        pending.anchorMarker = result.reason;
+        return;
+      }
+      pending.anchorMarker = `placed (freed: ${result.freed})`;
+      return result.payload;
+    } catch {
+      // Never fail a request over a cache optimisation.
+    }
+  });
+
   pi.on("agent_settled", (_event, ctx) => {
     armIdleRewind(ctx);
   });
@@ -5201,6 +5242,7 @@ export function createNavigateTreeExtension(
     sessionId: string,
     summaryId: string,
     summaryRequestEntryId: string | undefined,
+    anchorMarker: string | undefined,
   ): void {
     try {
       let reportedCache = false;
@@ -5222,6 +5264,7 @@ export function createNavigateTreeExtension(
         summaryId,
         reportedCache,
         previousAt,
+        anchorMarker,
       });
     } catch {
       // The check is diagnostic: never fail a landed rewind over it.
@@ -5291,6 +5334,7 @@ export function createNavigateTreeExtension(
         ctx.hasUI && cacheMissNoticesOn() && rewindCacheMissWorthShowing(miss);
       pi.appendEntry(REWIND_CACHE_NOTE_TYPE, {
         ...miss,
+        ...(check.anchorMarker ? { anchorMarker: check.anchorMarker } : {}),
         text: buildRewindCacheMissText(miss),
         display,
       });
