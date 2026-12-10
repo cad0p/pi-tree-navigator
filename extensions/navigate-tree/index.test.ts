@@ -13365,3 +13365,117 @@ describe("post-rewind cache miss (#158)", () => {
     );
   });
 });
+
+// -----------------------------------------------------------------------------
+// Anchor cache marker (#159)
+// -----------------------------------------------------------------------------
+
+describe("anchor cache marker in the summary request (#159)", () => {
+  const CC = { type: "ephemeral" };
+
+  /** An Anthropic Messages payload with a Claude subscription's 4 markers. */
+  const payload = (anchorText: string) => ({
+    model: "claude-opus-5-5",
+    max_tokens: 1000,
+    tools: [{ name: "codemode", input_schema: {}, cache_control: { ...CC } }],
+    system: [
+      {
+        type: "text",
+        text: "You are Claude Code, Anthropic's official CLI for Claude.",
+        cache_control: { ...CC },
+      },
+      { type: "text", text: "system prompt", cache_control: { ...CC } },
+    ],
+    messages: [
+      { role: "user", content: "u1" },
+      { role: "assistant", content: [{ type: "text", text: anchorText }] },
+      { role: "user", content: "u2" },
+      { role: "assistant", content: [{ type: "text", text: "a2" }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "summary instruction",
+            cache_control: { ...CC },
+          },
+        ],
+      },
+    ],
+  });
+
+  async function fireRequest(
+    pi: FakePi,
+    ctx: FakeCtx,
+    p: unknown,
+  ): Promise<unknown> {
+    const handlers = pi.onCalls.get("before_provider_request") ?? [];
+    let out: unknown;
+    for (const h of handlers) {
+      const r = await h(
+        { type: "before_provider_request", payload: p } as never,
+        ctx as never,
+      );
+      if (r !== undefined) out = r;
+    }
+    return out;
+  }
+
+  it("marks the anchor only in the summary request, moving the identity marker", async () => {
+    const f = setup();
+    setupRewindable(f.sm, f.pi, { capture: true });
+    // A normal request: untouched.
+    assert.equal(await fireRequest(f.pi, f.ctx, payload("a1")), undefined);
+    await requestRewind(f);
+    const out = (await fireRequest(f.pi, f.ctx, payload("a1"))) as
+      | ReturnType<typeof payload>
+      | undefined;
+    assert.ok(out, "the summary request is marked");
+    assert.equal("cache_control" in out.system[0], false);
+    assert.deepEqual(out.messages[1].content, [
+      { type: "text", text: "a1", cache_control: CC },
+    ]);
+    assert.equal((JSON.stringify(out).match(/cache_control/g) ?? []).length, 4);
+
+    // The landed rewind's #158 note says where the marker went.
+    (f.pi.pi as unknown as { getSettings: () => unknown }).getSettings =
+      () => ({});
+    await summaryTurn(f, SUMMARY_TEXT, "stop", { commit: true });
+    for (const h of f.pi.onCalls.get("message_end") ?? []) {
+      await h(
+        {
+          type: "message_end",
+          message: {
+            ...assistantMessage([{ type: "text", text: "continuing" }], "stop"),
+            usage: { input: 4, cacheRead: 2669, cacheWrite: 26_256 },
+          },
+        } as never,
+        f.ctx as never,
+      );
+    }
+    const note = f.pi.appendEntryCalls.find(
+      ([type]) => type === REWIND_CACHE_NOTE_TYPE,
+    )?.[1] as Record<string, unknown> | undefined;
+    assert.equal(note?.anchorMarker, "placed (freed: identity)");
+  });
+
+  it("anchor block not in the payload: the request goes out unchanged", async () => {
+    const f = setup();
+    setupRewindable(f.sm, f.pi, { capture: true });
+    await requestRewind(f);
+    assert.equal(
+      await fireRequest(f.pi, f.ctx, payload("something else")),
+      undefined,
+    );
+  });
+
+  it("a non-Anthropic payload: unchanged", async () => {
+    const f = setup();
+    setupRewindable(f.sm, f.pi, { capture: true });
+    await requestRewind(f);
+    assert.equal(
+      await fireRequest(f.pi, f.ctx, { model: "gpt", input: [] }),
+      undefined,
+    );
+  });
+});
