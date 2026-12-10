@@ -15,6 +15,7 @@ All notable changes to this project will be documented in this file.
 - *(anchor)* Automatic start anchor at the first user prompt by default (closes #116, closes #104)
 - *(anchor)* Cap the active branch at maxAnchors (default 10) (closes #141)
 - *(hint)* Resolve modelOverrides through pi-fallback-provider alias providers (closes #151)
+- *(idle-rewind)* Ask for a rewind after maxBackgroundWait idle, while the prompt cache is warm (closes #153)
 
 ### 🐛 Bug Fixes
 
