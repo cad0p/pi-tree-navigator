@@ -55,10 +55,17 @@ import {
   splitContextEstimate,
 } from "./context-tokens.ts";
 import { formatPct1, MAX_NAME_LENGTH, TOOL_NAME } from "./helpers.ts";
+import {
+  IDLE_REWIND_CONFIRM_DELAY_MS,
+  IDLE_REWIND_CUSTOM_TYPE,
+  IDLE_REWIND_DONE_TEXT,
+  IDLE_REWIND_NOTE_TYPE,
+} from "./idle-rewind.ts";
 import navigateTreeDefault, {
   __testHooks,
   ANCHOR_MANDATE,
   anchorBranchPoint,
+  type BackgroundWorkApi,
   buildLateEntriesNote,
   buildRewindAcceptedText,
   buildRewindDoneText,
@@ -6583,7 +6590,7 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     assert.ok(text.includes(`≥${MIN_SUMMARY_FOCUS_LENGTH}-char focus`));
   });
 
-  it("registers the two rewind-hygiene promptGuidelines byte-exactly and in order", () => {
+  it("registers the one rewind-hygiene promptGuideline byte-exactly (#153 removed the pending-question bullet)", () => {
     // Exact array length + per-element byte equality + order (the 2026-09-13
     // reflection's Lesson 3: `includes`-only pins pass under reordering).
     // These bullets are static and NOT config-gated — `registerTool` fixes
@@ -6594,7 +6601,6 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     assert.ok(Array.isArray(guidelines), "promptGuidelines must be registered");
     const expected = [
       "navigate_tree: when rewinding, prefer the oldest anchor that keeps what you'd otherwise re-read or re-derive; persist durable findings to files first.",
-      "navigate_tree: don't rewind while a user decision or unresolved question is pending — ask the user instead.",
     ];
     assert.equal(
       guidelines?.length,
@@ -12591,5 +12597,504 @@ describe("rewind keeps the anchor's whole turn (#97)", () => {
       .find((line) => /\bmark\b/.test(line));
     assert.ok(row, "list shows mark");
     assert.ok(row.includes(atTurnEnd), `row ${row} shows ${atTurnEnd}`);
+  });
+});
+
+// =============================================================================
+// idle rewind (#153)
+// =============================================================================
+
+interface FakeTimer {
+  fn: () => void;
+  at: number;
+  cleared: boolean;
+  ran: boolean;
+}
+
+const MINUTE = 60_000;
+
+function idleHarness(
+  opts: {
+    hasUI?: boolean;
+    maxBackgroundWait?: number;
+    settings?: Record<string, unknown> | null;
+    loadFails?: boolean;
+    rewindable?: boolean;
+    tokenCounts?: number[];
+  } = {},
+) {
+  const sm = SessionManager.inMemory("/tmp");
+  const pi = makeFakePi(sm);
+  const state = {
+    clock: 10 * MINUTE,
+    timers: [] as FakeTimer[],
+    items: [] as unknown[],
+    snapshotThrows: false,
+    snapshots: 0,
+    idle: true,
+    pendingMessages: false,
+    maxBackgroundWait: opts.maxBackgroundWait ?? 30,
+  };
+  const settings =
+    opts.settings === undefined ? { cacheWarming: "idle" } : opts.settings;
+  if (settings !== null) {
+    (pi.pi as unknown as { getSettings: () => unknown }).getSettings = () =>
+      settings;
+  }
+  const api: BackgroundWorkApi = {
+    readBackgroundWorkPolicy: () => ({
+      policy: { maxBackgroundWait: state.maxBackgroundWait },
+    }),
+    snapshotBackgroundWork: () => {
+      state.snapshots++;
+      if (state.snapshotThrows) throw new Error("provider broke");
+      return { items: state.items };
+    },
+    sessionIdentityForms: (s) => [s.getSessionId()],
+  };
+  createNavigateTreeExtension(pi.pi, () => undefined, {
+    loadBackgroundWork: async () => (opts.loadFails ? undefined : api),
+    setTimer: (fn, ms) => {
+      const timer: FakeTimer = {
+        fn,
+        at: state.clock + ms,
+        cleared: false,
+        ran: false,
+      };
+      state.timers.push(timer);
+      return timer;
+    },
+    clearTimer: (handle) => {
+      (handle as FakeTimer).cleared = true;
+    },
+    now: () => state.clock,
+  });
+  const tool = pi.registered[0];
+  const ctx = makeCtx(sm, { hasUI: opts.hasUI ?? true });
+  Object.assign(ctx, {
+    isIdle: () => state.idle,
+    hasPendingMessages: () => state.pendingMessages,
+  });
+  if (opts.rewindable ?? true) {
+    setupRewindable(sm, pi, { capture: true, tokenCounts: opts.tokenCounts });
+  }
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    for (const handler of pi.onCalls.get(event) ?? []) {
+      await handler({ type: event, ...payload } as never, ctx as never);
+    }
+    await flush();
+  };
+  const advance = async (ms: number) => {
+    const target = state.clock + ms;
+    for (;;) {
+      const due = state.timers
+        .filter((t) => !t.cleared && !t.ran && t.at <= target)
+        .sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      state.clock = due.at;
+      due.ran = true;
+      due.fn();
+      await flush();
+    }
+    state.clock = target;
+  };
+  /** A run: request start (busy), then settle (idle). */
+  const run = async (requestToSettleMs = 5_000) => {
+    state.idle = false;
+    await fire("agent_start");
+    await fire("before_provider_request", { payload: {} });
+    state.clock += requestToSettleMs;
+    state.idle = true;
+    await fire("agent_settled");
+  };
+  const idleSends = () =>
+    pi.sendMessageCalls.filter(
+      (args) =>
+        (args[0] as { customType?: string }).customType ===
+        IDLE_REWIND_CUSTOM_TYPE,
+    );
+  const liveTimers = () => state.timers.filter((t) => !t.cleared && !t.ran);
+  return {
+    sm,
+    pi,
+    ctx,
+    tool,
+    state,
+    fire,
+    advance,
+    run,
+    idleSends,
+    liveTimers,
+  };
+}
+
+describe("idle rewind (#153)", () => {
+  it("sends the idle message maxBackgroundWait after the last request started, after a second check", async () => {
+    const h = idleHarness();
+    await h.run(5_000);
+    // Due 30m after the request, i.e. 30m − 5s after the settle.
+    await h.advance(30 * MINUTE - 5_000 - 1);
+    assert.equal(h.idleSends().length, 0);
+    await h.advance(1);
+    assert.equal(h.idleSends().length, 0, "the second check is still due");
+    assert.equal(h.state.snapshots, 1);
+    await h.advance(IDLE_REWIND_CONFIRM_DELAY_MS);
+    assert.equal(h.state.snapshots, 2);
+    const sends = h.idleSends();
+    assert.equal(sends.length, 1);
+    const [message, options] = sends[0] as [
+      {
+        customType: string;
+        content: string;
+        display: boolean;
+        details: unknown;
+      },
+      unknown,
+    ];
+    assert.deepEqual(options, { triggerTurn: true });
+    assert.equal(message.display, true);
+    assert.deepEqual(message.details, { maxBackgroundWait: 30 });
+    assert.ok(
+      message.content.startsWith(
+        "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nActive anchors (root → leaf, % of 1.0M):\n",
+      ),
+      message.content,
+    );
+    assert.match(message.content, /% {2}start$/m);
+  });
+
+  it("counts from the settle when no request was seen", async () => {
+    const h = idleHarness();
+    await h.fire("agent_settled");
+    await h.advance(30 * MINUTE - 1);
+    assert.equal(h.state.snapshots, 0);
+    await h.advance(1 + IDLE_REWIND_CONFIRM_DELAY_MS);
+    assert.equal(h.idleSends().length, 1);
+  });
+
+  it("ignores requests sent while idle (cache warms)", async () => {
+    const h = idleHarness();
+    await h.run(0);
+    await h.advance(10 * MINUTE);
+    // A warm replays the request while idle: it must not move the clock.
+    await h.fire("before_provider_request", { payload: {} });
+    await h.advance(20 * MINUTE + IDLE_REWIND_CONFIRM_DELAY_MS);
+    assert.equal(h.idleSends().length, 1);
+  });
+
+  it("a new run or input cancels the stretch", async () => {
+    for (const event of ["agent_start", "input"]) {
+      const h = idleHarness();
+      await h.run();
+      await h.advance(10 * MINUTE);
+      await h.fire(event, { source: "interactive", text: "hi" });
+      await h.advance(60 * MINUTE);
+      assert.equal(h.idleSends().length, 0, event);
+      assert.equal(h.state.snapshots, 0, event);
+    }
+  });
+
+  it("pending background work, a throwing snapshot, a busy agent or queued messages skip the stretch without re-arming", async () => {
+    const cases: Array<
+      [string, (s: ReturnType<typeof idleHarness>["state"]) => void]
+    > = [
+      [
+        "items",
+        (s) => {
+          s.items = [{ id: "x", sessionId: "s" }];
+        },
+      ],
+      [
+        "throws",
+        (s) => {
+          s.snapshotThrows = true;
+        },
+      ],
+      [
+        "busy",
+        (s) => {
+          s.idle = false;
+        },
+      ],
+      [
+        "queued",
+        (s) => {
+          s.pendingMessages = true;
+        },
+      ],
+    ];
+    for (const [name, spoil] of cases) {
+      const h = idleHarness();
+      await h.run();
+      await h.advance(30 * MINUTE - 5_000);
+      // First check passed; spoil the second one.
+      spoil(h.state);
+      await h.advance(IDLE_REWIND_CONFIRM_DELAY_MS);
+      assert.equal(h.idleSends().length, 0, name);
+      assert.equal(h.liveTimers().length, 0, name);
+      // Spoiled before the first check.
+      const g = idleHarness();
+      await g.run();
+      spoil(g.state);
+      await g.advance(60 * MINUTE);
+      assert.equal(g.idleSends().length, 0, name);
+      assert.equal(g.liveTimers().length, 0, name);
+    }
+  });
+
+  it("fires once per stretch: its own turn does not re-arm; only the user's input does", async () => {
+    const h = idleHarness();
+    await h.run();
+    await h.advance(30 * MINUTE);
+    assert.equal(h.idleSends().length, 1);
+    // The turn the message started settles: no timer.
+    await h.run();
+    assert.equal(h.liveTimers().length, 0);
+    // An extension's input is not the user's.
+    await h.fire("input", { source: "extension", text: "wake" });
+    await h.run();
+    assert.equal(h.liveTimers().length, 0);
+    await h.fire("input", { source: "interactive", text: "back" });
+    await h.run();
+    assert.equal(h.liveTimers().length, 1);
+    await h.advance(30 * MINUTE);
+    assert.equal(h.idleSends().length, 2);
+  });
+
+  it("needs an anchor and a rewind the min-savings floor accepts", async () => {
+    const none = idleHarness({ rewindable: false });
+    appendTurn(none.sm, "u1", "a1", 50_000);
+    await none.run();
+    await none.advance(60 * MINUTE);
+    assert.equal(none.idleSends().length, 0);
+    // Everything after the only anchor is below the floor.
+    const small = idleHarness({ tokenCounts: [6_000, 6_100, 6_200, 6_300] });
+    await small.run();
+    await small.advance(60 * MINUTE);
+    assert.equal(small.idleSends().length, 0);
+  });
+
+  it("stays off while the tool is inactive", async () => {
+    const h = idleHarness();
+    await fireBeforeAgentStart(h.pi, h.ctx as never, ["read"]);
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 0);
+  });
+
+  it("without the background-work package it never fires", async () => {
+    const h = idleHarness({ loadFails: true });
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 0);
+    assert.equal(h.state.timers.length, 0);
+  });
+
+  it("uses maxBackgroundWait as read at the settle", async () => {
+    const h = idleHarness({ maxBackgroundWait: 2 });
+    await h.run(0);
+    await h.advance(2 * MINUTE + IDLE_REWIND_CONFIRM_DELAY_MS);
+    const [message] = h.idleSends()[0] as [
+      { content: string; details: unknown },
+    ];
+    assert.ok(message.content.includes("No activity for 2m "));
+    assert.deepEqual(message.details, { maxBackgroundWait: 2 });
+  });
+
+  describe("modes", () => {
+    let fixture: ConfigFixture | undefined;
+    afterEach(() => {
+      if (fixture) cleanupConfigFixture(fixture);
+      fixture = undefined;
+    });
+    const withMode = async (mode: unknown, hasUI: boolean) => {
+      const h = idleHarness({ hasUI });
+      fixture = makeConfigFixture();
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ idleRewindAfterBackgroundWait: mode }),
+      );
+      Object.assign(h.ctx, { cwd: fixture.projectDir });
+      await runSessionStart(h.pi, h.ctx, fixture);
+      if (fixture) cleanupConfigFixture(fixture);
+      fixture = undefined;
+      await h.run();
+      await h.advance(60 * MINUTE);
+      return h.idleSends().length;
+    };
+
+    it("ui (the default) fires only with a UI", async () => {
+      assert.equal(await withMode("ui", true), 1);
+      assert.equal(await withMode("ui", false), 0);
+      assert.equal(await withMode(true, false), 0);
+      const headless = idleHarness({ hasUI: false });
+      await headless.run();
+      await headless.advance(60 * MINUTE);
+      assert.equal(headless.idleSends().length, 0);
+    });
+
+    it("always fires headless too", async () => {
+      assert.equal(await withMode("always", false), 1);
+    });
+
+    it("off never fires", async () => {
+      assert.equal(await withMode("off", true), 0);
+      assert.equal(await withMode(false, true), 0);
+    });
+  });
+
+  describe("cold-cache warning", () => {
+    it("warns once when cacheWarming is not idle, and still sends", async () => {
+      const h = idleHarness({ settings: { cacheWarming: "streaming" } });
+      await h.run();
+      await h.run();
+      const warnings = h.ctx.notifyCalls.filter(
+        ([, type]) => type === "warning",
+      );
+      assert.deepEqual(warnings, [
+        [
+          'navigate_tree: the idle rewind fires after maxBackgroundWait (30m), but pi\'s cacheWarming is "streaming", not "idle": the prompt cache expires a few minutes after the last reply, so the rewind may miss it.',
+          "warning",
+        ],
+      ]);
+      await h.advance(60 * MINUTE);
+      assert.equal(h.idleSends().length, 1);
+    });
+
+    it("warns when maxBackgroundWait is past pi's idle warming window", async () => {
+      const h = idleHarness({ maxBackgroundWait: 45 });
+      await h.run();
+      assert.deepEqual(h.ctx.notifyCalls, [
+        [
+          "navigate_tree: the idle rewind fires after maxBackgroundWait (45m), but pi keeps the prompt cache warm for only 30m after the last request, so the rewind may miss it.",
+          "warning",
+        ],
+      ]);
+    });
+
+    it("is silent at 30m with idle warming, without a UI, or on pi without getSettings", async () => {
+      const ok = idleHarness();
+      await ok.run();
+      assert.deepEqual(ok.ctx.notifyCalls, []);
+      const old = idleHarness({ settings: null });
+      await old.run();
+      assert.deepEqual(old.ctx.notifyCalls, []);
+    });
+  });
+
+  describe("cache-miss note", () => {
+    it("is appended before the message with the latest missCost, when notices are on", async () => {
+      const h = idleHarness({
+        settings: { cacheWarming: "idle", notices: { cacheMisses: true } },
+      });
+      await h.run();
+      await h.fire("cache_warming_decision", { missCost: 0.5, warmCost: 0.04 });
+      await h.fire("cache_warming_decision", {
+        missCost: 0.84,
+        warmCost: 0.04,
+      });
+      await h.advance(60 * MINUTE);
+      assert.deepEqual(h.pi.appendEntryCalls, [
+        [
+          IDLE_REWIND_NOTE_TYPE,
+          {
+            text: "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply (~$0.84)",
+          },
+        ],
+      ]);
+      assert.equal(h.idleSends().length, 1);
+      const noteIndex = h.sm
+        .getEntries()
+        .findIndex(
+          (e) => e.type === "custom" && e.customType === IDLE_REWIND_NOTE_TYPE,
+        );
+      assert.ok(noteIndex >= 0);
+    });
+
+    it("drops a cost under a cent, and an estimate from a previous stretch", async () => {
+      const h = idleHarness({
+        settings: { cacheWarming: "idle", showCacheMissNotices: true },
+      });
+      await h.fire("cache_warming_decision", { missCost: 2 });
+      await h.run();
+      await h.fire("cache_warming_decision", { missCost: 0.004 });
+      await h.advance(60 * MINUTE);
+      assert.deepEqual(h.pi.appendEntryCalls, [
+        [
+          IDLE_REWIND_NOTE_TYPE,
+          {
+            text: "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply",
+          },
+        ],
+      ]);
+    });
+
+    it("is not written with notices off", async () => {
+      const off = idleHarness();
+      await off.run();
+      await off.advance(60 * MINUTE);
+      assert.equal(off.idleSends().length, 1);
+      assert.deepEqual(off.pi.appendEntryCalls, []);
+    });
+
+    it("renders as one warning-coloured row", () => {
+      const h = idleHarness();
+      const renderer = h.pi.entryRenderers.get(IDLE_REWIND_NOTE_TYPE) as
+        | ((
+            entry: unknown,
+            options: unknown,
+            theme: unknown,
+          ) =>
+            | {
+                render(width: number): string[];
+              }
+            | undefined)
+        | undefined;
+      assert.ok(renderer);
+      const theme = {
+        fg: (color: string, text: string) => `<${color}>${text}`,
+      };
+      const lines = renderer(
+        { data: { text: "navigate_tree: note" } },
+        {},
+        theme,
+      )?.render(80);
+      assert.deepEqual(lines, [" <warning>navigate_tree: note"]);
+      assert.equal(renderer({ data: {} }, {}, theme), undefined);
+    });
+  });
+
+  it("a rewind the idle message started ends its done message with the idle line", async () => {
+    const h = idleHarness();
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 1);
+    await requestRewind(h);
+    await summaryTurn(h);
+    const messages = rewindMessages(h.pi);
+    const done = messages[messages.length - 1].message.content;
+    assert.ok(done.endsWith(`\n\n${IDLE_REWIND_DONE_TEXT}`), done);
+    assert.ok(!done.includes("Your next action is"), done);
+  });
+
+  it("a rewind after the user wrote again keeps the usual done message", async () => {
+    const h = idleHarness();
+    await h.run();
+    await h.advance(60 * MINUTE);
+    await h.fire("input", { source: "interactive", text: "back" });
+    await requestRewind(h);
+    await summaryTurn(h);
+    const messages = rewindMessages(h.pi);
+    const done = messages[messages.length - 1].message.content;
+    assert.ok(!done.includes(IDLE_REWIND_DONE_TEXT), done);
+  });
+
+  it("session_shutdown clears the timer", async () => {
+    const h = idleHarness();
+    await h.run();
+    assert.equal(h.liveTimers().length, 1);
+    await h.fire("session_shutdown");
+    assert.equal(h.liveTimers().length, 0);
   });
 });

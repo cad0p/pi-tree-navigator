@@ -34,6 +34,11 @@
  *     ignored; an entry without `rewindHintReserveTokens` is ignored.
  *     Aliased providers (#151) resolve the base provider's key when the
  *     exact key has no entry (see `resolveRewindHintReserve`).
+ *   - `idleRewindAfterBackgroundWait` (issue #153): after `maxBackgroundWait`
+ *     idle with no background work pending, ask the agent to rewind while the
+ *     prompt cache is still warm. `"ui"` (default; `true` is an alias) fires
+ *     only in sessions with a UI, `"always"` also in RPC / SDK sessions,
+ *     `false` / `null` / `"off"` / `"disabled"` never.
  *
  * Failure semantics (issues #44/#55; authoritative):
  *   - File-level problems (non-ENOENT read failure, invalid JSON, non-object
@@ -51,6 +56,10 @@
  *   - MAX-ANCHORS field-level problems (`maxAnchors` present but unusable)
  *     fall through like the start anchor: the cap is non-optional, and a
  *     fallback value only changes when the model is told to rewind earlier.
+ *   - IDLE-REWIND field-level problems (`idleRewindAfterBackgroundWait`
+ *     present but unusable) turn it off for the session with no cross-layer
+ *     fallback, like the hint: the feature starts a turn on its own, so a
+ *     value the user touched but got wrong must not start one.
  *   - `modelOverrides` problems (#86) are scoped to the entry: an invalid
  *     entry value disables the hint for that model only (no fallback to the
  *     base, same reasoning as the base field); shape problems warn and drop
@@ -90,6 +99,16 @@ export const MAX_ANCHORS_MAX = 1_000;
 export const MAX_ANCHORS_DEFAULT = 10;
 
 /**
+ * `idleRewindAfterBackgroundWait` (#153): when the idle rewind may fire.
+ * `"ui"` only with a UI, `"always"` also in RPC / SDK sessions, `"off"`
+ * never.
+ */
+export type IdleRewindMode = "ui" | "always" | "off";
+
+/** Default idle-rewind mode (#153): sessions with a UI only. */
+export const IDLE_REWIND_DEFAULT_MODE: IdleRewindMode = "ui";
+
+/**
  * Per-field parse outcome for `rewindHintReserveTokens`.
  *
  *   - `absent`:   no key — contributes nothing (falls through).
@@ -125,12 +144,23 @@ export type IntField =
   | { kind: "ok"; value: number }
   | { kind: "invalid" };
 
+/**
+ * Per-field parse outcome for `idleRewindAfterBackgroundWait` (#153). Merged
+ * like the hint: any present value wins; `invalid` turns the feature off.
+ */
+export type IdleRewindField =
+  | { kind: "absent" }
+  | { kind: "ok"; value: IdleRewindMode }
+  | { kind: "invalid" };
+
 /** One config layer's parsed fields (file-level failures are all-absent). */
 export interface ParsedLayer {
   hint: HintField;
   startAnchor: StartAnchorField;
   /** `maxAnchors` (#141), merged like `startAnchor`. */
   maxAnchors: IntField;
+  /** `idleRewindAfterBackgroundWait` (#153), merged like `hint`. */
+  idleRewind: IdleRewindField;
   /**
    * Per-model hint fields (#86), keyed by exact `provider/modelId`. Only
    * entries that set `rewindHintReserveTokens` (any non-absent outcome)
@@ -243,6 +273,22 @@ function parseIntField(
   return { kind: "invalid" };
 }
 
+function parseIdleRewindField(
+  record: Record<string, unknown>,
+): IdleRewindField {
+  if (!("idleRewindAfterBackgroundWait" in record)) return { kind: "absent" };
+  const value = record.idleRewindAfterBackgroundWait;
+  if (value === true) return { kind: "ok", value: "ui" };
+  if (value === false || value === null) return { kind: "ok", value: "off" };
+  if (typeof value !== "string") return { kind: "invalid" };
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === "ui" || trimmed === "always") {
+    return { kind: "ok", value: trimmed };
+  }
+  if (DISABLE_SENTINELS.has(trimmed)) return { kind: "ok", value: "off" };
+  return { kind: "invalid" };
+}
+
 /**
  * Parse one already-JSON.parsed config root. A non-object root (null, array,
  * primitive) is `unusable` — a file-level failure so the other layer can
@@ -270,6 +316,7 @@ export function parseTreeNavigatorConfig(raw: unknown): ParsedRoot {
         MAX_ANCHORS_MIN,
         MAX_ANCHORS_MAX,
       ),
+      idleRewind: parseIdleRewindField(record),
       ...parseModelOverrides(record),
     },
   };
@@ -322,6 +369,11 @@ export function mergeTreeNavigatorConfig(
       projectLayer.startAnchor,
     ),
     maxAnchors: mergeIntField(globalLayer.maxAnchors, projectLayer.maxAnchors),
+    // Like the hint: a present project value wins, `invalid` included.
+    idleRewind:
+      projectLayer.idleRewind.kind === "absent"
+        ? globalLayer.idleRewind
+        : projectLayer.idleRewind,
     // Per key, like the base hint field: a project entry wins.
     modelHints: new Map([
       ...globalLayer.modelHints,
@@ -395,6 +447,7 @@ function absentLayer(): ParsedLayer {
     hint: { kind: "absent" },
     startAnchor: { kind: "absent" },
     maxAnchors: { kind: "absent" },
+    idleRewind: { kind: "absent" },
     modelHints: new Map(),
     modelOverridesProblems: noModelOverridesProblems(),
   };
@@ -486,6 +539,11 @@ async function loadLayer(
       `navigate_tree: invalid maxAnchors in ${layer} config at ${path} — expected integer ${MAX_ANCHORS_MIN}-${MAX_ANCHORS_MAX}; falling back to the other layer's valid value, else the default ${MAX_ANCHORS_DEFAULT}.`,
     );
   }
+  if (parsed.layer.idleRewind.kind === "invalid") {
+    warnings.push(
+      `navigate_tree: invalid idleRewindAfterBackgroundWait in ${layer} config at ${path} — expected "ui" (or true), "always", or "off" (or false); idle rewind disabled for this session.`,
+    );
+  }
   return { layer: parsed.layer, warnings };
 }
 
@@ -509,6 +567,7 @@ export async function loadTreeNavigatorConfig(opts: {
     rewindHintModelReserveTokens: Map<string, number | null>;
     anchorStartAfterTurns: number;
     maxAnchors: number;
+    idleRewindAfterBackgroundWait: IdleRewindMode;
   };
   warnings: string[];
 }> {
@@ -552,6 +611,12 @@ export async function loadTreeNavigatorConfig(opts: {
         effective.maxAnchors.kind === "ok"
           ? effective.maxAnchors.value
           : MAX_ANCHORS_DEFAULT,
+      idleRewindAfterBackgroundWait:
+        effective.idleRewind.kind === "ok"
+          ? effective.idleRewind.value
+          : effective.idleRewind.kind === "invalid"
+            ? "off"
+            : IDLE_REWIND_DEFAULT_MODE,
     },
     warnings,
   };

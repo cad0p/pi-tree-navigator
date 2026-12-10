@@ -57,5 +57,8 @@
     "@earendil-works/pi-tui": ">=0.87.0",
     "typebox": "^1.0.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "@cad0p/pi-background-work": "^0.0.2"
+  }
 }

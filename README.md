@@ -45,6 +45,7 @@ This repo uses [`cad0p/semver-calver-release`](https://github.com/cad0p/semver-c
   - `@earendil-works/pi-agent-core >=0.87.0`
   - `@earendil-works/pi-ai >=0.87.0` (`isContextOverflow` / `isRecoverableLength`, the overflow checks rewind-driven compaction shares with pi)
   - `typebox ^1.0.0` (used to declare the tool's parameter schema; bundled with pi but listed explicitly so a standalone install resolves correctly).
+- Runtime dependency: [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work), loaded on first use by the [idle rewind](#idle-rewind) for `maxBackgroundWait` and the pending-work snapshot. If it cannot be loaded, the idle rewind stays off; nothing else uses it.
 - The reflection bootstrap depends on plain (not `#`-private) internal pi/agent fields: `AgentSession.prototype.prompt` (patched for session capture) and `agent.state.messages` (refreshed after a rewind so the next prompt snapshots the rewound chain). After a rewind the extension also emits `session_tree` through the captured session's plain `_extensionRunner` field (#79; see [History-mirroring providers](#history-mirroring-providers-pi-claude-bridge)). Per-turn in-loop context refresh runs through the **public** `context` extension event (see “In-loop context refresh” below) — no `agent.prepareNextTurn*` reflection. The rewind's same-run continuation relies on pi's `turn_end` boundary contract (handlers awaited before the steering drain, returned entries committed, `continue` honoured; public since 0.87). Verified against pi 1.3.0 via `scripts/pi-upstream-probe.mjs`.
 
 ## What you get
@@ -65,7 +66,7 @@ Labels are unique on the active branch: `anchor` refuses a `name` and `rewind` r
 
 ## Configuration (`tree-navigator.json`)
 
-The rewind hint, the automatic start anchor and the anchor cap read one two-layer config file:
+The rewind hint, the automatic start anchor, the anchor cap and the idle rewind read one two-layer config file:
 
 | Layer | Path |
 |---|---|
@@ -73,7 +74,7 @@ The rewind hint, the automatic start anchor and the anchor cap read one two-laye
 | Project | `join(cwd, CONFIG_DIR_NAME, "tree-navigator.json")` (`.pi/` by default; read only when the project is trusted — untrusted projects are ignored silently) |
 
 ```json
-{ "rewindHintReserveTokens": 50000, "anchorStartAfterTurns": 0, "maxAnchors": 10 }
+{ "rewindHintReserveTokens": 50000, "anchorStartAfterTurns": 0, "maxAnchors": 10, "idleRewindAfterBackgroundWait": "ui" }
 ```
 
 A project key, when present, wins (including the hint's disable sentinels); absent → global; absent everywhere → the field's default. File-level problems (non-ENOENT read error, invalid JSON, non-object root) warn and make that layer contribute nothing for *every* field, so the other layer still applies; a missing file is silent. Each field-level invalid value emits its own field-scoped warning when the session has a UI (headless sessions stay silent, like every `ui.notify`).
@@ -116,7 +117,7 @@ Enable it with `rewindHintReserveTokens` (see [Configuration](#configuration-tre
 - One hint per crossing: fires when `tokens left <= reserve`, re-arms after the tokens left climb back above it (a rewind or compaction) or when a rewind lands, so a rewind that leaves the context inside the reserve gets a fresh hint on the next turn; no escalation, no re-fire while spent.
 - **Removed in 0.3.0: `rewindHintAtPercent`.** A percentage meant very different budgets on different windows (90% leaves 100k on 1M but 10k on 100k). The key is now ignored with a field-scoped warning pointing at `rewindHintReserveTokens`; migrate by picking the tokens you want left (e.g. `"90"` on a 1M window → `100000`).
 
-When the crossing has at least one `anchor:` label on the active branch, the agent receives a persisted custom message naming every active anchor with its cumulative context percentage — so the model knows a rewind target exists (including the automatic `start`) without a `list` call. The message prints the percentage only, not a tokens-left count: a model reads "N tokens left" as "I am running out of tokens" and stalls instead of rewinding (#114). Mid-run this steers the running loop (one reaction turn in the same run); when the agent is idle it only appends and waits for the user's next prompt, so an idle-agent rewind stays user-confirmed:
+When the crossing has at least one `anchor:` label on the active branch, the agent receives a persisted custom message naming every active anchor with its cumulative context percentage — so the model knows a rewind target exists (including the automatic `start`) without a `list` call. The message prints the percentage only, not a tokens-left count: a model reads "N tokens left" as "I am running out of tokens" and stalls instead of rewinding (#114). Mid-run this steers the running loop (one reaction turn in the same run); when the agent is idle it only appends and waits for the user's next prompt, so a rewind the hint asks for while idle stays user-confirmed (the [idle rewind](#idle-rewind) is the one feature that starts a turn while idle):
 
 ```text
 [navigate_tree hint] Context is at 95.2% of 1.0M. Persist what matters to files now, then rewind to the oldest appropriate anchor.
@@ -152,7 +153,9 @@ Different models need different budgets: a model that writes long summaries or g
 
 ### Rewind hygiene (always on)
 
-Independent of the hint, the tool ships two static `promptGuidelines` bullets, present whenever `navigate_tree` is active: **when rewinding, prefer the oldest anchor that keeps what you'd otherwise re-read or re-derive**, persisting durable findings to files first; and **don't rewind while a user decision or unresolved question is pending** — ask the user instead. The bullets are not config-gated (`registerTool` fixes the array at registration), cost ~64 tokens per request (257 chars / 4), and change the cached system-prompt prefix once per active session on upgrade (the provider-facing tool schema is unchanged).
+Independent of the hint, the tool ships one static `promptGuidelines` bullet, present whenever `navigate_tree` is active: **when rewinding, prefer the oldest anchor that keeps what you'd otherwise re-read or re-derive**, persisting durable findings to files first. The bullet is not config-gated (`registerTool` fixes the array at registration), costs ~38 tokens per request (150 chars / 4), and changes the cached system-prompt prefix once per active session on upgrade (the provider-facing tool schema is unchanged).
+
+The second bullet, "don't rewind while a user decision or unresolved question is pending — ask the user instead", was removed in #153: the [idle rewind](#idle-rewind) asks exactly an agent that ended its turn on a question to rewind. The summary instruction keeps unresolved questions unresolved, and the done message quotes the latest user messages (#135).
 
 ### Rewind-driven compaction
 
@@ -208,6 +211,45 @@ There is no limit after a landing: if the rewind freed too little and the contex
 ```
 
 The thinking level is not changed for the forced turns, so they stay cached.
+
+## Idle rewind
+
+When a session goes idle and the user comes back after the prompt cache expired, the whole context is sent again at the cache-write price (Opus 5.5 at 200k: about $1). pi's idle cache warming (`cacheWarming: "idle"`) keeps the cache alive for 30 minutes after the last request, then stops. The idle rewind uses that window: once nothing can wake the session except the user, it asks the agent to rewind while the cache is still warm. The summary turn reads the cache, and the user's next reply sends a small context instead of the whole one.
+
+**When it fires.** `maxBackgroundWait` minutes (from [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work)'s `background-work.json`, default 30) after the **start of the last provider request**, with the agent idle since. Every background-work provider wakes its session within `maxBackgroundWait` of the tool call that started the work, and all such calls ran before that request, so after this point the next turn is the user's. The value is used as is: at 30 minutes the request goes out while the cache from pi's last warm (~27 minutes) is still alive, and subagents report just before the cap (2 minutes ahead), so firing earlier would collide with them.
+
+Before sending, these must all hold, checked twice, one second apart (a provider may drop its item just before its wake arrives):
+
+- the agent is idle and no message is queued;
+- the session has no pending background work (`snapshotBackgroundWork` is empty; a provider that throws counts as pending);
+- `navigate_tree` is active, no rewind is in flight, there is an anchor, and a rewind to the oldest anchor would pass the [min-savings floor](#what-you-get).
+
+Any failed check skips the stretch. It fires at most once per idle stretch: the turn it starts does not re-arm it, and only the user's own input (typed, or an RPC prompt) does. A new run or any input cancels a pending timer.
+
+**The message** (`navigate-tree-idle-rewind`, shown in the chat, starts a turn):
+
+```text
+[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to the oldest appropriate anchor.
+Active anchors (root → leaf, % of 1.0M):
+   4.1%  start
+  12.0%  context-gathered
+```
+
+The done message of a rewind that this message started ends with `The user has not replied since before the rewind. Restate what you need from them, if anything, then end your turn.` instead of "Your next action is …": the user, not the summary's Next Steps, is what the agent waits on.
+
+**The cost note.** With pi's cache-miss notices on (`notices.cacheMisses`), the TUI also shows `navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply (~$0.84)`. The cost is pi's own miss estimate from the latest cache-warming decision of the idle stretch, printed from $0.01 up. It is a custom entry: the model never sees it.
+
+**Config.** `idleRewindAfterBackgroundWait` in `tree-navigator.json` (see [Configuration](#configuration-tree-navigatorjson)):
+
+| value | behaviour |
+|---|---|
+| `"ui"` (default; `true` is an alias) | fires only in sessions with a UI |
+| `"always"` | also fires in RPC and SDK sessions, such as subagent children. Opt-in: there, a turn nobody asked for can reach a parent as a report |
+| `false`, `null`, `"off"`, `"disabled"` | never fires |
+
+An invalid value warns and turns the feature off for the session, with no fallback to the other layer (the feature starts turns on its own). `pi -p` exits when the run settles, so it never reaches the timer.
+
+**A cold cache.** If pi's `cacheWarming` is not `"idle"`, or `maxBackgroundWait` is over 30, the cache may have expired before the timer fires. The first idle stretch of such a session shows one TUI warning; the rewind still fires, and still leaves a smaller context for the user's reply.
 
 ## Automatic start anchor
 

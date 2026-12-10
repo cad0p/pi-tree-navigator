@@ -23,6 +23,8 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   type HintField,
+  IDLE_REWIND_DEFAULT_MODE,
+  type IdleRewindField,
   type IntField,
   loadTreeNavigatorConfig,
   MAX_ANCHORS_DEFAULT,
@@ -106,12 +108,14 @@ function layer(partial: {
   hint?: HintField;
   startAnchor?: StartAnchorField;
   maxAnchors?: IntField;
+  idleRewind?: IdleRewindField;
   modelHints?: Array<[string, HintField]>;
 }): ParsedLayer {
   return {
     hint: partial.hint ?? { kind: "absent" },
     startAnchor: partial.startAnchor ?? { kind: "absent" },
     maxAnchors: partial.maxAnchors ?? { kind: "absent" },
+    idleRewind: partial.idleRewind ?? { kind: "absent" },
     modelHints: new Map(partial.modelHints ?? []),
     modelOverridesProblems: {
       notObject: false,
@@ -126,12 +130,14 @@ function cfg(
   start = START_ANCHOR_DEFAULT_TURNS,
   byModel: Array<[string, number | null]> = [],
   maxAnchors = MAX_ANCHORS_DEFAULT,
+  idleRewindAfterBackgroundWait = IDLE_REWIND_DEFAULT_MODE,
 ) {
   return {
     rewindHintReserveTokens: hint,
     rewindHintModelReserveTokens: new Map(byModel),
     anchorStartAfterTurns: start,
     maxAnchors,
+    idleRewindAfterBackgroundWait,
   };
 }
 
@@ -1371,5 +1377,109 @@ describe("modelOverrides (#86)", () => {
         warnings: [WARN_INVALID_JSON_PROJECT],
       });
     });
+  });
+});
+
+describe("idleRewindAfterBackgroundWait (#153)", () => {
+  const load = (files: Record<string, string>, projectTrusted = true) =>
+    loadTreeNavigatorConfig({
+      agentDir: AGENT_DIR,
+      projectPath: PROJECT_PATH,
+      projectTrusted,
+      readFile: readerFor(files).readFile,
+    });
+  const warnIdle = (which: "global" | "project", path: string) =>
+    `navigate_tree: invalid idleRewindAfterBackgroundWait in ${which} config at ${path} — expected "ui" (or true), "always", or "off" (or false); idle rewind disabled for this session.`;
+
+  it("defaults to ui", async () => {
+    assert.equal(IDLE_REWIND_DEFAULT_MODE, "ui");
+    const out = await load({});
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "ui");
+    assert.deepEqual(out.warnings, []);
+  });
+
+  const accepted: Array<[unknown, string]> = [
+    [true, "ui"],
+    ["ui", "ui"],
+    [" UI ", "ui"],
+    ["always", "always"],
+    ["Always", "always"],
+    [false, "off"],
+    [null, "off"],
+    ["off", "off"],
+    ["disabled", "off"],
+  ];
+  for (const [raw, mode] of accepted) {
+    it(`parses ${JSON.stringify(raw)} as ${mode}`, async () => {
+      assert.deepEqual(
+        parsedLayer({ idleRewindAfterBackgroundWait: raw }).idleRewind,
+        { kind: "ok", value: mode },
+      );
+      const out = await load({
+        [GLOBAL_PATH]: JSON.stringify({ idleRewindAfterBackgroundWait: raw }),
+      });
+      assert.equal(out.config.idleRewindAfterBackgroundWait, mode);
+      assert.deepEqual(out.warnings, []);
+    });
+  }
+
+  for (const raw of ["yes", "", 1, 0, {}, []]) {
+    it(`rejects ${JSON.stringify(raw)}: warns and turns it off`, async () => {
+      assert.deepEqual(
+        parsedLayer({ idleRewindAfterBackgroundWait: raw }).idleRewind,
+        { kind: "invalid" },
+      );
+      const out = await load({
+        [GLOBAL_PATH]: JSON.stringify({ idleRewindAfterBackgroundWait: raw }),
+      });
+      assert.equal(out.config.idleRewindAfterBackgroundWait, "off");
+      assert.deepEqual(out.warnings, [warnIdle("global", GLOBAL_PATH)]);
+    });
+  }
+
+  it("a trusted project value wins, off included", async () => {
+    const out = await load({
+      [GLOBAL_PATH]: JSON.stringify({
+        idleRewindAfterBackgroundWait: "always",
+      }),
+      [PROJECT_PATH]: JSON.stringify({ idleRewindAfterBackgroundWait: false }),
+    });
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "off");
+  });
+
+  it("an invalid project value turns it off despite a valid global (no fallback)", async () => {
+    const out = await load({
+      [GLOBAL_PATH]: JSON.stringify({
+        idleRewindAfterBackgroundWait: "always",
+      }),
+      [PROJECT_PATH]: JSON.stringify({
+        idleRewindAfterBackgroundWait: "sometimes",
+      }),
+    });
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "off");
+    assert.deepEqual(out.warnings, [warnIdle("project", PROJECT_PATH)]);
+  });
+
+  it("an untrusted project is ignored", async () => {
+    const out = await load(
+      {
+        [GLOBAL_PATH]: JSON.stringify({
+          idleRewindAfterBackgroundWait: "always",
+        }),
+        [PROJECT_PATH]: JSON.stringify({
+          idleRewindAfterBackgroundWait: false,
+        }),
+      },
+      false,
+    );
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "always");
+  });
+
+  it("merges like the hint: an absent project falls through", () => {
+    const merged = mergeTreeNavigatorConfig(
+      layer({ idleRewind: { kind: "ok", value: "always" } }),
+      layer({}),
+    );
+    assert.deepEqual(merged.idleRewind, { kind: "ok", value: "always" });
   });
 });
