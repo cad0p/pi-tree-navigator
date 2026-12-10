@@ -119,6 +119,12 @@ import {
   IDLE_REWIND_NOTE_TYPE,
 } from "./idle-rewind.ts";
 import {
+  buildRewindCacheMissText,
+  computeRewindCacheMiss,
+  REWIND_CACHE_NOTE_TYPE,
+  rewindCacheMissWorthShowing,
+} from "./rewind-cache.ts";
+import {
   buildForcedRewindText,
   buildNoAnchorText,
   buildReserveOrderWarning,
@@ -2703,6 +2709,19 @@ export interface NavigateTreeDeps {
   now?: () => number;
 }
 
+/**
+ * A landed rewind waiting for its first assistant message (#158): the
+ * branch summary it wrote, and what pi's miss detector would know about the
+ * previous request (the summary request).
+ */
+interface RewindCacheCheck {
+  summaryId: string;
+  /** The summary request reported cache activity (pi's `reportedCache`). */
+  reportedCache: boolean;
+  /** The summary request's timestamp, for the idle part of the note. */
+  previousAt: number | undefined;
+}
+
 /** Per-session idle-rewind state (#153). */
 interface IdleState {
   /** Bumped by every clear: a timer of an older generation does nothing. */
@@ -2772,6 +2791,9 @@ export function createNavigateTreeExtension(
   // Idle rewind (#153), keyed by session id; see `armIdleRewind`.
   const idleStates = new Map<string, IdleState>();
   const idleModeBySession = new Map<string, IdleRewindMode>();
+  // Post-rewind cache check (#158), keyed by session id: set when a rewind
+  // lands, consumed by the next assistant message's `message_end`.
+  const rewindCacheChecks = new Map<string, RewindCacheCheck>();
 
   // Pending in-band rewinds (#80), keyed by session id: set by the rewind
   // tool call, completed or ended by a later boundary / event (#90).
@@ -3527,6 +3549,7 @@ export function createNavigateTreeExtension(
     } catch {
       afterTokens = 0;
     }
+    armRewindCacheCheck(sm, sessionId, summaryId, summaryEntryId);
     const refreshed = refreshAgentMessages(sm);
     // A landed rewind re-arms the hint (#137): when the kept context is still
     // inside the reserve, no later observation climbs above it, so without
@@ -4154,6 +4177,7 @@ export function createNavigateTreeExtension(
       const sessionId = (ctx.sessionManager as SessionManager).getSessionId();
       dropIdleState(sessionId);
       forcedRewinds.delete(sessionId);
+      rewindCacheChecks.delete(sessionId);
     } catch {
       // Fail-open: session_start clears it too.
     }
@@ -4429,6 +4453,7 @@ export function createNavigateTreeExtension(
     maxAnchorsBySession.set(sessionId, maxAnchors);
     idleModeBySession.set(sessionId, idleMode);
     dropIdleState(sessionId);
+    rewindCacheChecks.delete(sessionId);
     // Fresh leg: the per-session gate re-arms on the next
     // `before_agent_start`; absent = fail-open in the meantime.
     toolActiveBySession.delete(sessionId);
@@ -5162,6 +5187,127 @@ export function createNavigateTreeExtension(
     } catch {
       // Stale ctx.
     }
+  });
+
+  // Post-rewind cache miss (#158)
+  //
+  // pi's miss detector resets at a branch summary, so the first turn after
+  // a rewind is never checked: its kept context (everything up to the
+  // anchor) was sent before, and a write there is re-billed. Checked once,
+  // on that turn's `message_end` (before pi persists it). Always recorded;
+  // shown with pi's cache-miss notices, from pi's own thresholds.
+  function armRewindCacheCheck(
+    sm: SessionManager,
+    sessionId: string,
+    summaryId: string,
+    summaryRequestEntryId: string | undefined,
+  ): void {
+    try {
+      let reportedCache = false;
+      let previousAt: number | undefined;
+      const entry = summaryRequestEntryId
+        ? sm.getEntry(summaryRequestEntryId)
+        : undefined;
+      if (entry?.type === "message" && entry.message.role === "assistant") {
+        const usage = entry.message.usage as
+          | { cacheRead?: number; cacheWrite?: number }
+          | undefined;
+        reportedCache = (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0) > 0;
+        previousAt =
+          typeof entry.message.timestamp === "number"
+            ? entry.message.timestamp
+            : undefined;
+      }
+      rewindCacheChecks.set(sessionId, {
+        summaryId,
+        reportedCache,
+        previousAt,
+      });
+    } catch {
+      // The check is diagnostic: never fail a landed rewind over it.
+    }
+  }
+
+  /** What the rewind appended after the branch point, as the request sends it. */
+  function tokensFromBranchSummary(sm: SessionManager): number | undefined {
+    const messages = sm.buildSessionContext().messages;
+    let at = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if ((messages[i] as { role?: string }).role === "branchSummary") {
+        at = i;
+        break;
+      }
+    }
+    if (at < 0) return undefined;
+    let total = 0;
+    for (let i = at; i < messages.length; i++) {
+      // A `system` entry restates the prompt pi sends once (see
+      // `estimateAtEntry`): not new content.
+      if ((messages[i] as { role?: string }).role === "system") continue;
+      total += estimateTokens(messages[i]);
+    }
+    return total;
+  }
+
+  pi.on("message_end", (event, ctx) => {
+    const message = event.message as
+      | { role?: string; usage?: unknown; timestamp?: unknown }
+      | undefined;
+    if (message?.role !== "assistant") return;
+    try {
+      const sm = ctx.sessionManager as SessionManager;
+      const sessionId = sm.getSessionId();
+      const check = rewindCacheChecks.get(sessionId);
+      if (!check) return;
+      rewindCacheChecks.delete(sessionId);
+      // Still the branch the rewind wrote, and no reply on it yet.
+      const branch = sm.getBranch();
+      const at = branch.findIndex((e) => e.id === check.summaryId);
+      if (at < 0) return;
+      for (let i = at + 1; i < branch.length; i++) {
+        const e = branch[i];
+        if (e.type === "message" && e.message.role === "assistant") return;
+      }
+      const newTokens = tokensFromBranchSummary(sm);
+      if (newTokens === undefined) return;
+      const messageAt =
+        typeof message.timestamp === "number" ? message.timestamp : now();
+      const readPrice = (
+        ctx.model as { cost?: { cacheRead?: unknown } } | undefined
+      )?.cost?.cacheRead;
+      const miss = computeRewindCacheMiss(
+        (message.usage ?? {}) as Parameters<typeof computeRewindCacheMiss>[0],
+        newTokens,
+        {
+          reportedCache: check.reportedCache,
+          readPricePerToken:
+            typeof readPrice === "number" ? readPrice / 1_000_000 : undefined,
+          idleMs:
+            check.previousAt === undefined ? 0 : messageAt - check.previousAt,
+        },
+      );
+      if (!miss) return;
+      const display =
+        ctx.hasUI && cacheMissNoticesOn() && rewindCacheMissWorthShowing(miss);
+      pi.appendEntry(REWIND_CACHE_NOTE_TYPE, {
+        ...miss,
+        text: buildRewindCacheMissText(miss),
+        display,
+      });
+    } catch {
+      // Diagnostic only: never throw into pi's event loop.
+    }
+  });
+
+  // The post-rewind cache note: one warning-coloured row when displayed.
+  pi.registerEntryRenderer(REWIND_CACHE_NOTE_TYPE, (entry, _options, theme) => {
+    const data = entry.data as
+      | { text?: unknown; display?: unknown }
+      | undefined;
+    if (data?.display !== true || typeof data.text !== "string") {
+      return undefined;
+    }
+    return new StyledLines([data.text], (line) => theme.fg("warning", line));
   });
 
   // The idle note: one warning-coloured row, never in context.
