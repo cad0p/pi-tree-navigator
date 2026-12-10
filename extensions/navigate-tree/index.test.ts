@@ -13239,7 +13239,7 @@ describe("idle rewind (#153)", () => {
       assert.deepEqual(off.pi.appendEntryCalls, []);
     });
 
-    it("renders as one warning-coloured row", () => {
+    it("renders as one dim row, like pi's info status (#163)", () => {
       const h = idleHarness();
       const renderer = h.pi.entryRenderers.get(IDLE_REWIND_NOTE_TYPE) as
         | ((
@@ -13261,7 +13261,7 @@ describe("idle rewind (#153)", () => {
         {},
         theme,
       )?.render(80);
-      assert.deepEqual(lines, [" <warning>navigate_tree: note"]);
+      assert.deepEqual(lines, [" <dim>navigate_tree: note"]);
       assert.equal(renderer({ data: {} }, {}, theme), undefined);
     });
   });
