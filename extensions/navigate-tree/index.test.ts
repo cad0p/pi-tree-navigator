@@ -6366,7 +6366,7 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     // Byte-exact pin (#84 moved the anchor walk into formatActiveAnchors).
     assert.equal(
       text,
-      "Rewinding to 'impl-start' (as 'done') would free only ~0.0k tokens. Rewind further back to actually free context, or keep working.\nActive anchors (root → leaf, % of 1.0M):\n   0.6%  kickoff\n   1.2%  impl-start",
+      "Rewinding to 'impl-start' (as 'done') would free only ~0.0k tokens. Rewind further back to actually free context.\nActive anchors (root → leaf, % of 1.0M):\n   0.6%  kickoff\n   1.2%  impl-start",
     );
     // The numeric bar itself is NEVER printed agent-visible.
     assert.ok(
@@ -6443,6 +6443,80 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
       r.content[0].text,
       "Rewinding to 'start' (as 'done') would free only ~0.0k tokens. No earlier anchors — keep working and rewind later once more has accumulated above it.\nActive anchors (root → leaf):\n   6.0k  start",
     );
+  });
+
+  it("older anchors that free no more keep the 'keep working' exit (#154)", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    const t1 = appendTurn(sm, "u1", "a1", 6_000);
+    pi.pi.setLabel(t1.assistantId, "anchor:start");
+    const t2 = appendTurn(sm, "u2", "a2", 6_001);
+    pi.pi.setLabel(t2.assistantId, "anchor:next");
+    appendTurn(sm, "u3", "a3", 6_002);
+    const r = await tool.execute(
+      "tc-floor-none-older",
+      {
+        action: "rewind",
+        rewindTo: "next",
+        newLabel: "done",
+        summaryFocus: "Preserve user instructions and continue.",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(r.details.rejected, "min-savings");
+    assert.match(
+      r.content[0].text,
+      /^Rewinding to 'next' \(as 'done'\) would free only ~0\.0k tokens\. No anchor in the table frees enough yet — keep working and rewind later once more has accumulated\.\n/,
+    );
+  });
+
+  it("an anchor counted by another model's larger tokenizer is not refused (#154)", async () => {
+    // The anchor's reply counted 200k; the live replies count 150k (another
+    // model) though 40k characters came after the anchor. before − target
+    // is about −50k; the collapsed entries alone are about 10k.
+    const { sm, pi, tool, ctx } = setup();
+    const t1 = appendTurn(sm, "u1", "a1", 200_000);
+    pi.pi.setLabel(t1.assistantId, "anchor:start");
+    appendTurn(sm, "u2", "x".repeat(40_000), 150_000);
+    appendTurn(sm, "u3", "a3", 150_100);
+    const r = await tool.execute(
+      "tc-floor-cross-model",
+      {
+        action: "rewind",
+        rewindTo: "start",
+        newLabel: "end",
+        summaryFocus: "Preserve user instructions and continue.",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(r.isError, undefined, r.content[0].text);
+    assert.equal(r.details.status, "summary-requested");
+  });
+
+  it("the refusal never prints a negative estimate (#154)", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    const t1 = appendTurn(sm, "u1", "a1", 200_000);
+    pi.pi.setLabel(t1.assistantId, "anchor:start");
+    appendTurn(sm, "u2", "a2", 150_000);
+    appendTurn(sm, "u3", "a3", 150_100);
+    const r = await tool.execute(
+      "tc-floor-negative",
+      {
+        action: "rewind",
+        rewindTo: "start",
+        newLabel: "done",
+        summaryFocus: "Preserve user instructions and continue.",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(r.details.rejected, "min-savings");
+    assert.ok((r.details.apparentSavings as number) >= 0);
+    assert.ok(!r.content[0].text.includes("~-"), r.content[0].text);
   });
 
   it("an empty-named manual label never counts as the oldest anchor", async () => {
@@ -12873,6 +12947,18 @@ describe("idle rewind (#153)", () => {
     await small.run();
     await small.advance(60 * MINUTE);
     assert.equal(small.idleSends().length, 0);
+  });
+
+  it("an anchor counted by another model's larger tokenizer does not block it (#154)", async () => {
+    // The anchor's reply counted 200k, the live ones 150k: before − target
+    // is negative, but 40k characters were collapsed.
+    const h = idleHarness({
+      tokenCounts: [200_000, 150_000, 150_100, 150_200],
+    });
+    appendTurn(h.sm, "u9", "x".repeat(40_000), 150_300);
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 1);
   });
 
   it("stays off while the tool is inactive", async () => {

@@ -1222,13 +1222,43 @@ function formatActiveAnchors(
 }
 
 /**
- * Rejection copy for the rewind min-savings floor (#21). Reports the
- * apparent savings plus every active anchor (including rewindTo itself)
- * with its cumulative context percentage, so the agent can pick a
- * genuinely earlier anchor or keep working.
+ * Estimated tokens a rewind from `leafId` to `branchPoint` frees (#154).
  *
- * Deliberately does NOT print the floor value anywhere: an agent-visible
- * numeric bar invites grinding up to it instead of doing real work.
+ * The difference of the two context estimates is the better number when both
+ * rest on the same model's real usage. But the anchor's estimate can rest on
+ * an older reply from another model (a mid-session model switch, a fallback
+ * provider, a replayed session), whose tokenizer counts the same text
+ * differently: the anchor then reads larger than the live context and the
+ * difference goes negative, though a rewind only ever drops entries. The
+ * collapsed entries' own estimate (chars/4, pi's `prepareBranchEntries`)
+ * cannot go negative, so the larger of the two is used: the floor refuses
+ * only when both say the segment is small.
+ */
+export function rewindSavings(
+  sm: SessionManager,
+  leafId: string,
+  branchPoint: string,
+  beforeTokens: number,
+  tokensAtTarget: number,
+): number {
+  const { entries } = collectEntriesForBranchSummary(sm, leafId, branchPoint);
+  return Math.max(
+    beforeTokens - tokensAtTarget,
+    prepareBranchEntries(entries).totalTokens,
+  );
+}
+
+/**
+ * Rejection copy for the rewind min-savings floor (#21). Reports the
+ * apparent savings plus the anchor table, and says what to do next (#154):
+ * rewind further back when an older anchor in the table would clear the
+ * floor, otherwise keep working and rewind later. "Keep working" is offered
+ * only when no anchor can: a model asked to rewind (hint, idle message) read
+ * it as leave to skip the rewind.
+ *
+ * Deliberately does NOT print the floor value anywhere, nor name the anchor
+ * that would clear it: an agent-visible numeric bar invites grinding up to
+ * it, and a named anchor pulls the model to it (#141).
  */
 function buildMinSavingsRejection(
   rewindTo: string,
@@ -1239,13 +1269,37 @@ function buildMinSavingsRejection(
   allEntries: SessionEntry[],
   byId: Map<string, SessionEntry>,
   limit: number,
+  leafId: string,
+  beforeTokens: number,
   modelId?: string,
 ): string {
   const anchors = formatActiveAnchors(sm, cw, allEntries, byId, limit, modelId);
-  const guidance =
-    anchors.names[0] === rewindTo
+  const shown = activeAnchors(sm).slice(0, limit);
+  const at = shown.findIndex((a) => a.name === rewindTo);
+  const older =
+    at < 0 ? shown.filter((a) => a.name !== rewindTo) : shown.slice(0, at);
+  const branch = sm.getBranch();
+  const olderClears = older.some((a) => {
+    try {
+      const bp = anchorBranchPoint(branch, a.id);
+      return (
+        rewindSavings(
+          sm,
+          leafId,
+          bp,
+          beforeTokens,
+          estimateAtEntry(allEntries, bp, byId, modelId),
+        ) >= MIN_REWIND_SAVINGS_TOKENS
+      );
+    } catch {
+      return false;
+    }
+  });
+  const guidance = olderClears
+    ? "Rewind further back to actually free context."
+    : older.length === 0
       ? "No earlier anchors — keep working and rewind later once more has accumulated above it."
-      : "Rewind further back to actually free context, or keep working.";
+      : "No anchor in the table frees enough yet — keep working and rewind later once more has accumulated.";
   return `Rewinding to '${rewindTo}' (as '${newLabel}') would free only ~${formatPct1(apparentSavings, 0)} tokens. ${guidance}\n${anchors.text}`;
 }
 
@@ -4921,14 +4975,17 @@ export function createNavigateTreeExtension(
       const modelId = ctxModelId(ctx);
       // The rewind's own min-savings floor, against the oldest anchor: a
       // rewind the tool would refuse is not worth a turn.
-      const savings =
-        estimateActiveBranchTokens(sm) -
-        estimateAtEntry(
-          allEntries,
-          anchorBranchPoint(sm.getBranch(), anchors[0].id),
-          byId,
-          modelId,
-        );
+      const leafId = sm.getLeafId();
+      if (!leafId) return undefined;
+      const bp = anchorBranchPoint(sm.getBranch(), anchors[0].id);
+      if (bp === leafId) return undefined;
+      const savings = rewindSavings(
+        sm,
+        leafId,
+        bp,
+        estimateActiveBranchTokens(sm),
+        estimateAtEntry(allEntries, bp, byId, modelId),
+      );
       if (savings < MIN_REWIND_SAVINGS_TOKENS) return undefined;
       const table = formatActiveAnchors(
         sm,
@@ -5459,7 +5516,13 @@ Operations (set \`action\`):
       // is below MIN_REWIND_SAVINGS_TOKENS — collapsing a near-empty segment
       // burns a summary turn, forks a junk branch_summary, consumes a
       // milestone label, and grows live context.
-      const apparentSavings = beforeTokens - tokensAtTarget;
+      const apparentSavings = rewindSavings(
+        sm,
+        oldLeaf,
+        branchPoint,
+        beforeTokens,
+        tokensAtTarget,
+      );
       if (apparentSavings < MIN_REWIND_SAVINGS_TOKENS) {
         return toolError(
           buildMinSavingsRejection(
@@ -5471,6 +5534,8 @@ Operations (set \`action\`):
             allEntries,
             byId,
             maxAnchorsFor(sm) - 1,
+            oldLeaf,
+            beforeTokens,
             modelId,
           ),
           { rejected: "min-savings", apparentSavings },
