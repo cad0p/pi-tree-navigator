@@ -36,6 +36,7 @@ All notable changes to this project will be documented in this file.
 - *(rewind)* Never record the raw leaf as the rewind's turn, never orphan its tool result (closes #149)
 - *(rewind)* Min-savings estimate never negative across tokenizers; refusal offers keep working only when no anchor clears (closes #154)
 - *(rewind)* Report the cache miss on the first turn after a rewind (closes #158)
+- *(rewind)* Mark the anchor in the summary request so the turn after the rewind hits the cache (closes #159)
 
 ### ⚙️ Miscellaneous Tasks
 
