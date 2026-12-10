@@ -96,6 +96,11 @@ import navigateTreeDefault, {
   wrapPlainLine,
 } from "./index.ts";
 import {
+  buildRewindCacheMissText,
+  REWIND_CACHE_NOTE_TYPE,
+  type RewindCacheMiss,
+} from "./rewind-cache.ts";
+import {
   buildForcedRewindText,
   buildNoAnchorText,
   buildReserveOrderWarning,
@@ -13182,5 +13187,181 @@ describe("idle rewind (#153)", () => {
     assert.equal(h.liveTimers().length, 1);
     await h.fire("session_shutdown");
     assert.equal(h.liveTimers().length, 0);
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Post-rewind cache miss (#158)
+// -----------------------------------------------------------------------------
+
+describe("post-rewind cache miss (#158)", () => {
+  /** The turn after a real rewind (session 01a25e38, Opus 5.5). */
+  const MISSED_USAGE = {
+    input: 4,
+    output: 965,
+    cacheRead: 2669,
+    cacheWrite: 26_256,
+    totalTokens: 29_894,
+    cost: {
+      input: 0.000016,
+      output: 0.0193,
+      cacheRead: 0.0005338,
+      cacheWrite: 0.13128,
+      total: 0.1511298,
+    },
+  };
+
+  const withSettings = (pi: FakePi, settings: Record<string, unknown>) => {
+    (pi.pi as unknown as { getSettings: () => unknown }).getSettings = () =>
+      settings;
+  };
+
+  async function fireMessageEnd(
+    pi: FakePi,
+    ctx: FakeCtx,
+    usage: Record<string, unknown>,
+  ): Promise<void> {
+    const handlers = pi.onCalls.get("message_end") ?? [];
+    assert.ok(handlers.length > 0, "factory must register message_end");
+    const message = {
+      ...assistantMessage([{ type: "text", text: "continuing" }], "stop"),
+      usage,
+    };
+    for (const h of handlers) {
+      await h({ type: "message_end", message } as never, ctx as never);
+    }
+  }
+
+  const notes = (pi: FakePi) =>
+    pi.appendEntryCalls
+      .filter(([type]) => type === REWIND_CACHE_NOTE_TYPE)
+      .map(([, data]) => data as Record<string, unknown>);
+
+  it("records and shows the miss of the first turn after the rewind, once", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, MISSED_USAGE);
+    const [note, ...rest] = notes(f.pi);
+    assert.deepEqual(rest, []);
+    assert.ok(note);
+    const newTokens = note.newTokens as number;
+    // The summary and the done message: more than nothing, far less than
+    // the kept context.
+    assert.ok(newTokens > 50 && newTokens < 3_000, String(newTokens));
+    assert.equal(note.promptTokens, 28_929);
+    assert.equal(note.missedTokens, 28_929 - newTokens - 2669);
+    assert.equal(note.display, true);
+    assert.equal(
+      note.text,
+      buildRewindCacheMissText(note as unknown as RewindCacheMiss),
+    );
+    assert.match(
+      note.text as string,
+      /^navigate_tree: cache miss on the turn after the rewind: 2\dk kept tokens re-billed \(~\$0\.1\d\)$/,
+    );
+    assert.ok(
+      f.sm
+        .getBranch()
+        .some(
+          (e) => e.type === "custom" && e.customType === REWIND_CACHE_NOTE_TYPE,
+        ),
+    );
+    await fireMessageEnd(f.pi, f.ctx, MISSED_USAGE);
+    assert.equal(notes(f.pi).length, 1);
+  });
+
+  it("records without showing when notices are off or there is no UI", async () => {
+    const off = await rewindFixture({ commit: true });
+    await fireMessageEnd(off.pi, off.ctx, MISSED_USAGE);
+    assert.equal(notes(off.pi)[0]?.display, false);
+
+    const headless = await rewindFixture({ commit: true });
+    withSettings(headless.pi, { showCacheMissNotices: true });
+    headless.ctx.hasUI = false;
+    await fireMessageEnd(headless.pi, headless.ctx, MISSED_USAGE);
+    assert.equal(notes(headless.pi)[0]?.display, false);
+  });
+
+  it("is hidden under pi's thresholds", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, {
+      input: 0,
+      cacheRead: 2_000,
+      cacheWrite: 8_000,
+      cost: { input: 0, cacheRead: 0.0001, cacheWrite: 0.01 },
+    });
+    const [note] = notes(f.pi);
+    assert.ok(note);
+    assert.equal(note.display, false);
+  });
+
+  it("a hit records nothing", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, {
+      input: 2,
+      cacheRead: 26_000,
+      cacheWrite: 900,
+      cost: { input: 0.000008, cacheRead: 0.0052, cacheWrite: 0.0045 },
+    });
+    assert.deepEqual(notes(f.pi), []);
+  });
+
+  it("only the first assistant message after the rewind is checked", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, {
+      input: 2,
+      cacheRead: 27_000,
+      cacheWrite: 900,
+    });
+    await fireMessageEnd(f.pi, f.ctx, MISSED_USAGE);
+    assert.deepEqual(notes(f.pi), []);
+  });
+
+  it("nothing without a landed rewind, or once a reply already sits on the branch", async () => {
+    const plain = setup();
+    withSettings(plain.pi, { notices: { cacheMisses: true } });
+    appendTurn(plain.sm, "u1", "a1", 30_000);
+    await fireMessageEnd(plain.pi, plain.ctx, MISSED_USAGE);
+    assert.deepEqual(notes(plain.pi), []);
+
+    const replied = await rewindFixture({ commit: true });
+    withSettings(replied.pi, { notices: { cacheMisses: true } });
+    replied.sm.appendMessage(
+      assistantMessage([{ type: "text", text: "already" }], "stop") as never,
+    );
+    await fireMessageEnd(replied.pi, replied.ctx, MISSED_USAGE);
+    assert.deepEqual(notes(replied.pi), []);
+  });
+
+  it("renders a displayed note as one warning-coloured row", async () => {
+    const f = setup();
+    const renderer = f.pi.entryRenderers.get(REWIND_CACHE_NOTE_TYPE) as
+      | ((
+          entry: unknown,
+          options: unknown,
+          theme: unknown,
+        ) => { render(width: number): string[] } | undefined)
+      | undefined;
+    assert.ok(renderer);
+    const theme = { fg: (color: string, text: string) => `<${color}>${text}` };
+    assert.deepEqual(
+      renderer(
+        { data: { text: "navigate_tree: note", display: true } },
+        {},
+        theme,
+      )?.render(80),
+      [" <warning>navigate_tree: note"],
+    );
+    assert.equal(
+      renderer(
+        { data: { text: "navigate_tree: note", display: false } },
+        {},
+        theme,
+      ),
+      undefined,
+    );
   });
 });
