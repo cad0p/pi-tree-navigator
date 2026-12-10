@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 - *(anchor)* Cap the active branch at maxAnchors (default 10) (closes #141)
 - *(hint)* Resolve modelOverrides through pi-fallback-provider alias providers (closes #151)
 - *(idle-rewind)* Ask for a rewind after maxBackgroundWait idle, while the prompt cache is warm (closes #153)
+- *(idle-rewind)* Fire only when the expected savings pay for the rewind, like pi's cache warming (closes #157)
 
 ### 🐛 Bug Fixes
 
