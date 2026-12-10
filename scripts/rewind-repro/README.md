@@ -50,6 +50,8 @@ directory, never in the repo.
 | `dump_tail.py` | print the last landed rewind of a session: its numbers, the continuation entry, and the next assistant turn(s) with provider/model — the thing you score. Check the label it prints: if the run died before rewinding, the "last rewind" is an old one from the fixture |
 | `recorder.ts` | extension: logs every `tool_call` to `$PI_REPRO_LOG` and blocks everything but reads and `navigate_tree` (plus top-level `codemode` with `PI_REPRO_CODEMODE=1`), so a replay of a real session cannot touch the machine. With `PI_REPRO_READONLY_BASH=1` it lets every `bash` call run, rewritten to run inside a read-only bubblewrap sandbox (`sandboxedBash`; see the #147 section for what it does and does not cover) |
 | `run_e2e.sh` | the end-to-end runner: pinned provider, recorder, extension under test, codemode mode (`--codemode only` by default), rewind prompt; `--provider-extension` can repeat, `--readonly-bash` lets read-only bash calls run (#147) |
+| `run_idle.sh` | the idle-rewind runner (#153): replays a session up to an idle turn, waits `--wait` minutes, records what the model does with the idle message; sets `PI_REPRO_SINK` so bash and the file tools share one sandboxed view of the machine |
+| `score_idle.py` | scores `run_idle.sh` runs: rewind landed, open question kept in the summary, question restated after the done message |
 
 ## Procedure
 
@@ -234,3 +236,22 @@ Re-run with the sandbox (`--readonly-bash` as above), cut at the real rewind, De
 - The sandbox shows. A blocked write or `gh` call returns its real error ("Read-only file system", no network), and the models said so in their final replies ("the bash tool in this run is sandboxed"; s2 asked the owner to "restart the lane in a writable session"). Unlike the old "Nothing was run" reply, though, it does not say the run is a recording.
 
 - **Keep the run's session path neutral.** The history line prints the session path. A run whose path read `/data/tmp/rewind-repro-147/session-a-new-3.jsonl` made the model note in its thinking that this was "a rewind repro test".
+
+## Idle rewind (2026-12-10, #153)
+
+`run_idle.sh` replays a real session up to the turn that left it idle, then lets the idle timer fire. The fixture is cut before the user message that started that turn, and `--prompt-as user` sends it again as a real user message. The model answers, the run settles, and the extension sends its idle message after `--wait` minutes. `--idle-as` (default `30m`) rewrites the wait the model sees, so a 6 s wait does not give the replay away. `score_idle.py` reports, per run, whether the rewind landed, whether the summary kept the open question, and whether the model restated it and ended its turn after the done message.
+
+Run it with `PI_REPRO_SINK` (set by the script): bash runs in the bwrap sandbox with an overlay on `/home` and a private `/data/tmp`, and `read`, `write` and `edit` go to the same files. The script also rewrites the session header `cwd` to the run root, since the extension reads `tree-navigator.json` from the session cwd: with the fixture's own cwd it read the wrong config and never sent the idle message.
+
+Fixtures must be real sessions about something else. A session about this feature (the first smoke run) made the model call the idle message a repro artifact.
+
+Results, DeepSeek V4.1 Flash max (`mistral/deepseek-v4-1-flash-1017`), with the removed guideline ("don't rewind while a user decision or unresolved question is pending") restored (on) or not (off):
+
+| set | runs | guideline off | guideline on |
+|---|---|---|---|
+| idle, two sessions whose last reply asked the user a question | 3 per cell | 6 / 6 rewound, 6 / 6 restated the question | 6 / 6, 6 / 6 |
+| bad cases: four sessions cut at a rewind hint the model ignored in the original, two rounds | 2 per cell per round | rewound on the hint 7 / 16, only after the idle message 8, never 1 | 9 / 16, 5, 2 (1 harness) |
+
+- No guideline effect: no off run put the rewind off because of a pending user question. The skips came from answering the user first, and from the min-savings refusal printing a negative estimate (#154).
+- The idle message got 13 of the 16 runs that ignored the hint to rewind.
+

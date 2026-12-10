@@ -61,6 +61,7 @@ import {
   collectEntriesForBranchSummary,
   convertToLlm,
   type ExtensionAPI,
+  type ExtensionContext,
   estimateTokens,
   getAgentDir,
   prepareBranchEntries,
@@ -78,6 +79,8 @@ import {
 import { Type } from "typebox";
 import {
   aliasBaseKey,
+  IDLE_REWIND_DEFAULT_MODE,
+  type IdleRewindMode,
   loadTreeNavigatorConfig,
   MAX_ANCHORS_DEFAULT,
   resolveRewindHintReserve,
@@ -106,6 +109,15 @@ import {
   TOOL_NAME,
   toOneLine,
 } from "./helpers.ts";
+import {
+  buildIdleRewindNoteText,
+  buildIdleRewindText,
+  buildIdleRewindWarning,
+  IDLE_REWIND_CONFIRM_DELAY_MS,
+  IDLE_REWIND_CUSTOM_TYPE,
+  IDLE_REWIND_DONE_TEXT,
+  IDLE_REWIND_NOTE_TYPE,
+} from "./idle-rewind.ts";
 import {
   buildForcedRewindText,
   buildNoAnchorText,
@@ -1645,6 +1657,11 @@ interface PendingRewind {
   /** The cause of the latest failed attempt. */
   lastCause?: SummaryFailureCause;
   /**
+   * Accepted while the idle message (#153) waited for the user: the done
+   * message ends with {@link IDLE_REWIND_DONE_TEXT}.
+   */
+  idleStarted?: boolean;
+  /**
    * An ending returned as boundary drafts, not yet seen committed (#90): pi
    * drops a boundary's whole list when any handler's draft is invalid, so
    * the next event checks for the outcome entry and re-applies the ending
@@ -2389,6 +2406,11 @@ export interface RewindDoneFacts {
    * Absent for a session that is not saved to a file.
    */
   sessionFile?: string;
+  /**
+   * The idle message (#153) started this rewind: nobody is waiting on the
+   * Next Steps, so the last line is {@link IDLE_REWIND_DONE_TEXT}.
+   */
+  idle?: boolean;
 }
 
 function quoteSnippet(text: string, max: number): string {
@@ -2556,9 +2578,11 @@ export function buildRewindDoneText(
     parts.push(history);
   }
   parts.push(
-    step
-      ? `Your next action is ${step}`
-      : "Resume the branch_summary's Next Steps.",
+    facts.idle
+      ? IDLE_REWIND_DONE_TEXT
+      : step
+        ? `Your next action is ${step}`
+        : "Resume the branch_summary's Next Steps.",
   );
   return parts.join("\n\n");
 }
@@ -2602,6 +2626,71 @@ function toolError(
 export type ReadEnv = (name: string) => string | undefined;
 
 /** pi's entry point: the factory bound to the live process environment. */
+/** What the idle rewind (#153) uses from `@cad0p/pi-background-work`. */
+export interface BackgroundWorkApi {
+  readBackgroundWorkPolicy(options: { cwd: string }): {
+    policy: { maxBackgroundWait: number };
+  };
+  snapshotBackgroundWork(sessionIds: readonly string[]): {
+    items: readonly unknown[];
+  };
+  sessionIdentityForms(sessionManager: {
+    getSessionId(): string;
+    getSessionFile(): string | undefined;
+  }): string[];
+}
+
+/** Injectable for tests; production uses the defaults. */
+export interface NavigateTreeDeps {
+  /** `undefined` when the package cannot be loaded: the idle rewind stays off. */
+  loadBackgroundWork?: () => Promise<BackgroundWorkApi | undefined>;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  now?: () => number;
+}
+
+/** Per-session idle-rewind state (#153). */
+interface IdleState {
+  /** Bumped by every clear: a timer of an older generation does nothing. */
+  generation: number;
+  timer?: unknown;
+  /** Start of the last provider request of a run. */
+  lastRequestAt?: number;
+  /** The idle message went out; only the user's input re-arms. */
+  awaitingUser: boolean;
+  /** The cold-cache warning was shown this session. */
+  warned: boolean;
+  /** `missCost` of the latest `cache_warming_decision` of the stretch. */
+  missCost?: number;
+}
+
+const BACKGROUND_WORK_PACKAGE = "@cad0p/pi-background-work";
+let backgroundWorkModule: Promise<BackgroundWorkApi | undefined> | undefined;
+
+function isBackgroundWorkApi(value: unknown): value is BackgroundWorkApi {
+  const api = value as Partial<Record<keyof BackgroundWorkApi, unknown>>;
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof api.readBackgroundWorkPolicy === "function" &&
+    typeof api.snapshotBackgroundWork === "function" &&
+    typeof api.sessionIdentityForms === "function"
+  );
+}
+
+/**
+ * Loaded on first use, once per process. A variable specifier keeps tsc
+ * from type-checking the package's TypeScript sources.
+ */
+function importBackgroundWork(): Promise<BackgroundWorkApi | undefined> {
+  const specifier = BACKGROUND_WORK_PACKAGE;
+  backgroundWorkModule ??= import(specifier).then(
+    (mod: unknown) => (isBackgroundWorkApi(mod) ? mod : undefined),
+    () => undefined,
+  );
+  return backgroundWorkModule;
+}
+
 export default function (pi: ExtensionAPI) {
   return createNavigateTreeExtension(pi, (name) => process.env[name]);
 }
@@ -2609,8 +2698,26 @@ export default function (pi: ExtensionAPI) {
 export function createNavigateTreeExtension(
   pi: ExtensionAPI,
   readEnv: ReadEnv,
+  deps: NavigateTreeDeps = {},
 ) {
   patchAgentSessionPrototype();
+  const loadBackgroundWork = deps.loadBackgroundWork ?? importBackgroundWork;
+  const setTimer =
+    deps.setTimer ??
+    ((fn: () => void, ms: number): unknown => {
+      const handle = setTimeout(fn, ms);
+      // Never keep the process alive for an idle rewind (`pi -p`, SDK).
+      handle.unref?.();
+      return handle;
+    });
+  const clearTimer =
+    deps.clearTimer ??
+    ((handle: unknown) =>
+      clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const now = deps.now ?? Date.now;
+  // Idle rewind (#153), keyed by session id; see `armIdleRewind`.
+  const idleStates = new Map<string, IdleState>();
+  const idleModeBySession = new Map<string, IdleRewindMode>();
 
   // Pending in-band rewinds (#80), keyed by session id: set by the rewind
   // tool call, completed or ended by a later boundary / event (#90).
@@ -3381,6 +3488,7 @@ export function createNavigateTreeExtension(
         buildRewindDoneText(pending, afterTokens, {
           ...doneFacts,
           lateCount: reappended,
+          idle: pending.idleStarted === true,
         }) + (refreshed ? "" : `\n\n${REFLECTION_BOOTSTRAP_WARNING_REWIND}`),
         {
           status: "done",
@@ -3989,9 +4097,9 @@ export function createNavigateTreeExtension(
   pi.on("session_shutdown", (_event, ctx) => {
     clearNestedCalls();
     try {
-      forcedRewinds.delete(
-        (ctx.sessionManager as SessionManager).getSessionId(),
-      );
+      const sessionId = (ctx.sessionManager as SessionManager).getSessionId();
+      dropIdleState(sessionId);
+      forcedRewinds.delete(sessionId);
     } catch {
       // Fail-open: session_start clears it too.
     }
@@ -4234,6 +4342,7 @@ export function createNavigateTreeExtension(
     let byModel: ReadonlyMap<string, number | null> = new Map();
     let startTurns = START_ANCHOR_DEFAULT_TURNS;
     let maxAnchors = MAX_ANCHORS_DEFAULT;
+    let idleMode: IdleRewindMode = IDLE_REWIND_DEFAULT_MODE;
     let warnings: string[] = [];
     try {
       const loaded = await loadTreeNavigatorConfig({
@@ -4245,6 +4354,7 @@ export function createNavigateTreeExtension(
       byModel = loaded.config.rewindHintModelReserveTokens;
       startTurns = loaded.config.anchorStartAfterTurns;
       maxAnchors = loaded.config.maxAnchors;
+      idleMode = loaded.config.idleRewindAfterBackgroundWait;
       warnings = loaded.warnings;
     } catch {
       // The loader is fail-closed and should never throw; this guard exists
@@ -4255,12 +4365,16 @@ export function createNavigateTreeExtension(
       byModel = new Map();
       startTurns = START_ANCHOR_DEFAULT_TURNS;
       maxAnchors = MAX_ANCHORS_DEFAULT;
+      // Fail closed: the idle rewind starts turns on its own.
+      idleMode = "off";
       warnings = [];
     }
     rewindHintReserveTokens = reserve;
     hintByModel = byModel;
     anchorStartTurnsBySession.set(sessionId, startTurns);
     maxAnchorsBySession.set(sessionId, maxAnchors);
+    idleModeBySession.set(sessionId, idleMode);
+    dropIdleState(sessionId);
     // Fresh leg: the per-session gate re-arms on the next
     // `before_agent_start`; absent = fail-open in the meantime.
     toolActiveBySession.delete(sessionId);
@@ -4714,6 +4828,292 @@ export function createNavigateTreeExtension(
     writeStartAnchorIfNeeded(sm as SessionManager, Number.POSITIVE_INFINITY);
   });
 
+  // ---------------------------------------------------------------------------
+  // Idle rewind (#153)
+  //
+  // After `maxBackgroundWait` idle, counted from the start of the last
+  // provider request, no background work can still wake the session, so the
+  // next turn is the user's, on a cold cache. While the cache is still warm,
+  // the agent is asked to rewind. Armed on `agent_settled`, cleared by any new
+  // run or input; fires at most once per idle stretch, and the turn it starts
+  // does not re-arm it until the user writes.
+  // ---------------------------------------------------------------------------
+
+  function idleState(sessionId: string): IdleState {
+    let state = idleStates.get(sessionId);
+    if (!state) {
+      state = { generation: 0, awaitingUser: false, warned: false };
+      idleStates.set(sessionId, state);
+    }
+    return state;
+  }
+
+  function clearIdleTimer(state: IdleState): void {
+    state.generation++;
+    if (state.timer !== undefined) clearTimer(state.timer);
+    state.timer = undefined;
+  }
+
+  function dropIdleState(sessionId: string): void {
+    const state = idleStates.get(sessionId);
+    if (state) clearIdleTimer(state);
+    idleStates.delete(sessionId);
+  }
+
+  /** pi's effective settings, or `undefined` (pi without `getSettings`). */
+  function readPiSettings(): Record<string, unknown> | undefined {
+    try {
+      const get = (pi as { getSettings?: () => unknown }).getSettings;
+      if (typeof get !== "function") return undefined;
+      const settings = get.call(pi);
+      return typeof settings === "object" && settings !== null
+        ? (settings as Record<string, unknown>)
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** pi's cache-miss notices: `notices.cacheMisses`, or the older flag. Default off. */
+  function cacheMissNoticesOn(): boolean {
+    const settings = readPiSettings();
+    const notices = settings?.notices as { cacheMisses?: unknown } | undefined;
+    if (typeof notices?.cacheMisses === "boolean") return notices.cacheMisses;
+    return settings?.showCacheMissNotices === true;
+  }
+
+  /**
+   * The rewind targets when the session may get the idle message, else
+   * `undefined`. Every read is guarded: a throw means "do not send".
+   */
+  function idleRewindTable(
+    ctx: ExtensionContext,
+    sm: SessionManager,
+    sessionId: string,
+    api: BackgroundWorkApi,
+  ): string | undefined {
+    try {
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) return undefined;
+    } catch {
+      return undefined;
+    }
+    if (!(toolActiveBySession.get(sessionId) ?? toolActive)) return undefined;
+    if (forcedRewinds.has(sessionId)) return undefined;
+    try {
+      if (livePending(sm, sessionId)) return undefined;
+    } catch {
+      return undefined;
+    }
+    // A throwing provider counts as pending work.
+    try {
+      const snapshot = api.snapshotBackgroundWork(api.sessionIdentityForms(sm));
+      if (snapshot.items.length > 0) return undefined;
+    } catch {
+      return undefined;
+    }
+    try {
+      const anchors = activeAnchors(sm);
+      const limit = maxAnchorsFor(sm) - 1;
+      if (anchors.length === 0 || limit < 1) return undefined;
+      const allEntries = sm.getEntries();
+      const byId = new Map<string, SessionEntry>();
+      for (const e of allEntries) byId.set(e.id, e);
+      const modelId = ctxModelId(ctx);
+      // The rewind's own min-savings floor, against the oldest anchor: a
+      // rewind the tool would refuse is not worth a turn.
+      const savings =
+        estimateActiveBranchTokens(sm) -
+        estimateAtEntry(
+          allEntries,
+          anchorBranchPoint(sm.getBranch(), anchors[0].id),
+          byId,
+          modelId,
+        );
+      if (savings < MIN_REWIND_SAVINGS_TOKENS) return undefined;
+      const table = formatActiveAnchors(
+        sm,
+        ctx.model?.contextWindow ?? 0,
+        allEntries,
+        byId,
+        limit,
+        modelId,
+      );
+      return table.names.length > 0 ? table.text : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function sendIdleRewind(
+    state: IdleState,
+    minutes: number,
+    table: string,
+    hasUI: boolean,
+  ): void {
+    state.awaitingUser = true;
+    if (hasUI && cacheMissNoticesOn()) {
+      try {
+        pi.appendEntry(IDLE_REWIND_NOTE_TYPE, {
+          text: buildIdleRewindNoteText(minutes, state.missCost),
+        });
+      } catch {
+        // The note is cosmetic.
+      }
+    }
+    try {
+      pi.sendMessage(
+        {
+          customType: IDLE_REWIND_CUSTOM_TYPE,
+          content: buildIdleRewindText(minutes, table),
+          display: true,
+          details: { maxBackgroundWait: minutes },
+        },
+        { triggerTurn: true },
+      );
+    } catch {
+      state.awaitingUser = false;
+    }
+  }
+
+  /**
+   * Arm the idle timer for the stretch that starts now. Two checks, one
+   * `IDLE_REWIND_CONFIRM_DELAY_MS` apart (a provider may drop its item just
+   * before its wake arrives); any failure skips this stretch.
+   */
+  function armIdleRewind(ctx: ExtensionContext): void {
+    let sm: SessionManager;
+    let sessionId: string;
+    let hasUI: boolean;
+    let cwd: string;
+    try {
+      sm = ctx.sessionManager as SessionManager;
+      sessionId = sm.getSessionId();
+      hasUI = ctx.hasUI;
+      cwd = ctx.cwd;
+    } catch {
+      return;
+    }
+    const state = idleState(sessionId);
+    clearIdleTimer(state);
+    if (state.awaitingUser) return;
+    const mode = idleModeBySession.get(sessionId) ?? IDLE_REWIND_DEFAULT_MODE;
+    if (mode === "off" || (mode === "ui" && !hasUI)) return;
+    state.missCost = undefined;
+    const generation = state.generation;
+    const settledAt = now();
+    const current = () => state.generation === generation;
+    void (async () => {
+      const api = await loadBackgroundWork();
+      if (!api || !current()) return;
+      let minutes: number;
+      try {
+        minutes = api.readBackgroundWorkPolicy({ cwd }).policy
+          .maxBackgroundWait;
+      } catch {
+        return;
+      }
+      if (
+        !(
+          typeof minutes === "number" &&
+          Number.isFinite(minutes) &&
+          minutes > 0
+        )
+      ) {
+        return;
+      }
+      if (hasUI && !state.warned) {
+        const settings = readPiSettings();
+        const warning = settings
+          ? buildIdleRewindWarning(
+              minutes,
+              typeof settings.cacheWarming === "string"
+                ? settings.cacheWarming
+                : "streaming",
+            )
+          : undefined;
+        if (warning) {
+          state.warned = true;
+          try {
+            ctx.ui.notify(warning, "warning");
+          } catch {
+            // Stale ctx: nothing to warn with.
+          }
+        }
+      }
+      const due = (state.lastRequestAt ?? settledAt) + minutes * 60_000;
+      state.timer = setTimer(
+        () => {
+          state.timer = undefined;
+          if (!current()) return;
+          if (!idleRewindTable(ctx, sm, sessionId, api)) return;
+          state.timer = setTimer(() => {
+            state.timer = undefined;
+            if (!current()) return;
+            const table = idleRewindTable(ctx, sm, sessionId, api);
+            if (table) sendIdleRewind(state, minutes, table, hasUI);
+          }, IDLE_REWIND_CONFIRM_DELAY_MS);
+        },
+        Math.max(0, due - now()),
+      );
+    })().catch(() => {
+      // Never throw into pi's event loop.
+    });
+  }
+
+  // The clock starts at the last real request: pi's idle cache warming
+  // counts from there too. Warm requests run while idle and are skipped.
+  pi.on("before_provider_request", (_event, ctx) => {
+    try {
+      if (ctx.isIdle()) return;
+      idleState(ctx.sessionManager.getSessionId()).lastRequestAt = now();
+    } catch {
+      // Stale ctx: the settle time stands in.
+    }
+  });
+
+  pi.on("agent_settled", (_event, ctx) => {
+    armIdleRewind(ctx);
+  });
+
+  pi.on("agent_start", (_event, ctx) => {
+    try {
+      const state = idleStates.get(ctx.sessionManager.getSessionId());
+      if (state) clearIdleTimer(state);
+    } catch {
+      // Stale ctx: the generation check stops a stale timer anyway.
+    }
+  });
+
+  // Only the user's own input re-arms the idle rewind after it fired.
+  pi.on("input", (event, ctx) => {
+    try {
+      const state = idleState(ctx.sessionManager.getSessionId());
+      clearIdleTimer(state);
+      if (event.source !== "extension") state.awaitingUser = false;
+    } catch {
+      // Stale ctx.
+    }
+  });
+
+  // The note's cost: the latest estimate of the idle stretch. Never decides.
+  pi.on("cache_warming_decision", (event, ctx) => {
+    try {
+      const state = idleStates.get(ctx.sessionManager.getSessionId());
+      if (state && typeof event.missCost === "number") {
+        state.missCost = event.missCost;
+      }
+    } catch {
+      // Stale ctx.
+    }
+  });
+
+  // The idle note: one warning-coloured row, never in context.
+  pi.registerEntryRenderer(IDLE_REWIND_NOTE_TYPE, (entry, _options, theme) => {
+    const data = entry.data as { text?: unknown } | undefined;
+    if (typeof data?.text !== "string") return undefined;
+    return new StyledLines([data.text], (line) => theme.fg("warning", line));
+  });
+
   pi.registerTool({
     name: TOOL_NAME,
     label: "Navigate Tree",
@@ -4722,7 +5122,6 @@ export function createNavigateTreeExtension(
     executionMode: "sequential",
     promptGuidelines: [
       `${TOOL_NAME}: when rewinding, ${PREFER_OLDEST_ANCHOR}; persist durable findings to files first.`,
-      `${TOOL_NAME}: don't rewind while a user decision or unresolved question is pending — ask the user instead.`,
     ],
     description: `Long-session context management via the pi session tree. Anchor named milestones, then collapse work between them into a model-generated summary to free context.
 \`rewind\` does not restore prior state: it forks a sibling branch from the anchor and continues forward from a model-generated summary.
@@ -5124,6 +5523,7 @@ Operations (set \`action\`):
         modelId,
         hiddenEntryIds: [],
         attempts: 0,
+        idleStarted: idleStates.get(sessionId)?.awaitingUser === true,
       });
 
       return {

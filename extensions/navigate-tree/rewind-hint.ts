@@ -16,6 +16,13 @@ import { formatWindow, LABEL_PREFIX, TOOL_NAME } from "./helpers.ts";
 export const REWIND_HINT_CUSTOM_TYPE = "navigate-tree-rewind-hint";
 
 /**
+ * The ask shared by the context hint and the idle message (#153): persist
+ * first, then rewind as far back as is useful.
+ */
+export const PERSIST_THEN_REWIND =
+  "Persist what matters to files now, then rewind to the oldest appropriate anchor.";
+
+/**
  * One-shot crossing tracker. `observe` returns true exactly on a fresh
  * crossing (`tokensLeft <= reserve` while unspent); an observation with
  * more than `reserve` tokens left re-arms, and a spent tracker stays silent
@@ -76,7 +83,7 @@ export function buildRewindHintText(
   contextWindow: number,
   anchorTable: string,
 ): string {
-  return `[${TOOL_NAME} hint] Context is at ${percent.toFixed(1)}% of ${formatWindow(contextWindow)}. Persist what matters to files now, then rewind to the oldest appropriate anchor.\n${anchorTable}`;
+  return `[${TOOL_NAME} hint] Context is at ${percent.toFixed(1)}% of ${formatWindow(contextWindow)}. ${PERSIST_THEN_REWIND}\n${anchorTable}`;
 }
 
 /** The TUI-only warning shown when a crossing has no anchor to rewind to. */
