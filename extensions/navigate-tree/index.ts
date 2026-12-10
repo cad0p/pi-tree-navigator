@@ -5413,11 +5413,12 @@ export function createNavigateTreeExtension(
     return new StyledLines([data.text], (line) => theme.fg("warning", line));
   });
 
-  // The idle note: one warning-coloured row, never in context.
+  // The idle note: one dim row like pi's own info status (#163), never in
+  // context. It reports a planned saving, not a problem.
   pi.registerEntryRenderer(IDLE_REWIND_NOTE_TYPE, (entry, _options, theme) => {
     const data = entry.data as { text?: unknown } | undefined;
     if (typeof data?.text !== "string") return undefined;
-    return new StyledLines([data.text], (line) => theme.fg("warning", line));
+    return new StyledLines([data.text], (line) => theme.fg("dim", line));
   });
 
   pi.registerTool({
