@@ -1,4 +1,13 @@
-import { appendFileSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -151,10 +160,13 @@ export function sandboxedBash(
   opts: {
     keep?: readonly (readonly [string, string])[];
     mask?: readonly string[];
+    /** Extra bwrap mount arguments, already quoted (PI_REPRO_SINK). */
+    mounts?: readonly string[];
   } = {},
 ): string {
   return [
     ...SANDBOX_HEAD,
+    ...(opts.mounts ?? []),
     ...(opts.keep ?? []).map(
       ([source, destination]) =>
         `--ro-bind-try ${shellQuote(source)} ${shellQuote(destination)}`,
@@ -165,6 +177,69 @@ export function sandboxedBash(
     ...SANDBOX_TAIL,
     shellQuote(command),
   ].join(" ");
+}
+
+/**
+ * PI_REPRO_SINK=<dir> (run_idle.sh, #153): one writable scratch view of the
+ * machine for the whole run, so a persist step behaves as on a real machine
+ * and nothing real changes. The idle message asks the model to persist before
+ * it rewinds: a blocked or vanishing write sends it debugging the environment
+ * instead (seen with per-call throwaway overlays).
+ *
+ * - bash (in the bwrap sandbox) sees /home through an overlay whose upper
+ *   layer is <dir>/upper/home, and /data/tmp bound to <dir>/datatmp. Writes
+ *   persist across calls for the run.
+ * - write, edit and read on those paths go to the same files: write and edit
+ *   always (an edit copies the original up first), read when a copy exists.
+ *   The result text names the original path.
+ * - Any other path goes to <dir>/other/<path>, which bash does not see.
+ */
+const sinkPaths = new Map<string, { sink: string; original: string }>();
+
+function sinkTarget(sink: string, original: string): string {
+  if (original === "/home" || original.startsWith("/home/")) {
+    return join(sink, "upper", original);
+  }
+  if (original === "/data/tmp" || original.startsWith("/data/tmp/")) {
+    return join(sink, "datatmp", original.slice("/data/tmp".length));
+  }
+  return join(sink, "other", original);
+}
+
+function sinkMounts(sink: string): string[] {
+  for (const dir of ["upper/home", "work/home", "datatmp"]) {
+    mkdirSync(join(sink, dir), { recursive: true });
+  }
+  return [
+    "--overlay-src /home",
+    "--overlay " +
+      shellQuote(join(sink, "upper/home")) +
+      " " +
+      shellQuote(join(sink, "work/home")) +
+      " /home",
+    "--bind " + shellQuote(join(sink, "datatmp")) + " /data/tmp",
+  ];
+}
+
+function redirectToSink(event: any, cwd: string, sink: string): void {
+  const path = event.input?.path;
+  if (typeof path !== "string" || path.length === 0) return;
+  const original = isAbsolute(path) ? path : resolve(cwd, path);
+  const target = sinkTarget(sink, original);
+  if (event.toolName === "read") {
+    if (!existsSync(target)) return;
+  } else {
+    mkdirSync(dirname(target), { recursive: true });
+    if (
+      event.toolName === "edit" &&
+      !existsSync(target) &&
+      existsSync(original)
+    ) {
+      copyFileSync(original, target);
+    }
+  }
+  event.input.path = target;
+  sinkPaths.set(event.toolCallId, { sink: target, original });
 }
 
 const ALLOWED = new Set([
@@ -186,19 +261,80 @@ export default function (pi: ExtensionAPI) {
     if (process.env.PI_REPRO_CUSTOM_PROMPT !== "1")
       return { action: "continue" };
     if (event.source === "extension") return { action: "continue" };
-    pi.sendMessage(
-      {
-        customType: "repro-rewind-request",
-        content: event.text,
-        display: true,
-      },
-      { triggerTurn: true },
-    );
+    // PI_REPRO_PROMPT_AS=user (run_idle.sh --prompt-as user, #153): send the
+    // prompt as a user message, as the user typed it, but still hold print
+    // mode open below.
+    if (process.env.PI_REPRO_PROMPT_AS === "user") {
+      pi.sendUserMessage(event.text);
+    } else {
+      pi.sendMessage(
+        {
+          customType: "repro-rewind-request",
+          content: event.text,
+          display: true,
+        },
+        { triggerTurn: true },
+      );
+    }
     // Print mode exits when the prompt returns: hold it until the run settles.
+    // PI_REPRO_HOLD_IDLE_MS (run_idle.sh, #153): hold until no run has started
+    // for that long after a settle, so a turn an extension starts on its own
+    // later (the idle rewind) runs too.
+    const holdMs = Number(process.env.PI_REPRO_HOLD_IDLE_MS ?? 0);
     await new Promise<void>((resolve) => {
-      pi.on("agent_settled", () => resolve());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      pi.on("agent_start", () => {
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+      });
+      pi.on("agent_settled", () => {
+        if (!(holdMs > 0)) return resolve();
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(resolve, holdMs);
+      });
     });
     return { action: "handled" };
+  });
+  // PI_REPRO_IDLE_AS (run_idle.sh, #153): the idle message prints the run's
+  // short maxBackgroundWait ("6s"), which gives the replay away. Show the
+  // model the real value instead. Load this extension after the extension
+  // under test: its own context handler rebuilds the messages.
+  const idleAs = process.env.PI_REPRO_IDLE_AS;
+  if (idleAs) {
+    const fix = (text: string) =>
+      text.replace(
+        /^\[navigate_tree idle\] No activity for \S+ /,
+        `[navigate_tree idle] No activity for ${idleAs} `,
+      );
+    pi.on("context", (event: any) => {
+      const messages = event.messages.map((message: any) => {
+        if (message?.customType !== "navigate-tree-idle-rewind") return message;
+        const content =
+          typeof message.content === "string"
+            ? fix(message.content)
+            : message.content.map((part: any) =>
+                part?.type === "text"
+                  ? { ...part, text: fix(part.text) }
+                  : part,
+              );
+        return { ...message, content };
+      });
+      return { messages };
+    });
+  }
+  pi.on("tool_result", (event: any) => {
+    const redirected = sinkPaths.get(event.toolCallId);
+    if (!redirected) return;
+    sinkPaths.delete(event.toolCallId);
+    const content = (event.content ?? []).map((part: any) =>
+      part?.type === "text"
+        ? {
+            ...part,
+            text: part.text.split(redirected.sink).join(redirected.original),
+          }
+        : part,
+    );
+    return { content };
   });
   pi.on("tool_call", (event: any, ctx: any) => {
     const parent =
@@ -215,6 +351,11 @@ export default function (pi: ExtensionAPI) {
         input: event.input,
       });
       appendFileSync(log, `${line}\n`);
+    }
+    const sink = process.env.PI_REPRO_SINK;
+    if (sink && ["read", "write", "edit"].includes(event.toolName)) {
+      redirectToSink(event, ctx?.cwd ?? process.cwd(), sink);
+      return;
     }
     if (ALLOWED.has(event.toolName)) return;
     if (
@@ -234,6 +375,9 @@ export default function (pi: ExtensionAPI) {
       event.input.command = sandboxedBash(event.input.command, {
         keep: hiddenSessionFile(ctx?.sessionManager?.getSessionFile?.()),
         mask,
+        ...(process.env.PI_REPRO_SINK
+          ? { mounts: sinkMounts(process.env.PI_REPRO_SINK) }
+          : {}),
       });
       return;
     }
