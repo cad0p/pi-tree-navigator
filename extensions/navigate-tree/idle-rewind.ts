@@ -9,8 +9,9 @@
  * agent is asked to rewind: the summary turn reads the cache, and the user's
  * next reply re-bills a small context instead of the whole one.
  *
- * Pure copy builders and constants. No pi runtime imports; the wiring
- * (timer, checks, delivery) lives in `index.ts`.
+ * Pure copy builders, constants and the expected-savings gate (#157). No pi
+ * runtime imports (prices come in as a function); the wiring (timer, checks,
+ * delivery) lives in `index.ts`.
  */
 
 import { TOOL_NAME } from "./helpers.ts";
@@ -58,8 +59,8 @@ export function buildIdleRewindText(
 
 /**
  * The TUI note (#153), shown only with pi's cache-miss notices on. `missCost`
- * is the latest `cache_warming_decision` of the idle stretch; printed from
- * `IDLE_REWIND_MIN_NOTE_COST` up.
+ * is the gate's `missAvoided` (#157): how much more the user's cold return
+ * would cost without the rewind. Printed from `IDLE_REWIND_MIN_NOTE_COST` up.
  */
 export function buildIdleRewindNoteText(
   minutes: number,
@@ -99,4 +100,124 @@ export function buildIdleRewindWarning(
     return `${TOOL_NAME}: ${when}, but pi keeps the prompt cache warm for only ${PI_IDLE_WARMING_MINUTES}m after the last request, so the rewind may miss it.`;
   }
   return undefined;
+}
+
+// -----------------------------------------------------------------------------
+// Expected savings (#157)
+// -----------------------------------------------------------------------------
+
+/**
+ * Chance that the user replies at all once the cache is cold. Measured on
+ * 2026-12-10 from local sessions with `scripts/idle-return-rate.cjs`: 65.5%
+ * of the idle stretches (≥ 30 min) of root sessions with at least two user
+ * messages ended with a user message.
+ */
+export const IDLE_REWIND_RETURN_PROBABILITY = 0.65;
+
+/**
+ * The idle rewind fires only when it is expected to save at least this many
+ * dollars. Mirrors pi's `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS`.
+ */
+export const IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS = 0.05;
+
+/** The summary's share of the context after the rewind (~4,000 chars). */
+export const IDLE_REWIND_SUMMARY_TOKENS = 1_200;
+
+/**
+ * Written to the cache on the turn after the rewind: the summary and the done
+ * message. Since #159 the kept context before them is a cache read.
+ */
+export const IDLE_REWIND_APPENDED_TOKENS = 2_000;
+
+/** Output of the three turns: the rewind call, the summary, the restated ask. */
+export const IDLE_REWIND_OUTPUT_TOKENS = {
+  idle: 300,
+  summary: 1_500,
+  after: 200,
+} as const;
+
+/** Token counts an {@link IdleRewindPrice} prices; absent fields are 0. */
+export interface IdleRewindTokens {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+/**
+ * Dollar price of one request with these tokens, for the session's model
+ * (pi-ai's `calculateCost(model, usage).total`). One call per request, so
+ * tiered prices see each request's own size.
+ */
+export type IdleRewindPrice = (tokens: IdleRewindTokens) => number;
+
+export interface IdleRewindEconomics {
+  /** The last request's prompt size. */
+  promptTokens: number;
+  /** The context after the rewind: kept tokens plus the summary. */
+  afterTokens: number;
+  /** How much more the user's cold return costs without the rewind. */
+  missAvoided: number;
+  /** The idle turn, the summary turn and the turn after the rewind. */
+  rewindCost: number;
+  returnProbability: number;
+  expectedSavings: number;
+  economicsAvailable: boolean;
+  fire: boolean;
+}
+
+/**
+ * Whether the idle rewind pays for itself (#157), with pi's cache-warming
+ * model: `returnProbability × missAvoided − rewindCost ≥ $0.05`.
+ *
+ * - The user's return after the cache expired writes the whole prompt
+ *   (`cacheWrite`, or `input` when the model has no cache-write price):
+ *   P without the rewind, S = P − savings + summary with it.
+ * - The rewind costs the idle turn and the summary turn (each a cache read
+ *   of P) and the turn after it (a cache read of the kept context and a
+ *   write of the appended summary and done message), plus their output.
+ *
+ * Unavailable (no prices, or no prompt size) never fires, like pi's
+ * "cache economics unavailable".
+ */
+export function evaluateIdleRewind(
+  promptTokens: number,
+  savingsTokens: number,
+  price: IdleRewindPrice,
+  hasCacheWritePrice: boolean,
+): IdleRewindEconomics {
+  const p = Math.max(0, promptTokens);
+  const kept = Math.max(0, p - Math.max(0, savingsTokens));
+  const after = Math.min(p, kept + IDLE_REWIND_SUMMARY_TOKENS);
+  const write = (tokens: number): IdleRewindTokens =>
+    hasCacheWritePrice ? { cacheWrite: tokens } : { input: tokens };
+  const missFull = price(write(p));
+  const missAvoided = Math.max(0, missFull - price(write(after)));
+  const rewindCost =
+    price({ cacheRead: p, output: IDLE_REWIND_OUTPUT_TOKENS.idle }) +
+    price({ cacheRead: p, output: IDLE_REWIND_OUTPUT_TOKENS.summary }) +
+    price({
+      cacheRead: kept,
+      ...write(IDLE_REWIND_APPENDED_TOKENS),
+      output: IDLE_REWIND_OUTPUT_TOKENS.after,
+    });
+  const expectedSavings =
+    IDLE_REWIND_RETURN_PROBABILITY * missAvoided - rewindCost;
+  const economicsAvailable =
+    p > 0 &&
+    Number.isFinite(missFull) &&
+    missFull > 0 &&
+    Number.isFinite(rewindCost);
+  return {
+    promptTokens: p,
+    afterTokens: after,
+    missAvoided,
+    rewindCost,
+    returnProbability: IDLE_REWIND_RETURN_PROBABILITY,
+    expectedSavings,
+    economicsAvailable,
+    fire:
+      economicsAvailable &&
+      expectedSavings >= IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS,
+  };
 }

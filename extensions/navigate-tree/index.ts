@@ -49,6 +49,7 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   type AssistantMessage,
+  calculateCost,
   isContextOverflow,
   isRecoverableLength,
 } from "@earendil-works/pi-ai";
@@ -114,10 +115,13 @@ import {
   buildIdleRewindNoteText,
   buildIdleRewindText,
   buildIdleRewindWarning,
+  evaluateIdleRewind,
   IDLE_REWIND_CONFIRM_DELAY_MS,
   IDLE_REWIND_CUSTOM_TYPE,
   IDLE_REWIND_DONE_TEXT,
   IDLE_REWIND_NOTE_TYPE,
+  type IdleRewindEconomics,
+  type IdleRewindTokens,
 } from "./idle-rewind.ts";
 import {
   buildRewindCacheMissText,
@@ -939,6 +943,65 @@ function buildMaxAnchorsRefusal(
 
 function estimateActiveBranchTokens(sm: SessionManager): number {
   return estimateContextTokens(sm.buildSessionContext().messages);
+}
+
+/**
+ * The prompt size of the last request (#157), read like pi's cache warming:
+ * the latest assistant reply's `input + cacheRead + cacheWrite`. The walk
+ * stops at a branch summary or compaction (a reply above it measured another
+ * context); `undefined` when no reply on the branch has those counts.
+ */
+export function lastPromptTokens(sm: SessionManager): number | undefined {
+  const branch = sm.getBranch();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type === "branch_summary" || entry.type === "compaction") {
+      return undefined;
+    }
+    if (entry.type !== "message") continue;
+    const message = entry.message as Partial<AssistantMessage>;
+    if (message.role !== "assistant") continue;
+    if (message.stopReason === "aborted" || message.stopReason === "error") {
+      continue;
+    }
+    const u = message.usage;
+    const tokens = (u?.input ?? 0) + (u?.cacheRead ?? 0) + (u?.cacheWrite ?? 0);
+    if (Number.isFinite(tokens) && tokens > 0) return tokens;
+  }
+  return undefined;
+}
+
+/**
+ * The idle-rewind economics (#157) for `model`, or `undefined` when it has
+ * no price table. Prices via pi-ai's `calculateCost`, one request at a time.
+ */
+function idleRewindEconomics(
+  model: unknown,
+  promptTokens: number,
+  savingsTokens: number,
+): IdleRewindEconomics | undefined {
+  const cost = (model as { cost?: { cacheWrite?: unknown } } | undefined)?.cost;
+  if (!cost || typeof cost !== "object") return undefined;
+  const price = (tokens: IdleRewindTokens): number => {
+    const usage = {
+      input: tokens.input ?? 0,
+      output: tokens.output ?? 0,
+      cacheRead: tokens.cacheRead ?? 0,
+      cacheWrite: tokens.cacheWrite ?? 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    return calculateCost(
+      model as Parameters<typeof calculateCost>[0],
+      usage as Parameters<typeof calculateCost>[1],
+    ).total;
+  };
+  return evaluateIdleRewind(
+    promptTokens,
+    savingsTokens,
+    price,
+    typeof cost.cacheWrite === "number" && cost.cacheWrite > 0,
+  );
 }
 
 /**
@@ -2741,8 +2804,6 @@ interface IdleState {
   awaitingUser: boolean;
   /** The cold-cache warning was shown this session. */
   warned: boolean;
-  /** `missCost` of the latest `cache_warming_decision` of the stretch. */
-  missCost?: number;
 }
 
 const BACKGROUND_WORK_PACKAGE = "@cad0p/pi-background-work";
@@ -4976,15 +5037,16 @@ export function createNavigateTreeExtension(
   }
 
   /**
-   * The rewind targets when the session may get the idle message, else
-   * `undefined`. Every read is guarded: a throw means "do not send".
+   * The rewind targets and the economics when the session may get the idle
+   * message, else `undefined`. Every read is guarded: a throw means "do not
+   * send".
    */
   function idleRewindTable(
     ctx: ExtensionContext,
     sm: SessionManager,
     sessionId: string,
     api: BackgroundWorkApi,
-  ): string | undefined {
+  ): { table: string; economics: IdleRewindEconomics } | undefined {
     try {
       if (!ctx.isIdle() || ctx.hasPendingMessages()) return undefined;
     } catch {
@@ -5026,6 +5088,13 @@ export function createNavigateTreeExtension(
         estimateAtEntry(allEntries, bp, byId, modelId),
       );
       if (savings < MIN_REWIND_SAVINGS_TOKENS) return undefined;
+      // The expected-savings gate (#157): the rewind must pay for itself.
+      const economics = idleRewindEconomics(
+        ctx.model,
+        lastPromptTokens(sm) ?? estimateActiveBranchTokens(sm),
+        savings,
+      );
+      if (!economics?.fire) return undefined;
       const table = formatActiveAnchors(
         sm,
         ctx.model?.contextWindow ?? 0,
@@ -5034,7 +5103,9 @@ export function createNavigateTreeExtension(
         limit,
         modelId,
       );
-      return table.names.length > 0 ? table.text : undefined;
+      return table.names.length > 0
+        ? { table: table.text, economics }
+        : undefined;
     } catch {
       return undefined;
     }
@@ -5043,14 +5114,15 @@ export function createNavigateTreeExtension(
   function sendIdleRewind(
     state: IdleState,
     minutes: number,
-    table: string,
+    ready: { table: string; economics: IdleRewindEconomics },
     hasUI: boolean,
   ): void {
+    const { table, economics } = ready;
     state.awaitingUser = true;
     if (hasUI && cacheMissNoticesOn()) {
       try {
         pi.appendEntry(IDLE_REWIND_NOTE_TYPE, {
-          text: buildIdleRewindNoteText(minutes, state.missCost),
+          text: buildIdleRewindNoteText(minutes, economics.missAvoided),
         });
       } catch {
         // The note is cosmetic.
@@ -5062,7 +5134,7 @@ export function createNavigateTreeExtension(
           customType: IDLE_REWIND_CUSTOM_TYPE,
           content: buildIdleRewindText(minutes, table),
           display: true,
-          details: { maxBackgroundWait: minutes },
+          details: { maxBackgroundWait: minutes, economics },
         },
         { triggerTurn: true },
       );
@@ -5094,7 +5166,6 @@ export function createNavigateTreeExtension(
     if (state.awaitingUser) return;
     const mode = idleModeBySession.get(sessionId) ?? IDLE_REWIND_DEFAULT_MODE;
     if (mode === "off" || (mode === "ui" && !hasUI)) return;
-    state.missCost = undefined;
     const generation = state.generation;
     const settledAt = now();
     const current = () => state.generation === generation;
@@ -5145,8 +5216,8 @@ export function createNavigateTreeExtension(
           state.timer = setTimer(() => {
             state.timer = undefined;
             if (!current()) return;
-            const table = idleRewindTable(ctx, sm, sessionId, api);
-            if (table) sendIdleRewind(state, minutes, table, hasUI);
+            const ready = idleRewindTable(ctx, sm, sessionId, api);
+            if (ready) sendIdleRewind(state, minutes, ready, hasUI);
           }, IDLE_REWIND_CONFIRM_DELAY_MS);
         },
         Math.max(0, due - now()),
@@ -5213,18 +5284,6 @@ export function createNavigateTreeExtension(
       const state = idleState(ctx.sessionManager.getSessionId());
       clearIdleTimer(state);
       if (event.source !== "extension") state.awaitingUser = false;
-    } catch {
-      // Stale ctx.
-    }
-  });
-
-  // The note's cost: the latest estimate of the idle stretch. Never decides.
-  pi.on("cache_warming_decision", (event, ctx) => {
-    try {
-      const state = idleStates.get(ctx.sessionManager.getSessionId());
-      if (state && typeof event.missCost === "number") {
-        state.missCost = event.missCost;
-      }
     } catch {
       // Stale ctx.
     }
