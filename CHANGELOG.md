@@ -35,6 +35,7 @@ All notable changes to this project will be documented in this file.
 - *(rewind)* The done message gives each quoted user message's entry id and names the session file (closes #147)
 - *(rewind)* Never record the raw leaf as the rewind's turn, never orphan its tool result (closes #149)
 - *(rewind)* Min-savings estimate never negative across tokenizers; refusal offers keep working only when no anchor clears (closes #154)
+- *(rewind)* Report the cache miss on the first turn after a rewind (closes #158)
 
 ### ⚙️ Miscellaneous Tasks
 
