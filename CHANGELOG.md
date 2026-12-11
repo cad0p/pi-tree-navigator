@@ -40,6 +40,7 @@ All notable changes to this project will be documented in this file.
 - *(rewind)* Mark the anchor in the summary request so the turn after the rewind hits the cache (closes #159)
 - *(idle-rewind)* Render the idle note dim like pi's info status, not as a warning (closes #163)
 - *(mandate)* Set the anchor mandate as a system prompt section, not a forced prompt (closes #165) ([#166](https://github.com/cad0p/pi-tree-navigator/pull/166))
+- *(mandate)* Name the system prompt section tree_navigator, after the extension (closes #167) ([#168](https://github.com/cad0p/pi-tree-navigator/pull/168))
 
 ### ⚙️ Miscellaneous Tasks
 
