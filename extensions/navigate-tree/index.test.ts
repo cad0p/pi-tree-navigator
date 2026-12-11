@@ -1459,7 +1459,7 @@ describe("context event handler", () => {
 //
 // The #29 `promptGuidelines` bullet landed mid-prompt (inside the Guidelines
 // section) and did not move behavior. #31 moves the policy to
-// `before_agent_start`, now as the `navigate_tree` custom section: it renders
+// `before_agent_start`, now as the `tree_navigator` custom section: it renders
 // after <project_context> and skills, is re-applied on every prompt, and
 // survives compaction. It never returns `systemPrompt`, which would force the
 // whole prompt and drop pi's codemode section. These pins cover registration,
@@ -1475,7 +1475,7 @@ describe("before_agent_start anchor mandate", () => {
     assert.equal(handlers.length, 1);
   });
 
-  it("sets the approved mandate as the navigate_tree section when the tool is active", async () => {
+  it("sets the approved mandate as the tree_navigator section when the tool is active", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
@@ -1494,7 +1494,7 @@ describe("before_agent_start anchor mandate", () => {
     );
     assert.equal(out, undefined);
     assert.deepEqual(sections, {
-      navigate_tree:
+      tree_navigator:
         "navigate_tree: gather all context, then anchor `context-gathered`; list anchors and rewind after every milestone or rabbit hole / dead end to keep context low.",
     });
   });
@@ -1531,7 +1531,7 @@ describe("before_agent_start anchor mandate", () => {
       } as never,
       {} as never,
     );
-    assert.deepEqual(sections, { navigate_tree: ANCHOR_MANDATE });
+    assert.deepEqual(sections, { tree_navigator: ANCHOR_MANDATE });
   });
 
   it("is byte-stable across identical calls (prompt-caching contract)", async () => {
@@ -1557,7 +1557,7 @@ describe("before_agent_start anchor mandate", () => {
     const first = await run();
     const second = await run();
     assert.deepEqual(first, second);
-    assert.equal(first.navigate_tree, second.navigate_tree);
+    assert.equal(first.tree_navigator, second.tree_navigator);
   });
 });
 

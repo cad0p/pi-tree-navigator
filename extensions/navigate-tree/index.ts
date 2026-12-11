@@ -154,7 +154,7 @@ import {
 } from "./summary-prompt.ts";
 
 /**
- * Always-on anchor mandate, set as the `navigate_tree` system prompt
+ * Always-on anchor mandate, set as the `tree_navigator` system prompt
  * section on every agent start (gated on the tool being active). Same lever
  * as pi-napkin's vault mandate: `promptGuidelines` bullets land mid-prompt
  * in <rules>; custom sections render after <project_context> and skills,
@@ -4711,7 +4711,8 @@ export function createNavigateTreeExtension(
       // Fail-open: the per-session gate stays absent.
     }
     if (toolActive) {
-      event.systemPromptOptions.sections[TOOL_NAME] = ANCHOR_MANDATE;
+      // Named after the extension, like pi-napkin's `napkin` and pi's `codemode`.
+      event.systemPromptOptions.sections.tree_navigator = ANCHOR_MANDATE;
     }
   });
 
