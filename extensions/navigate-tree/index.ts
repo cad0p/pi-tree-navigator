@@ -154,11 +154,11 @@ import {
 } from "./summary-prompt.ts";
 
 /**
- * Always-on anchor mandate appended to the system prompt on every agent
- * start (gated on the tool being active). Same lever as pi-napkin's vault
- * mandate: `promptGuidelines` bullets land mid-prompt; this append lands
- * at the very end of the system prompt, after <project_context> and
- * skills, and is re-applied on every prompt (never compacted). Byte-stable
+ * Always-on anchor mandate, set as the `navigate_tree` system prompt
+ * section on every agent start (gated on the tool being active). Same lever
+ * as pi-napkin's vault mandate: `promptGuidelines` bullets land mid-prompt
+ * in <rules>; custom sections render after <project_context> and skills,
+ * and are re-applied on every prompt (never compacted). Byte-stable
  * (module constant, no per-session interpolation) for provider caching.
  */
 export const ANCHOR_MANDATE = `${TOOL_NAME}: gather all context, then anchor \`context-gathered\`; list anchors and rewind after every milestone or rabbit hole / dead end to keep context low.`;
@@ -4679,9 +4679,12 @@ export function createNavigateTreeExtension(
     };
   });
 
-  // Anchor mandate (#31): a before_agent_start append lands at the END of
-  // the system prompt — stronger than the mid-prompt Guidelines block, and
-  // re-applied on every prompt instead of living in the conversation. Skip
+  // Anchor mandate (#31): a custom system prompt section renders after
+  // <project_context> and skills — stronger than the mid-prompt <rules>
+  // block, and re-applied on every prompt instead of living in the
+  // conversation. A section, not a returned `systemPrompt`: a returned prompt
+  // forces the whole prompt for the run and drops the sections that later
+  // extensions write, pi's built-in codemode section included. Skip
   // only when the tool is verifiably absent from the active set; fail-open
   // when `selectedTools` is undefined (this extension always registers it).
   // The same check gates the rewind hint (#44): an inactive tool must not
@@ -4707,8 +4710,9 @@ export function createNavigateTreeExtension(
     } catch {
       // Fail-open: the per-session gate stays absent.
     }
-    if (!toolActive) return {};
-    return { systemPrompt: `${event.systemPrompt}\n\n${ANCHOR_MANDATE}` };
+    if (toolActive) {
+      event.systemPromptOptions.sections[TOOL_NAME] = ANCHOR_MANDATE;
+    }
   });
 
   // Refusals must render (and be recorded) as failed tool calls. A returned

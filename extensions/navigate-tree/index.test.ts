@@ -1458,12 +1458,13 @@ describe("context event handler", () => {
 // before_agent_start anchor mandate (#31)
 //
 // The #29 `promptGuidelines` bullet landed mid-prompt (inside the Guidelines
-// section) and did not move behavior. #31 moves the policy to a
-// `before_agent_start` append, which lands at the very END of the system
-// prompt (after <project_context> and skills), is re-applied on every prompt,
-// and survives compaction. These pins cover registration, the append shape
-// (with the approved mandate spelled as a literal), the active-tool gate,
-// fail-open semantics, and byte-stability for prompt caching.
+// section) and did not move behavior. #31 moves the policy to
+// `before_agent_start`, now as the `navigate_tree` custom section: it renders
+// after <project_context> and skills, is re-applied on every prompt, and
+// survives compaction. It never returns `systemPrompt`, which would force the
+// whole prompt and drop pi's codemode section. These pins cover registration,
+// the section (with the approved mandate spelled as a literal), the
+// active-tool gate, fail-open semantics, and byte-stability for prompt caching.
 // =============================================================================
 
 describe("before_agent_start anchor mandate", () => {
@@ -1474,10 +1475,11 @@ describe("before_agent_start anchor mandate", () => {
     assert.equal(handlers.length, 1);
   });
 
-  it("appends the approved mandate to the system prompt when the tool is active", async () => {
+  it("sets the approved mandate as the navigate_tree section when the tool is active", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
+    const sections: Record<string, string> = {};
     const out = await handlers[0](
       {
         type: "before_agent_start",
@@ -1485,68 +1487,77 @@ describe("before_agent_start anchor mandate", () => {
         systemPrompt: "BASE",
         systemPromptOptions: {
           selectedTools: ["read", "bash", "navigate_tree"],
+          sections,
         },
       } as never,
       {} as never,
     );
-    assert.deepEqual(out, {
-      systemPrompt:
-        "BASE\n\nnavigate_tree: gather all context, then anchor `context-gathered`; list anchors and rewind after every milestone or rabbit hole / dead end to keep context low.",
+    assert.equal(out, undefined);
+    assert.deepEqual(sections, {
+      navigate_tree:
+        "navigate_tree: gather all context, then anchor `context-gathered`; list anchors and rewind after every milestone or rabbit hole / dead end to keep context low.",
     });
   });
 
-  it("skips the append when the tool is verifiably absent from selectedTools", async () => {
+  it("skips the section when the tool is verifiably absent from selectedTools", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
+    const sections: Record<string, string> = {};
     const out = await handlers[0](
       {
         type: "before_agent_start",
         prompt: "do the thing",
         systemPrompt: "BASE",
-        systemPromptOptions: { selectedTools: ["read", "bash"] },
+        systemPromptOptions: { selectedTools: ["read", "bash"], sections },
       } as never,
       {} as never,
     );
-    assert.deepEqual(out, {});
+    assert.equal(out, undefined);
+    assert.deepEqual(sections, {});
   });
 
-  it("fails open when selectedTools is undefined (mandate still appended)", async () => {
+  it("fails open when selectedTools is undefined (mandate still set)", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
-    const out = await handlers[0](
+    const sections: Record<string, string> = {};
+    await handlers[0](
       {
         type: "before_agent_start",
         prompt: "do the thing",
         systemPrompt: "BASE",
-        systemPromptOptions: {},
+        systemPromptOptions: { sections },
       } as never,
       {} as never,
     );
-    assert.deepEqual(out, { systemPrompt: `BASE\n\n${ANCHOR_MANDATE}` });
+    assert.deepEqual(sections, { navigate_tree: ANCHOR_MANDATE });
   });
 
   it("is byte-stable across identical calls (prompt-caching contract)", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
-    const event = {
-      type: "before_agent_start",
-      prompt: "do the thing",
-      systemPrompt: "BASE",
-      systemPromptOptions: {
-        selectedTools: ["read", "bash", "navigate_tree"],
-      },
-    } as never;
-    const first = (await handlers[0](event, {} as never)) as {
-      systemPrompt: string;
+    const run = async (): Promise<Record<string, string>> => {
+      const sections: Record<string, string> = {};
+      await handlers[0](
+        {
+          type: "before_agent_start",
+          prompt: "do the thing",
+          systemPrompt: "BASE",
+          systemPromptOptions: {
+            selectedTools: ["read", "bash", "navigate_tree"],
+            sections,
+          },
+        } as never,
+        {} as never,
+      );
+      return sections;
     };
-    const second = (await handlers[0](event, {} as never)) as {
-      systemPrompt: string;
-    };
+    const first = await run();
+    const second = await run();
     assert.deepEqual(first, second);
-    assert.equal(first.systemPrompt, second.systemPrompt);
+    assert.equal(first.navigate_tree, second.navigate_tree);
   });
 });
 
@@ -6922,7 +6933,10 @@ async function fireBeforeAgentStart(
       type: "before_agent_start",
       prompt: "p",
       systemPrompt: "BASE",
-      systemPromptOptions: selectedTools === undefined ? {} : { selectedTools },
+      systemPromptOptions:
+        selectedTools === undefined
+          ? { sections: {} }
+          : { selectedTools, sections: {} },
     } as never,
     ctx as never,
   );
