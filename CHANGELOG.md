@@ -39,6 +39,7 @@ All notable changes to this project will be documented in this file.
 - *(rewind)* Report the cache miss on the first turn after a rewind (closes #158)
 - *(rewind)* Mark the anchor in the summary request so the turn after the rewind hits the cache (closes #159)
 - *(idle-rewind)* Render the idle note dim like pi's info status, not as a warning (closes #163)
+- *(mandate)* Set the anchor mandate as a system prompt section, not a forced prompt (closes #165) ([#166](https://github.com/cad0p/pi-tree-navigator/pull/166))
 
 ### ⚙️ Miscellaneous Tasks
 
