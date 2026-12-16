@@ -42,6 +42,7 @@ All notable changes to this project will be documented in this file.
 - *(mandate)* Set the anchor mandate as a system prompt section, not a forced prompt (closes #165) ([#166](https://github.com/cad0p/pi-tree-navigator/pull/166))
 - *(mandate)* Name the system prompt section tree_navigator, after the extension (closes #167) ([#168](https://github.com/cad0p/pi-tree-navigator/pull/168))
 - *(rewind)* Cancel the pending rewind when another call runs after it (closes #169)
+- *(idle-rewind)* Lower the expected-savings floor to $0.01, so cheap models fire too (closes #171)
 
 ### ⚙️ Miscellaneous Tasks
 
