@@ -230,16 +230,17 @@ Before sending, these must all hold, checked twice, one second apart (a provider
 **Does it pay?** The same model as pi's idle cache warming (`evaluateCacheWarming`), with the session model's prices (pi-ai's `calculateCost`, one request at a time):
 
 ```text
-expectedSavings = 0.65 × missAvoided − rewindCost ≥ $0.05
+expectedSavings = 0.65 × missAvoided − rewindCost ≥ $0.01
 ```
 
 - **P** is the last request's prompt: the latest reply's `input + cacheRead + cacheWrite` (the context estimate when no reply since the last branch summary has them). **K** = P − the min-savings estimate is what the rewind keeps, and **S** = K + 1,200 tokens of summary.
 - **missAvoided**: the user's return after the cache expired writes the whole prompt, P without the rewind and S with it. It is priced at `cacheWrite`, or at `input` when the model has no cache-write price.
 - **rewindCost**: the idle turn and the summary turn each read P from the cache. The turn after the rewind reads K and writes the summary and done message (2,000 tokens); since #159 its kept part is a [cache hit](#limitations). Output is 300 + 1,500 + 200 tokens.
-- **0.65** (`IDLE_REWIND_RETURN_PROBABILITY`) is how often the user comes back at all after 30 minutes idle, measured on our own sessions with `scripts/idle-return-rate.cjs`: 65.5% for root sessions with at least two user messages (74% with five or more; 1% for subagent children, which the `"ui"` default skips). pi's 0.15 answers another question (a request before the cache expires). **$0.05** is pi's `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS`.
+- **0.65** (`IDLE_REWIND_RETURN_PROBABILITY`) is how often the user comes back at all after 30 minutes idle, measured on our own sessions with `scripts/idle-return-rate.cjs`: 65.5% for root sessions with at least two user messages (74% with five or more; 1% for subagent children, which the `"ui"` default skips). pi's 0.15 answers another question (a request before the cache expires).
+- **$0.01** (`IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS`) is our floor, a fifth of pi's `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS` ($0.05) ([#171](https://github.com/cad0p/pi-tree-navigator/issues/171)). The gate is absolute dollars against a per-token price, so pi's floor needs a 15–20× larger prompt on a model that costs 15–20× less: at $0.05 a $0.3/M model (`deepseek-v4.1-flash`, no cache-write price) fired only past 301k tokens — a third of a 1M window — so the feature never ran there. At $0.01 it fires from 80k on that model, and a model ~80× below Opus still does not fire.
 - A model without prices (local, free) never fires, like pi's "cache economics unavailable".
 
-On Opus 5.5 ($/M: input 4, output 20, cache read 0.2, cache write 5) it starts paying at P ≈ 43k, 68k and 97k for K = 5k, 26k and 50k; at 200k with 6k kept it saves about $0.50 per stretch. Thinking output on the summary turn adds $0.05–0.10 the model does not count.
+On Opus 5.5 ($/M: input 4, output 20, cache read 0.2, cache write 5) it starts paying at P ≈ 29k, 54k and 83k for K = 5k, 26k and 50k (43k, 68k and 97k at pi's $0.05); at 200k with 6k kept it saves about $0.50 per stretch. On a cheap model ($0.3/M input) from P ≈ 80k with 6k kept, where the expected saving at 100k is $0.0137 against a $0.0044 rewind cost, 3.1× the cost — and negative at 20k, so the 4,000-token floor is not a dollar floor. Thinking output on the summary turn adds $0.05–0.10 the model does not count.
 
 Any failed check skips the stretch. It fires at most once per idle stretch: the turn it starts does not re-arm it, and only the user's own input (typed, or an RPC prompt) does. A new run or any input cancels a pending timer.
 
@@ -254,7 +255,7 @@ Active anchors (root → leaf, % of 1.0M):
 
 The done message of a rewind that this message started ends with `The user has not replied since before the rewind. Restate what you need from them, if anything, then end your turn.` instead of "Your next action is …": the user, not the summary's Next Steps, is what the agent waits on.
 
-**The cost note.** With pi's cache-miss notices on (`notices.cacheMisses`), the TUI also shows `navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply (~$0.96)`. The cost is the gate's `missAvoided`, printed from $0.01 up. It is a custom entry: the model never sees it.
+**The cost note.** With pi's cache-miss notices on (`notices.cacheMisses`), the TUI also shows `navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply (~$0.96)`. The cost is the gate's `missAvoided`, printed from $0.005 up. It is a custom entry: the model never sees it.
 
 **Config.** `idleRewindAfterBackgroundWait` in `tree-navigator.json` (see [Configuration](#configuration-tree-navigatorjson)):
 

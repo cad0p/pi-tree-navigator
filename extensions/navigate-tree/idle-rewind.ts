@@ -36,8 +36,12 @@ export const PI_IDLE_WARMING_MINUTES = 30;
  */
 export const IDLE_REWIND_CONFIRM_DELAY_MS = 1_000;
 
-/** The note prints a cost only from this many dollars up. */
-export const IDLE_REWIND_MIN_NOTE_COST = 0.01;
+/**
+ * The note prints a cost only from this many dollars up. Low enough that a
+ * cheap model's rewinds keep their figure: the gate fires from $0.01 up
+ * (#171), and the note shows the gate's `missAvoided`, which is larger.
+ */
+export const IDLE_REWIND_MIN_NOTE_COST = 0.005;
 
 /** `30` → "30m", `0.5` → "30s", `2.25` → "2.3m". */
 export function formatIdleMinutes(minutes: number): string {
@@ -116,9 +120,14 @@ export const IDLE_REWIND_RETURN_PROBABILITY = 0.65;
 
 /**
  * The idle rewind fires only when it is expected to save at least this many
- * dollars. Mirrors pi's `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS`.
+ * dollars. pi's `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS` is $0.05; this floor
+ * is a fifth of it (#171), because the gate is absolute dollars against a
+ * per-token price: at $0.05 a model priced 15-20× below Opus needed a 300k
+ * prompt to fire, so the feature never ran there. $0.01 fires on a cheap
+ * model's ordinary contexts (80k at $0.3/M input, where the expected saving
+ * is 3.1× the rewind's own cost) and still skips a model ~80× below Opus.
  */
-export const IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS = 0.05;
+export const IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS = 0.01;
 
 /** The summary's share of the context after the rewind (~4,000 chars). */
 export const IDLE_REWIND_SUMMARY_TOKENS = 1_200;
@@ -168,7 +177,9 @@ export interface IdleRewindEconomics {
 
 /**
  * Whether the idle rewind pays for itself (#157), with pi's cache-warming
- * model: `returnProbability × missAvoided − rewindCost ≥ $0.05`.
+ * model: `returnProbability × missAvoided − rewindCost ≥`
+ * {@link IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS} (pi's floor is $0.05, ours
+ * $0.01 since #171).
  *
  * - The user's return after the cache expired writes the whole prompt
  *   (`cacheWrite`, or `input` when the model has no cache-write price):

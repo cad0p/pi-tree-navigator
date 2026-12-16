@@ -16,6 +16,7 @@ import {
   IDLE_REWIND_APPENDED_TOKENS,
   IDLE_REWIND_CUSTOM_TYPE,
   IDLE_REWIND_DONE_TEXT,
+  IDLE_REWIND_MIN_NOTE_COST,
   IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS,
   IDLE_REWIND_NOTE_TYPE,
   IDLE_REWIND_OUTPUT_TOKENS,
@@ -60,13 +61,15 @@ describe("idle-rewind copy (#153)", () => {
     );
   });
 
-  it("the note, with a cost from a cent up", () => {
+  it("the note, with a cost from half a cent up (#171)", () => {
     const base =
       "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply";
     assert.equal(buildIdleRewindNoteText(30), base);
-    assert.equal(buildIdleRewindNoteText(30, 0.009), base);
+    assert.equal(buildIdleRewindNoteText(30, 0.0049), base);
     assert.equal(buildIdleRewindNoteText(30, Number.NaN), base);
-    assert.equal(buildIdleRewindNoteText(30, 0.01), `${base} (~$0.01)`);
+    // Two decimals round half a cent up to a cent.
+    assert.equal(buildIdleRewindNoteText(30, 0.005), `${base} (~$0.01)`);
+    assert.equal(buildIdleRewindNoteText(30, 0.0099), `${base} (~$0.01)`);
     assert.equal(buildIdleRewindNoteText(30, 1.004), `${base} (~$1.00)`);
   });
 
@@ -143,7 +146,8 @@ describe("idle-rewind expected savings (#157)", () => {
 
   it("constants mirror pi's cache warming and the measured return rate", () => {
     assert.equal(IDLE_REWIND_RETURN_PROBABILITY, 0.65);
-    assert.equal(IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS, 0.05);
+    assert.equal(IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS, 0.01);
+    assert.equal(IDLE_REWIND_MIN_NOTE_COST, 0.005);
     assert.equal(IDLE_REWIND_SUMMARY_TOKENS, 1_200);
     assert.equal(IDLE_REWIND_APPENDED_TOKENS, 2_000);
     assert.deepEqual(IDLE_REWIND_OUTPUT_TOKENS, {
@@ -171,16 +175,36 @@ describe("idle-rewind expected savings (#157)", () => {
     assert.equal(e.fire, true);
   });
 
-  it("Opus break-even: 70k fires, 60k does not (26k kept)", () => {
-    assert.equal(evaluateIdleRewind(70_000, 44_000, opus, true).fire, true);
-    assert.equal(evaluateIdleRewind(60_000, 34_000, opus, true).fire, false);
+  it("Opus break-even at $0.01: 54k fires, 53k does not (26k kept)", () => {
+    assert.equal(evaluateIdleRewind(54_000, 28_000, opus, true).fire, true);
+    assert.equal(evaluateIdleRewind(53_000, 27_000, opus, true).fire, false);
   });
 
-  it("a small context does not pay", () => {
-    const e = evaluateIdleRewind(30_000, 24_000, opus, true);
+  it("a small context does not pay, past the token floor", () => {
+    const e = evaluateIdleRewind(12_000, 6_000, opus, true);
     assert.equal(e.economicsAvailable, true);
     assert.equal(e.fire, false);
+    assert.ok(e.expectedSavings < 0.01);
+  });
+
+  it("fires on a cheap model the $0.05 floor skipped (#171)", () => {
+    // deepseek-v4.1-flash on the mistral provider, $/M: input 0.3, output
+    // 1.2, cache read 0.007, no cache write.
+    const cheap = linear({
+      input: 0.3,
+      output: 1.2,
+      cacheRead: 0.007,
+      cacheWrite: 0,
+    });
+    const e = evaluateIdleRewind(200_000, 194_000, cheap, false);
+    near(e.expectedSavings, 0.031754);
+    assert.equal(e.fire, true);
+    // The whole point: pi's $0.05 floor did not fire here.
     assert.ok(e.expectedSavings < 0.05);
+    // The 4,000-token floor is not a dollar floor: at 20k this loses money.
+    const small = evaluateIdleRewind(20_000, 14_000, cheap, false);
+    assert.equal(small.fire, false);
+    assert.ok(small.expectedSavings < 0);
   });
 
   it("a large context pays", () => {

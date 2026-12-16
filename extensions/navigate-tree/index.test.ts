@@ -13196,8 +13196,8 @@ describe("idle rewind (#153)", () => {
     });
 
     it("skips a context too small to pay, past the token floor", async () => {
-      // 30k at the leaf, 6k at start: 24k clears the 4k floor, not $0.05.
-      const h = idleHarness({ tokenCounts: [6_000, 10_000, 20_000, 30_000] });
+      // 12k at the leaf, 6k at start: 6k clears the 4k floor, not $0.01.
+      const h = idleHarness({ tokenCounts: [6_000, 8_000, 10_000, 12_000] });
       assert.equal(await fires(h), 0);
     });
 
@@ -13214,16 +13214,25 @@ describe("idle rewind (#153)", () => {
 
     it("reads prices from the current model (model switch)", async () => {
       const h = idleHarness();
-      // A model ~40x cheaper than Opus: the same rewind no longer pays.
+      // A model ~80x cheaper than Opus: the same rewind no longer pays.
       if (h.ctx.model) {
         h.ctx.model.cost = {
-          input: 0.1,
-          output: 0.5,
-          cacheRead: 0.01,
-          cacheWrite: 0.125,
+          input: 0.05,
+          output: 0.2,
+          cacheRead: 0.005,
+          cacheWrite: 0.05,
         };
       }
       assert.equal(await fires(h), 0);
+    });
+
+    it("fires on a cheap model the $0.05 floor skipped (#171)", async () => {
+      // deepseek-v4.1-flash on the mistral provider: $0.3/M input, no
+      // cache-write price. 200k at the leaf is 100k short of pi's old floor.
+      const h = idleHarness({
+        cost: { input: 0.3, output: 1.2, cacheRead: 0.007, cacheWrite: 0 },
+      });
+      assert.equal(await fires(h), 1);
     });
 
     it("uses the last reply's measured prompt over the estimate", async () => {
