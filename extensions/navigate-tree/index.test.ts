@@ -90,6 +90,8 @@ import navigateTreeDefault, {
   REWIND_ABORTED_TEXT,
   REWIND_CUSTOM_TYPE,
   REWIND_OUTCOME_CUSTOM_TYPE,
+  SIBLING_CANCELLED_REASON,
+  SIBLING_CANCELLED_TEXT,
   SOLO_REWIND_REFUSAL,
   START_ANCHOR_LABEL,
   SUMMARY_PENDING_BLOCK_REASON,
@@ -10051,6 +10053,155 @@ Active anchors (root → leaf, % of 100k):
       assert.equal(summary.boundary.continue, true);
       assert.equal(forcedDrafts(summary.boundary)[0].details.status, "done");
       // A clean landing writes no outcome entry (only failed / aborted endings do).
+      assert.equal(outcomeEntries(f.sm).length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#169): a nested call after an accepted rewind cancels the rewind and runs", async () => {
+    const f = await forcedSetup();
+    try {
+      const call = appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      const result = await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.match(result.content[0].text, /accepted/);
+      // The script's next call runs instead of being swallowed, and so does
+      // every call after it: the rewind is cancelled, not left pending.
+      assert.equal(
+        fireNested(f, "tc-code/2", "tc-code", "read", { path: "x" }),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/3", "tc-code", "bash", { command: "true" }),
+        undefined,
+      );
+      // A nested call of another codemode call is still blocked (#90).
+      assert.deepEqual(
+        fireNested(f, "tc-other/1", "tc-other", "read", { path: "x" }),
+        { block: true, reason: SUMMARY_PENDING_BLOCK_REASON },
+      );
+      appendToolResult(f.sm, "tc-code", "codemode", result.content[0].text);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, call.message);
+      assert.equal(turn.continue, true, "the run continues after the ending");
+      assert.deepEqual(
+        (turn.entries ?? []).filter((e) => e.type === "custom_message"),
+        [],
+        "no summary instruction: nothing would be summarised",
+      );
+      const outcome = outcomeEntries(f.sm);
+      assert.equal(outcome.length, 1);
+      assert.equal(outcome[0].status, "failed");
+      assert.equal(outcome[0].reason, SIBLING_CANCELLED_REASON);
+      assert.equal(outcome[0].text, SIBLING_CANCELLED_TEXT);
+      assert.equal(outcome[0].toolCallId, "tc-code");
+      // The rewind's tool result now reads as the cancellation, as an error.
+      const sent = fireContext(f.pi, f.ctx);
+      const sentResult = sent.find(
+        (m) => m.role === "toolResult" && m.toolCallId === "tc-code",
+      );
+      assert.ok(sentResult);
+      assert.equal(sentResult.isError, true);
+      assert.deepEqual(sentResult.content, [
+        { type: "text", text: SIBLING_CANCELLED_TEXT },
+      ]);
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "nothing pending");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#169): a settle after the cancellation keeps the cancellation reason", async () => {
+    const f = await forcedSetup();
+    try {
+      const call = appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/2", "tc-code", "read", { path: "x" }),
+        undefined,
+      );
+      appendToolResult(f.sm, "tc-code", "codemode", "Script completed");
+      await fireTurnEndAll(f.pi, f.ctx, call.message, { commit: false });
+      // The run ends before the turn's boundary applies the ending: the
+      // generic "run ended" reason must not replace the cancellation.
+      const settled = await fireAgentBeforeSettle(f.pi, f.ctx);
+      assert.equal(settled.continue, true);
+      const outcome = outcomeEntries(f.sm);
+      assert.equal(outcome.length, 1);
+      assert.equal(outcome[0].reason, SIBLING_CANCELLED_REASON);
+      assert.equal(outcome[0].text, SIBLING_CANCELLED_TEXT);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#169): under a forced rewind a call after the rewind stays blocked", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const call = appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      const result = await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.match(result.content[0].text, /accepted/);
+      // The context is over budget: only the rewind may run (#101, D6).
+      assert.deepEqual(
+        fireNested(f, "tc-code/2", "tc-code", "read", { path: "x" }),
+        {
+          block: true,
+          reason: SUMMARY_PENDING_BLOCK_REASON,
+          terminate: true,
+        },
+      );
+      appendToolResult(f.sm, "tc-code", "codemode", result.content[0].text);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, call.message);
+      const requests = (turn.entries ?? []).filter(
+        (e) =>
+          e.type === "custom_message" &&
+          e.customType === SUMMARY_REQUEST_CUSTOM_TYPE,
+      );
+      assert.equal(requests.length, 1, "the rewind still asks for its summary");
       assert.equal(outcomeEntries(f.sm).length, 0);
     } finally {
       cleanupConfigFixture(f.fixture);
