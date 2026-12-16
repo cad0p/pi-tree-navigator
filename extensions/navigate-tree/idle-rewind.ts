@@ -37,9 +37,11 @@ export const PI_IDLE_WARMING_MINUTES = 30;
 export const IDLE_REWIND_CONFIRM_DELAY_MS = 1_000;
 
 /**
- * The note prints a cost only from this many dollars up. Low enough that a
- * cheap model's rewinds keep their figure: the gate fires from $0.01 up
- * (#171), and the note shows the gate's `missAvoided`, which is larger.
+ * The note prints a cost only from this many dollars up. A floor below what
+ * a fired rewind can produce, by construction: the gate's $0.01 over the
+ * 0.65 return probability means `missAvoided` is at least $0.0154, and the
+ * note prints two decimals, so the smallest figure it can show is (~$0.02).
+ * Belt and braces rather than a reachable branch (#171).
  */
 export const IDLE_REWIND_MIN_NOTE_COST = 0.005;
 
@@ -123,9 +125,10 @@ export const IDLE_REWIND_RETURN_PROBABILITY = 0.65;
  * dollars. pi's `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS` is $0.05; this floor
  * is a fifth of it (#171), because the gate is absolute dollars against a
  * per-token price: at $0.05 a model priced 15-20× below Opus needed a 300k
- * prompt to fire, so the feature never ran there. $0.01 fires on a cheap
- * model's ordinary contexts (80k at $0.3/M input, where the expected saving
- * is 3.1× the rewind's own cost) and still skips a model ~80× below Opus.
+ * prompt to fire (Opus 5.5: 43k), so the feature never ran there. $0.01
+ * fires on that cheap model's ordinary contexts (80k at $0.3/M input; the
+ * expected saving at 100k is 3.1× the rewind's own cost) and still skips a
+ * model ~80× below Opus at a 200k context (it would fire from ~478k).
  */
 export const IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS = 0.01;
 

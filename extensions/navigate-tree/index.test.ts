@@ -13214,7 +13214,8 @@ describe("idle rewind (#153)", () => {
 
     it("reads prices from the current model (model switch)", async () => {
       const h = idleHarness();
-      // A model ~80x cheaper than Opus: the same rewind no longer pays.
+      // A model ~80x cheaper than Opus at this 200k context: the same
+      // rewind no longer pays (it would from ~478k).
       if (h.ctx.model) {
         h.ctx.model.cost = {
           input: 0.05,
