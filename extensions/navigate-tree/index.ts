@@ -1786,6 +1786,11 @@ interface PendingRewind {
    */
   idleStarted?: boolean;
   /**
+   * The rewind's own codemode script kept running after it (#169): the
+   * sibling calls run, no summary is requested, and the ending says why.
+   */
+  cancelled?: { reason: string };
+  /**
    * The anchor cache marker (#159) of the latest summary request: where it
    * went ("identity" freed, or "none" freed), or why it was skipped.
    */
@@ -1844,6 +1849,20 @@ const CODEMODE_TOOL_NAME = "codemode";
  * it never run.
  */
 export const NESTED_REWIND_REFUSAL = SOLO_REWIND_RULE;
+
+/**
+ * Why a pending rewind was cancelled (#169): another tool call ran after it
+ * in the same turn. A codemode script is the only way a call can exist there
+ * that the solo rule could not see at the gate, but the rule is about the
+ * rewind, not about the script, so neither the reason nor the copy names it.
+ * The rewind cannot be refused up front (the later call did not exist yet),
+ * so it is cancelled retroactively, before its turn ends, and that call runs.
+ */
+export const SIBLING_CANCELLED_REASON =
+  "another tool call ran after the rewind";
+
+/** The rewind's tool result after its own script cancelled it (#169). */
+export const SIBLING_CANCELLED_TEXT = `Rewind cancelled: ${SIBLING_CANCELLED_REASON}. Nothing was collapsed. Re-issue the rewind, alone.`;
 
 /** The rewind's tool result (#90): it only reports that the rewind was accepted. */
 export function buildRewindAcceptedText(
@@ -1913,6 +1932,7 @@ function endingText(
   rewind: { lastCause?: SummaryFailureCause },
 ): string {
   if (status === "aborted") return REWIND_ABORTED_TEXT;
+  if (reason === SIBLING_CANCELLED_REASON) return SIBLING_CANCELLED_TEXT;
   if (
     rewind.lastCause &&
     reason === buildAttemptsExhaustedReason(rewind.lastCause)
@@ -1920,6 +1940,20 @@ function endingText(
     return buildSummaryFailedText(rewind.lastCause);
   }
   return buildRewindFailedText(reason);
+}
+
+/**
+ * A cancelled rewind keeps its own reason (#169): the generic reason a settle
+ * path applies ("the run ended after an error") must not replace it.
+ */
+function pendingEndingReason(
+  rewind: { cancelled?: { reason: string } },
+  status: RewindOutcomeData["status"],
+  reason: string,
+): string {
+  return rewind.cancelled && status === "failed"
+    ? rewind.cancelled.reason
+    : reason;
 }
 
 /**
@@ -3214,13 +3248,21 @@ export function createNavigateTreeExtension(
     reason: string,
     extraHidden: readonly string[] = [],
   ): SessionBoundaryDraft[] {
-    const text = endingText(status, reason, pending);
-    const plan = planEnding(sm, pending, status, reason, text, extraHidden);
+    const finalReason = pendingEndingReason(pending, status, reason);
+    const text = endingText(status, finalReason, pending);
+    const plan = planEnding(
+      sm,
+      pending,
+      status,
+      finalReason,
+      text,
+      extraHidden,
+    );
     // Kept (as committing) until the outcome entry is seen on the branch.
     pendingRewinds.set(sessionId, pending);
     pending.committing = {
       status,
-      reason,
+      reason: finalReason,
       text,
       extraHidden,
       outcomeKey: JSON.stringify(plan.data),
@@ -3321,12 +3363,13 @@ export function createNavigateTreeExtension(
     const pending = livePending(sm, sessionId);
     if (!pending) return;
     pendingRewinds.delete(sessionId);
+    const finalReason = pendingEndingReason(pending, status, reason);
     endOutsideBoundary(
       sm,
       pending,
       status,
-      reason,
-      endingText(status, reason, pending),
+      finalReason,
+      endingText(status, finalReason, pending),
     );
   }
 
@@ -3704,7 +3747,26 @@ export function createNavigateTreeExtension(
     // ends the run unless `turn_end` re-sends (an ending's `continue: false`
     // must hold).
     const forced = forcedActive(sessionId);
-    if (livePending(ctx.sessionManager as SessionManager, sessionId)) {
+    const pending = livePending(
+      ctx.sessionManager as SessionManager,
+      sessionId,
+    );
+    if (pending) {
+      // The script that issued the rewind kept running (#169): a nested call
+      // of the same codemode call cancels that rewind and runs. The solo rule
+      // cannot refuse it up front (the sibling did not exist yet when the
+      // rewind executed), and blocking it would silently drop a call the
+      // script asked for. Under a forced rewind (#101) the gate stands: the
+      // context is over budget, so nothing but the rewind may run.
+      if (
+        parentId !== undefined &&
+        !forced &&
+        pending.toolCallId === parentId
+      ) {
+        pending.cancelled ??= { reason: SIBLING_CANCELLED_REASON };
+        nestedRewindCallers.delete(event.toolCallId);
+        return undefined;
+      }
       // A blocked call gets no tool_result (pi-agent-core agent-loop.js: an
       // immediate result skips afterToolCall), so its nested-rewind entry
       // (#103) is retired here.
@@ -3917,6 +3979,24 @@ export function createNavigateTreeExtension(
             ...abortedForced(sessionId),
           ],
           false,
+        );
+      }
+      if (pending.cancelled) {
+        // #169: the script kept running after the rewind, so no summary is
+        // requested. The ending rewrites the rewind's tool result with the
+        // cancellation, and the run continues — the call that cancelled it
+        // already ran (the gate let it through).
+        return deliver(
+          [
+            ...endAtBoundary(
+              sm,
+              sessionId,
+              pending,
+              "failed",
+              pending.cancelled.reason,
+            ),
+          ],
+          true,
         );
       }
       pending.instructionSent = true;
