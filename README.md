@@ -247,11 +247,13 @@ Any failed check skips the stretch. It fires at most once per idle stretch: the 
 **The message** (`navigate-tree-idle-rewind`, shown in the chat, starts a turn):
 
 ```text
-[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to the oldest appropriate anchor.
+[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.
 Active anchors (root → leaf, % of 1.0M):
    4.1%  start
   12.0%  context-gathered
 ```
+
+Its ask is not the context hint's (`the oldest appropriate anchor`): there, *appropriate* means enough context freed to keep working. Idle has no work left to keep going — the only cost left is the user's cold return, and it falls with the context left behind — so the idle message asks for a **low-context** anchor ([#173](https://github.com/cad0p/pi-tree-navigator/issues/173)).
 
 The done message of a rewind that this message started ends with `The user has not replied since before the rewind. Restate what you need from them, if anything, then end your turn.` instead of "Your next action is …": the user, not the summary's Next Steps, is what the agent waits on.
 

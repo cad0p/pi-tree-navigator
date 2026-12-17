@@ -20,6 +20,7 @@ import {
   IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS,
   IDLE_REWIND_NOTE_TYPE,
   IDLE_REWIND_OUTPUT_TOKENS,
+  IDLE_REWIND_PERSIST_THEN_REWIND,
   IDLE_REWIND_RETURN_PROBABILITY,
   IDLE_REWIND_SUMMARY_TOKENS,
   type IdleRewindPrice,
@@ -35,7 +36,7 @@ describe("idle-rewind copy (#153)", () => {
     assert.equal(PI_IDLE_WARMING_MINUTES, 30);
   });
 
-  it("the shared ask, used by the context hint too", () => {
+  it("the context hint's ask, unchanged by #173", () => {
     assert.equal(
       PERSIST_THEN_REWIND,
       "Persist what matters to files now, then rewind to the oldest appropriate anchor.",
@@ -54,11 +55,18 @@ describe("idle-rewind copy (#153)", () => {
     assert.equal(formatIdleMinutes(0.001), "1s");
   });
 
-  it("the idle message", () => {
+  it("the idle message asks for a low-context anchor, not the hint's ask (#173)", () => {
     assert.equal(
-      buildIdleRewindText(30, "TABLE"),
-      "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nTABLE",
+      IDLE_REWIND_PERSIST_THEN_REWIND,
+      "Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.",
     );
+    const text = buildIdleRewindText(30, "TABLE");
+    assert.equal(
+      text,
+      "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.\nTABLE",
+    );
+    // The two asks are distinct: the hint keeps "the oldest appropriate anchor".
+    assert.ok(!text.includes(PERSIST_THEN_REWIND));
   });
 
   it("the note, with a cost from half a cent up (#171)", () => {
