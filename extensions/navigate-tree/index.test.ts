@@ -13028,7 +13028,7 @@ describe("idle rewind (#153)", () => {
     assert.equal(details.economics.fire, true);
     assert.ok(
       message.content.startsWith(
-        "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nActive anchors (root → leaf, % of 1.0M):\n",
+        "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.\nActive anchors (root → leaf, % of 1.0M):\n",
       ),
       message.content,
     );

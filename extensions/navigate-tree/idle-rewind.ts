@@ -15,7 +15,6 @@
  */
 
 import { TOOL_NAME } from "./helpers.ts";
-import { PERSIST_THEN_REWIND } from "./rewind-hint.ts";
 
 /** The agent-facing idle message (persisted, displayed, starts a turn). */
 export const IDLE_REWIND_CUSTOM_TYPE = "navigate-tree-idle-rewind";
@@ -52,15 +51,25 @@ export function formatIdleMinutes(minutes: number): string {
 }
 
 /**
+ * The idle message's ask (#173). The context hint's `PERSIST_THEN_REWIND`
+ * asks for the oldest *appropriate* anchor: the one that frees enough
+ * context to keep working. Idle has no work left to keep going. The only
+ * cost left is the cache miss when the user resumes the thread, and it falls
+ * with the context left behind, so the ask is the lowest-context anchor.
+ */
+export const IDLE_REWIND_PERSIST_THEN_REWIND =
+  "Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.";
+
+/**
  * The idle message (#153). States why now (the next turn is the user's, on a
- * cold cache), then the same ask as the context hint, then the rewind
- * targets. No token counts (#114).
+ * cold cache), then the idle ask (#173), then the rewind targets. No token
+ * counts (#114).
  */
 export function buildIdleRewindText(
   minutes: number,
   anchorTable: string,
 ): string {
-  return `[${TOOL_NAME} idle] No activity for ${formatIdleMinutes(minutes)} and no background work is pending, so the next turn will be the user's, after the prompt cache expires. ${PERSIST_THEN_REWIND}\n${anchorTable}`;
+  return `[${TOOL_NAME} idle] No activity for ${formatIdleMinutes(minutes)} and no background work is pending, so the next turn will be the user's, after the prompt cache expires. ${IDLE_REWIND_PERSIST_THEN_REWIND}\n${anchorTable}`;
 }
 
 /**
