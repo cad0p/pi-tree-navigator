@@ -14,6 +14,10 @@ import {
 } from "@earendil-works/pi-durable";
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import {
+  COMPACTION_FAILED_NO_ANCHOR,
+  COMPACTION_FAILED_OVERFLOWED_AGAIN,
+} from "../extensions/navigate-tree/rewind-hint.ts";
+import {
   type FauxResponseStep,
   fauxAssistantMessage,
   fauxProvider,
@@ -294,10 +298,25 @@ describe("the extension on pi-durable", () => {
     const { root, script, logs } = await open({
       files: {
         "tree-navigator.json": {
-          anchorStartAfterTurns: null,
+          anchorStartAfterTurns: 50,
           rewindHintReserveTokens: 20_000,
         },
       },
+    });
+    // The first run itself is too long: the start anchor comes when a run ends well.
+    script(OVERFLOW);
+    const settled = await say(root, "do the work");
+    assert.deepEqual(logs, []);
+    assert.equal(settled.status, "unanswered");
+    const failed = (await linesOf(root)).filter((line) =>
+      line.includes(COMPACTION_FAILED_NO_ANCHOR),
+    );
+    assert.equal(failed.length, 1);
+  });
+
+  it("fails as the CLI does when the forced rewind is too long as well", async () => {
+    const { root, script, logs } = await open({
+      files: { "tree-navigator.json": { rewindHintReserveTokens: 20_000 } },
     });
     script(WORK);
     await say(root, "do the work");
@@ -305,6 +324,10 @@ describe("the extension on pi-durable", () => {
     const settled = await say(root, "go on");
     assert.deepEqual(logs, []);
     assert.equal(settled.status, "unanswered");
+    const failed = (await linesOf(root)).filter((line) =>
+      line.includes(COMPACTION_FAILED_OVERFLOWED_AGAIN),
+    );
+    assert.equal(failed.length, 1);
   });
 
   it("goes on after a restart", async () => {
