@@ -19,7 +19,7 @@ mkdir -p "$stage/durable" "$stage/extensions/navigate-tree"
 cd "$root"
 cp pc.json plugin.json plugin.ts worker.ts web.tsx line.module.css README.md CHANGELOG.md LICENSE "$stage/"
 cp durable/*.ts "$stage/durable/"
-rm -f "$stage"/durable/*.test.ts
+rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
 for name in pi roam-accounts; do
   rm "$stage/durable/$name.ts"
   node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
