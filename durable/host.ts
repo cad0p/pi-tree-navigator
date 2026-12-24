@@ -1,6 +1,7 @@
 /** What an app gives the extension: bb (index.ts) and Pi Roam (../worker.ts). */
-import type { Api, Model } from "@earendil-works/pi-ai";
-import type { NativeDraft, NativeEntry } from "./mirror.ts";
+import type { Api, Model, Usage } from "@earendil-works/pi-ai";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { NativeDraft, NativeEntry, StoredInput } from "./mirror.ts";
 
 /** A chat's model, and the provider name the person's settings know it by. */
 export interface ChatModel {
@@ -21,6 +22,17 @@ export interface ChatDoor {
   /** Entries with an id above `after`, oldest first. */
   entries(after: number): Promise<readonly NativeEntry[]>;
   commit(change: (tx: EntryWriter) => Promise<void>): Promise<unknown>;
+  /** The same, or false and nothing written when an entry came after `last`. */
+  commitAfter(
+    last: number,
+    change: (tx: EntryWriter) => Promise<void>,
+  ): Promise<boolean>;
+  /** Have the chat's model at hand when no run has started in this process. */
+  findModel(): Promise<void>;
+  /** A model request outside a run, through the app's accounts. */
+  readonly stream: StreamFn;
+  /** Count what such a request cost with the chat's own. */
+  recordUsage(model: Model<Api>, usage: Usage): Promise<void>;
   /** Start a run: with a message of ours, or on the context as it is. */
   submit(
     draft:
@@ -54,6 +66,8 @@ export interface TreeHost {
   isFolderTrusted(folder: string): Promise<boolean>;
   /** A chat without a person: no notices, and no idle rewind. */
   isSubagent(id: number): Promise<boolean>;
+  /** What the person typed, where the app stores more around it. */
+  said?(input: StoredInput, content: unknown): string | undefined;
   /** Whether an entry of another writer is something the person sent. */
   isPersonInput(entry: NativeEntry): boolean;
   notify(id: number, text: string, level: "info" | "warning" | "error"): void;

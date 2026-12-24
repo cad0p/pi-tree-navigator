@@ -11,8 +11,10 @@
  * Entry ids: "d<n>" is Durable entry n ("d<n>.<i>" when it holds several
  * messages). What the core wrote keeps pi's own id inside data.pi.
  */
+import { createHash } from "node:crypto";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type {
+  BranchSummaryEntry,
   SessionEntry,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
@@ -20,7 +22,7 @@ import {
   LABEL_PREFIX,
   TOOL_NAME,
 } from "../extensions/navigate-tree/helpers.ts";
-import { type LineSource, lineOf, rewindLine } from "./lines.ts";
+import { type Line, type LineSource, lineOf, rewindLine } from "./lines.ts";
 
 /** The kinds this extension writes. */
 export const KINDS = {
@@ -36,6 +38,8 @@ export const KINDS = {
   start: "tree.start",
   /** The summary of a rewind; its edits leave the collapsed entries out. */
   rewind: "tree.rewind",
+  /** A person went to another point of the tree, with or without a summary. */
+  move: "tree.move",
   /** A person's message that arrived during a rewind, repeated after it. */
   again: "tree.again",
   /** A line for the person only: what pi's terminal shows as a notice. */
@@ -80,6 +84,20 @@ export interface MirrorKit {
   createSession(cwd: string, id: string): SessionManager;
   convertToLlm(messages: never[]): Message[];
   sessionEntryToContextMessages(entry: SessionEntry): unknown[];
+}
+
+/** Another writer's message as it was stored: who sent it is in `data`. */
+export interface StoredInput {
+  readonly kind: string;
+  readonly data?: unknown;
+}
+
+/** A move to `target`, or before the first entry with null. */
+export interface Move {
+  readonly target: string | null;
+  /** The mark in the chat, given how many messages the agent no longer sees. */
+  line(left: number): Line;
+  readonly summary?: Pick<BranchSummaryEntry, "summary" | "details" | "usage">;
 }
 
 type PiEntry = SessionEntry & Record<string, unknown>;
@@ -143,6 +161,17 @@ export function realMessage(message: Message): Message {
   };
 }
 
+const OMITTED = "omit";
+
+/** What an edit leaves of its entry, to compare two edits. */
+function formOf(edit: NativeEdit): string {
+  return edit.action === "omit"
+    ? OMITTED
+    : createHash("sha256")
+        .update(JSON.stringify(edit.messages ?? []))
+        .digest("base64");
+}
+
 /** Text of a stored message's content. */
 function contentOf(message: Message | undefined): unknown {
   return message?.content ?? "";
@@ -160,6 +189,10 @@ export class Mirror {
   /** Every Durable entry with a model, for the edits of a rewind. */
   readonly #withModel: { id: number; head: boolean }[] = [];
   readonly #omitted = new Set<number>();
+  /** Every edited Durable entry, with what its newest edit leaves of it. */
+  readonly #edited = new Map<number, string>();
+  /** Another writer's message, by the pi entry id of each of its messages. */
+  readonly #inputs = new Map<string, StoredInput>();
   readonly #heads: { id: number; head: number }[] = [];
   /** The model messages of another writer's compaction, by its pi entry id. */
   readonly #foreign = new Map<string, readonly Message[]>();
@@ -197,6 +230,11 @@ export class Mirror {
 
   foreignMessages(piId: string): readonly Message[] | undefined {
     return this.#foreign.get(piId);
+  }
+
+  /** The stored form of a pi entry another writer made. */
+  input(piId: string): StoredInput | undefined {
+    return this.#inputs.get(piId);
   }
 
   #mark(type: string): void {
@@ -254,6 +292,7 @@ export class Mirror {
     for (const edit of entry.edits ?? []) {
       if (edit.action === "omit") this.#omitted.add(edit.target);
       else this.#omitted.delete(edit.target);
+      this.#edited.set(edit.target, formOf(edit));
     }
   }
 
@@ -321,6 +360,9 @@ export class Mirror {
           message: realMessage(message),
         });
         this.#bind(id, entry.id);
+        if (message.role === "user") {
+          this.#inputs.set(id, { kind: entry.kind, data: entry.data });
+        }
       });
     }
     this.#replayEdits(entry);
@@ -368,6 +410,9 @@ export class Mirror {
         return;
       case KINDS.start:
         this.#foreign.set("d" + entry.id, entry.model ?? []);
+        return;
+      case KINDS.move:
+        if (pi) this.#applyMove(pi, entry.id);
         return;
       case KINDS.message:
         this.#touched = true;
@@ -450,6 +495,144 @@ export class Mirror {
     }
   }
 
+  /**
+   * Go to another point of the tree. One entry says so and carries the edits
+   * that leave out what is not on the way there and give back what is, so the
+   * chat is never between two points. Everything of ours must be saved.
+   */
+  async move(to: Move, commit: MirrorCommit): Promise<void> {
+    const { target } = to;
+    const path = target === null ? [] : this.sm.getBranch(target);
+    const onPath = new Set(path.map((e) => e.id));
+    const natives = new Set(path.map((e) => this.#nativeOf.get(e.id)));
+    const { edits, left } = this.#editsTo(path, onPath);
+
+    const inForce = this.#heads.findLast((h) => natives.has(h.id));
+    const newest = this.#heads.at(-1);
+    const [start] = this.#startDraft(inForce, newest?.id ?? 0);
+    // An earlier move may have set the same start.
+    const starts =
+      start &&
+      (start.head !== newest?.head ||
+        JSON.stringify(start.model) !==
+          JSON.stringify(newest && this.#headModel(newest.id)))
+        ? [start]
+        : [];
+
+    const timestamp = new Date().toISOString();
+    const fromId = this.stableId(this.sm.getLeafId());
+    const summary = to.summary && {
+      ...to.summary,
+      type: "branch_summary" as const,
+      id: crypto.randomUUID().slice(0, 8),
+      parentId: target,
+      timestamp,
+      fromId: fromId ?? "root",
+    };
+    const pi = json({
+      type: "move",
+      id: crypto.randomUUID().slice(0, 8),
+      targetId: target,
+      fromId,
+      timestamp,
+      summary,
+    });
+    const drafts: NativeDraft[] = [
+      ...starts,
+      {
+        kind: KINDS.move,
+        ...(summary ? { model: this.#render(summary) } : {}),
+        ...(edits.length > 0 ? { edits } : {}),
+        data: json({ pi, line: to.line(left) }),
+      },
+    ];
+    let ids: number[] = [];
+    await commit(async (append) => {
+      ids = [];
+      for (const draft of drafts) ids.push(await append(draft));
+    });
+    drafts.forEach((draft, i) => {
+      const id = ids[i] as number;
+      this.#ownWrites.add(id);
+      if (draft.kind === KINDS.start) {
+        this.#foreign.set("d" + id, draft.model ?? []);
+      } else {
+        this.#replaying = true;
+        try {
+          this.#applyMove(pi, id);
+        } finally {
+          this.#replaying = false;
+        }
+      }
+      this.#noteNative({
+        id,
+        model: draft.model,
+        head: draft.head === "self" ? id : draft.head,
+        edits: draft.edits,
+      });
+    });
+  }
+
+  /** A stored id: a label gets a new one at each replay, so its parent's. */
+  stableId(piId: string | null): string | null {
+    let id = piId;
+    for (;;) {
+      const entry = id === null ? undefined : this.sm.getEntry(id);
+      if (entry?.type !== "label") return id;
+      id = entry.parentId;
+    }
+  }
+
+  #applyMove(pi: Record<string, unknown>, native: number): void {
+    const target = pi.targetId;
+    if (target === null) this.sm.resetLeaf();
+    else if (typeof target === "string" && this.sm.getEntry(target)) {
+      this.sm.branch(target);
+    }
+    this.#touched = true;
+    const summary = record(pi.summary);
+    if (typeof summary?.id !== "string") return;
+    this.#inject({
+      ...summary,
+      type: "branch_summary",
+      id: summary.id,
+      parentId: this.sm.getLeafId(),
+    });
+    this.#bind(summary.id, native);
+  }
+
+  /** The edits that make the model read `path`, and how many entries it loses. */
+  #editsTo(
+    path: readonly PiEntry[] | readonly SessionEntry[],
+    onPath: ReadonlySet<string>,
+  ): { edits: NativeEdit[]; left: number } {
+    const latest = new Map<string, { content: unknown } | null>();
+    for (const e of path) {
+      if (e.type === "context_edit") latest.set(e.targetId, e.replacement);
+    }
+    const edits: NativeEdit[] = [];
+    let left = 0;
+    let before = false;
+    for (const { id, head } of this.#withModel) {
+      if (head) continue;
+      const parts = this.#partsOf.get(id);
+      const kept = parts?.filter((piId) => onPath.has(piId)) ?? [];
+      // The result of a hidden call is in no pi entry: it goes with its call.
+      const on: boolean = parts ? kept.length > 0 : before;
+      before = on;
+      const now = this.#edited.get(id);
+      if (!on) {
+        if (now === OMITTED) continue;
+        edits.push({ target: id, action: "omit" });
+        left++;
+      } else if (parts && (now !== undefined || kept.length < parts.length)) {
+        const edit = this.#edit(id, kept, latest);
+        if (formOf(edit) !== now) edits.push(edit);
+      }
+    }
+    return { edits, left };
+  }
+
   #drafts(
     entry: PiEntry,
     batch: readonly PiEntry[],
@@ -521,6 +704,18 @@ export class Mirror {
     const parts = this.#partsOf.get(target) ?? [
       (upTo as { targetId?: string }).targetId ?? "",
     ];
+    const edit = this.#edit(target, parts, latest);
+    if (edit.action === "omit") omitted.add(target);
+    else omitted.delete(target);
+    return edit;
+  }
+
+  /** The edit that leaves `parts` of a Durable entry, with pi's own edits. */
+  #edit(
+    target: number,
+    parts: readonly string[],
+    latest: ReadonlyMap<string, { content: unknown } | null>,
+  ): NativeEdit {
     const messages = parts.flatMap((piId) => {
       const replacement = latest.get(piId);
       if (replacement === null) return [];
@@ -539,11 +734,7 @@ export class Mirror {
             } as Message),
       );
     });
-    if (messages.length === 0) {
-      omitted.add(target);
-      return { target, action: "omit" };
-    }
-    omitted.delete(target);
+    if (messages.length === 0) return { target, action: "omit" };
     return { target, action: "replace", messages: json(messages) };
   }
 

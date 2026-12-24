@@ -10,8 +10,10 @@
  * answer a reply (a summary, an overflow), the reply is stored as one hidden
  * call (`hideReply`), and its round is the turn's end.
  */
-import type { Api, Message, Model } from "@earendil-works/pi-ai";
+import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { Api, Message, Model, Usage } from "@earendil-works/pi-ai";
 import type {
+  BranchSummaryEntry,
   ContextUsage,
   ExtensionAPI,
   ExtensionContext,
@@ -40,6 +42,16 @@ import {
   type NativeEntry,
   TURN_CALL_PREFIX,
 } from "./mirror.ts";
+import {
+  copyText,
+  moveLine,
+  pick,
+  type Said,
+  sameplace,
+  type TreeFilter,
+  type TreeView,
+  treeView,
+} from "./tree.ts";
 
 /** pi's functions a chat needs besides the core's own. */
 export interface ChatKit extends MirrorKit {
@@ -48,7 +60,39 @@ export interface ChatKit extends MirrorKit {
   readBackgroundWorkPolicy: BackgroundWorkApi["readBackgroundWorkPolicy"];
   /** Minutes the provider keeps the model's prompt cache; undefined: unknown. */
   promptCacheLifetime(model: Model<Api>): number | undefined;
+  /**
+   * pi's summary of what going from `from` to `to` leaves behind; undefined
+   * when that is nothing.
+   */
+  summarizeBranch(
+    sm: SessionManager,
+    from: string | null,
+    to: string | null,
+    options: {
+      model: Model<Api>;
+      stream: StreamFn;
+      signal: AbortSignal;
+      instructions?: string;
+    },
+  ): Promise<BranchSummary | undefined>;
 }
+
+export type BranchSummary =
+  | (Pick<BranchSummaryEntry, "summary" | "details"> & { usage?: Usage })
+  | { readonly aborted: true }
+  | { readonly error: string };
+
+/** How a person's move to another point of the tree ended. */
+export type MoveAnswer =
+  /** `text` is what goes back to the input field: the message picked. */
+  | { readonly kind: "moved" | "already"; readonly text?: string }
+  | { readonly kind: "cancelled" }
+  | {
+      readonly kind: "refused";
+      /** The agent works; a message came in between; no such entry. */
+      readonly why: "working" | "new-message" | "gone";
+    }
+  | { readonly kind: "failed"; readonly error: string };
 
 /** Reads and one commit of the task a hook or a tool runs in. */
 export interface TaskDoor {
@@ -88,7 +132,13 @@ interface OutMessage {
   readonly details?: unknown;
 }
 
+const LATE = "an entry came in between";
 const EXCLUDED = new Set(["aborted", "error", "deferred"]);
+/** How long a move waits for a stopped run to end. */
+const STOP_WAIT_MS = 5_000;
+const STOP_POLL_MS = 50;
+/** How often a move starts over when another entry of ours came first. */
+const MOVE_TRIES = 3;
 /** An idle rewind this much too late finds the prompt cache gone. */
 const LATE_MS = 60_000;
 const MINUTE_MS = 60_000;
@@ -817,6 +867,191 @@ export class Chat {
       await this.#emit("agent_settled", { aborted });
       await this.#save(door);
     }) as Promise<void>;
+  }
+
+  // -- a person in the tree --------------------------------------------------
+
+  readonly #said: Said = (entry) => {
+    const input = this.#mirror.input(entry.id);
+    return (
+      input &&
+      this.#host.said?.(
+        input,
+        (entry as { message?: { content?: unknown } }).message?.content,
+      )
+    );
+  };
+
+  /** The chat's tree. During a run it is as new as the last request. */
+  tree(
+    filter: TreeFilter,
+    search: string,
+  ): Promise<TreeView & { /** Picking `here` moves nothing. */ stay: boolean }> {
+    return this.#locked(async () => {
+      await this.#refresh();
+      const { sm } = this.#mirror;
+      const view = treeView(sm, filter, search, this.#said);
+      const entry = view.here === null ? undefined : sm.getEntry(view.here);
+      const stay =
+        entry !== undefined && sameplace(sm, pick(entry, this.#said).target);
+      return { ...view, stay };
+    });
+  }
+
+  /** The full text of an entry, to copy. */
+  textOf(id: string): Promise<string | undefined> {
+    return this.#locked(async () => {
+      const entry = this.#mirror.sm.getEntry(id);
+      return entry && copyText(entry, this.#said);
+    });
+  }
+
+  /** Name an entry, or take its name away. */
+  setLabel(id: string, label: string | undefined): Promise<boolean> {
+    return this.#locked(async () => {
+      await this.#refresh();
+      const { sm } = this.#mirror;
+      if (!sm.getEntry(id)) return false;
+      sm.appendLabelChange(id, label);
+      await this.#saveOutside();
+      return true;
+    });
+  }
+
+  /** Read what is new; during a run its hooks do that, in pi's order. */
+  async #refresh(): Promise<void> {
+    if (this.#running && this.#started) return;
+    const door = await this.#host.chat(this.id);
+    if (door) await this.#sync(door);
+  }
+
+  /**
+   * Go to another point of the tree, as pi's /tree does: the agent reads only
+   * what is up to it. The caller has stopped a run; this waits for its end.
+   */
+  async goTo(
+    id: string,
+    options: {
+      summarize: boolean;
+      instructions?: string;
+      signal: AbortSignal;
+    },
+  ): Promise<MoveAnswer> {
+    const until = Date.now() + STOP_WAIT_MS;
+    // Outside the queue: the run's last hooks need it.
+    while (await this.working()) {
+      if (Date.now() > until) return { kind: "refused", why: "working" };
+      await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
+    }
+    return this.#locked(() => this.#move(id, options));
+  }
+
+  /** A run is under way, or one waits to start. */
+  async working(): Promise<boolean> {
+    return this.#running || (await this.#busy());
+  }
+
+  async #busy(): Promise<boolean> {
+    return (await (await this.#host.chat(this.id))?.busy()) ?? false;
+  }
+
+  async #move(
+    id: string,
+    options: {
+      summarize: boolean;
+      instructions?: string;
+      signal: AbortSignal;
+    },
+  ): Promise<MoveAnswer> {
+    const door = await this.#host.chat(this.id);
+    if (!door) return { kind: "refused", why: "working" };
+    const { sm } = this.#mirror;
+    let summary: Exclude<
+      BranchSummary,
+      { aborted: true } | { error: string }
+    > | undefined;
+    let seen: number | undefined;
+    for (let attempt = 0; attempt < MOVE_TRIES; attempt++) {
+      if (this.#running || (await door.busy())) {
+        // A message sent while the summary was written has started a run.
+        return { kind: "refused", why: summary ? "new-message" : "working" };
+      }
+      await this.#sync(door);
+      if (this.#mirror.dirty) {
+        await this.#save(door);
+        await this.#sync(door);
+      }
+      const reply = this.#newestMessage();
+      if (seen !== undefined && reply !== seen) {
+        return { kind: "refused", why: "new-message" };
+      }
+      seen = reply;
+      const entry = sm.getEntry(id);
+      if (!entry) return { kind: "refused", why: "gone" };
+      const { target, text } = pick(entry, this.#said);
+      const answer = text === undefined ? {} : { text };
+      if (sameplace(sm, target)) return { kind: "already", ...answer };
+      const leaf = sm.getLeafId();
+      if (options.summarize && !summary) {
+        await door.findModel();
+        await this.#readModel(door);
+        const model = this.#model;
+        if (!model) return { kind: "failed", error: "No model available" };
+        const made = await this.#kit.summarizeBranch(sm, leaf, target, {
+          model,
+          stream: door.stream,
+          signal: options.signal,
+          instructions: options.instructions,
+        });
+        if (made && "aborted" in made) return { kind: "cancelled" };
+        if (made && "error" in made) {
+          return { kind: "failed", error: made.error };
+        }
+        summary = made;
+        if (made?.usage) await door.recordUsage(model, made.usage);
+      }
+      const back =
+        leaf !== null && sm.getBranch(leaf).some((e) => e.id === id);
+      const { last } = this.#mirror;
+      let written = false;
+      await this.#mirror
+        .move(
+          {
+            target,
+            summary,
+            line: (left) =>
+              moveLine(entry, {
+                said: this.#said,
+                back,
+                left,
+                summary: summary?.summary,
+              }),
+          },
+          async (change) => {
+            written = await door.commitAfter(last, (tx) =>
+              change(
+                async (draft) => (await tx.appendEntry(this.id, draft)).id,
+              ),
+            );
+            if (!written) throw new Error(LATE);
+          },
+        )
+        .catch((error: unknown) => {
+          if (written || (error as Error).message !== LATE) throw error;
+        });
+      if (written) return { kind: "moved", ...answer };
+    }
+    return { kind: "refused", why: "new-message" };
+  }
+
+  /** The newest message of another writer, on any branch. */
+  #newestMessage(): number {
+    let newest = 0;
+    for (const entry of this.#mirror.sm.getEntries()) {
+      if (entry.type !== "message" || !/^d\d/.test(entry.id)) continue;
+      newest = Math.max(newest, Number.parseInt(entry.id.slice(1), 10));
+    }
+    return newest;
   }
 
   /** The tool as the core registers it, for the app's tool list. */

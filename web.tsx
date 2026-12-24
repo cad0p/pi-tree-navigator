@@ -1,18 +1,27 @@
 /**
- * Pi Roam's page: a mark where the chat jumped back, and one quiet line for each
- * other entry a person should see.
+ * Pi Roam's page: the tree beside the chat, a mark where the chat went to
+ * another point, and one quiet line for each other entry a person should see.
  */
 import { Markdown } from "@earendil-works/elanor-markdown/react";
 import { Marker } from "@earendil-works/elanor-react";
 import type { Entry } from "@earendil-works/pi-durable";
-import { defineFacet } from "@earendil-works/pi-roam/v1";
-import { HistoryIcon } from "@earendil-works/pi-roam/v1/web";
+import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
+import { command, HistoryIcon } from "@earendil-works/pi-roam/v1/web";
 import {
+  composerPart,
   type EntryRendererProps,
   entryRenderer,
+  SessionParts,
+  sidePart,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useState } from "react";
+import { FieldPart } from "./composer.ts";
+import { TreePaneToken } from "./contract.web.ts";
+import { OpenTree, TreeCommands } from "./double-escape.tsx";
 import styles from "./line.module.css";
+import { messages } from "./messages.ts";
+import { TreePane } from "./pane.tsx";
+import { navigateTreePlugin } from "./plugin.ts";
 
 /**
  * Every kind the extension writes (KINDS in durable/mirror.ts, which a browser
@@ -56,6 +65,16 @@ function Jump({ entry }: EntryRendererProps<never>) {
   const [open, setOpen] = useState(false);
   const line = (entry.data as LineData | undefined)?.line;
   if (!line) return null;
+  if (line.more === undefined) {
+    return (
+      <Marker.Root placement="center">
+        <Marker.Label>
+          <HistoryIcon />
+          {line.text}
+        </Marker.Label>
+      </Marker.Root>
+    );
+  }
   return (
     <>
       <Marker.Root placement="center">
@@ -73,7 +92,7 @@ function Jump({ entry }: EntryRendererProps<never>) {
           {line.text}
         </Marker.Label>
       </Marker.Root>
-      {open && line.more ? (
+      {open ? (
         <div className={styles.more}>
           <Markdown text={line.more} />
         </div>
@@ -92,6 +111,24 @@ export default defineFacet((_host, self) => {
   for (const kind of KINDS) {
     entryRenderer(self, { kind } as unknown as Entry<never>, Line);
   }
-  entryRenderer(self, { kind: "tree.rewind" } as unknown as Entry<never>, Jump);
+  for (const kind of ["tree.rewind", "tree.move"]) {
+    entryRenderer(self, { kind } as unknown as Entry<never>, Jump);
+  }
   entryRenderer(self, { kind: "pc.rewind" } as unknown as Entry<never>, OldRewind);
+  self.contribute(SessionParts, [
+    sidePart({
+      token: TreePaneToken,
+      title: messages.message("title"),
+      icon: HistoryIcon,
+      component: TreePane,
+      commands: TreeCommands,
+    }),
+  ]);
+  command(self, OpenTree);
+  composerPart(self, {
+    slot: "below",
+    part: navigateTreePlugin.id("field"),
+    component: FieldPart,
+  });
+  self.contribute(Translations, messages.translations);
 });

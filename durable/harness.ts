@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import type {
   Agent,
   AnyTask,
@@ -15,6 +15,7 @@ import type {
   EntryId,
   EntryRecord,
   Harness,
+  HookApi,
   SubmissionDraft,
   Tx,
 } from "@earendil-works/pi-durable";
@@ -33,11 +34,18 @@ export interface HarnessHost
   readonly context: Context;
   /** The person's name of a model provider, where the app stores another. */
   accountOf?(provider: string): string | undefined;
+  /** pi-durable's recordUsage(), where the app can reach the package. */
+  recordUsage?(
+    tx: Tx,
+    conversation: ConversationId,
+    model: Model<Api>,
+    usage: Usage,
+  ): Promise<void>;
 }
 
-type Models = {
-  getModel(provider: string, id: string): Model<Api> | undefined;
-};
+/** pi-durable hands these to its tasks only. */
+type Models = Pick<HookApi["models"], "getModel" | "streamSimple">;
+type ModelsOf = Pick<HookApi["models"], "getModel">;
 
 /** The kinds a person's message has when it names no author. */
 const PERSON_KINDS = new Set(["pi.user", "pc.memberframe.input", "pc.steer"]);
@@ -71,7 +79,7 @@ export function readSettings(agentDir: string): Record<string, unknown> {
 /** The model an agent runs on. */
 export function modelOf(
   host: Pick<HarnessHost, "accountOf">,
-  models: Models,
+  models: ModelsOf,
   agent: Pick<Agent, "model">,
 ): ChatModel | undefined {
   const ref = agent.model;
@@ -118,11 +126,18 @@ export function writerOf(tx: Tx): EntryWriter {
 
 /** The stored half of a chat's idle timer; the task is in extension.ts. */
 export const IDLE_WAKE_KIND = "tree.idle-wake";
+export const FIND_MODELS_KIND = "tree.find-models";
+
+/** How long a chat's model may take to be found. */
+const FIND_MS = 10_000;
+const FIND_POLL_MS = 25;
 
 export function createTreeHost(
   app: HarnessHost,
   models: () => Models | undefined,
   idleWake: AnyTask,
+  /** A task that ends at once, and leaves what `models` gives. */
+  findModels: AnyTask,
 ): TreeHost {
   const { context } = app;
   return {
@@ -130,6 +145,7 @@ export function createTreeHost(
     settings: () => app.settings(),
     readEnv: (name) => app.readEnv(name),
     aliases: () => app.aliases?.() ?? {},
+    said: (input, content) => app.said?.(input, content),
     isPersonInput,
     isFolderTrusted,
     notify: (id, text, level) => app.notify(id, text, level),
@@ -146,6 +162,40 @@ export function createTreeHost(
           ),
         commit: (change) =>
           chat.commit((tx) => change(writerOf(tx)), context),
+        commitAfter: (last, change) =>
+          chat.commit(async (tx) => {
+            const newest = await tx.latestEntryId(chat.id);
+            if (newest !== undefined && (newest as unknown as number) > last) {
+              return false;
+            }
+            await change(writerOf(tx));
+            return true;
+          }, context),
+        async findModel() {
+          if (models()) return;
+          await chat.commit(async (tx) => {
+            await tx.createTask(findModels, null, {
+              ownership: { kind: "conversation" },
+              conversationId: chat.id,
+              background: true,
+            });
+          }, context);
+          const until = Date.now() + FIND_MS;
+          while (!models() && Date.now() < until) {
+            await new Promise((resolve) => setTimeout(resolve, FIND_POLL_MS));
+          }
+        },
+        stream: (model, request, options) => {
+          const known = models();
+          if (!known) throw new Error("no model is at hand");
+          return known.streamSimple(model, request, options);
+        },
+        async recordUsage(model, usage) {
+          await chat.commit(
+            (tx) => app.recordUsage?.(tx, chat.id, model, usage),
+            context,
+          );
+        },
         submit: (draft) => chat.submit(draft as SubmissionDraft, context),
         async busy() {
           const { tasks, submissions } = await harness.inspect(context);
@@ -196,6 +246,7 @@ export function createTreeHost(
         ({ record }) =>
           record.background &&
           record.kind !== IDLE_WAKE_KIND &&
+          record.kind !== FIND_MODELS_KIND &&
           (record.conversationId as unknown) === id,
       ).length;
     },

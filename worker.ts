@@ -4,23 +4,41 @@ import { join } from "node:path";
 import type { Extension, Harness } from "@earendil-works/pi-durable";
 import {
   BACKGROUND_CONTEXT,
+  type Context,
   contribute,
   defineFacet,
+  invalid,
   reportError,
+  until,
 } from "@earendil-works/pi-roam/v1";
-import { WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
+import {
+  type ConversationKey,
+  conversationId,
+  inputAuthor,
+  saidParts,
+} from "@earendil-works/pi-roam/v1/harness";
+import {
+  admitBySessionAccess,
+  recordUsage,
+  WorkerRuntime,
+} from "@earendil-works/pi-roam/v1/worker";
 import {
   HarnessPlugins,
+  type OpenHarness,
   SessionHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import { createTreeExtension } from "./durable/extension.ts";
+import { stopConversation } from "@earendil-works/pi-roam/v1/worker/sessions";
+import type { Chat } from "./durable/chat.ts";
+import { createTree, type Tree } from "./durable/extension.ts";
 import { readSettings } from "./durable/harness.ts";
 import { aliasesOf } from "./durable/index.ts";
 import type { Line } from "./durable/lines.ts";
 import { KINDS } from "./durable/mirror.ts";
 import { bindCore } from "./durable/pi.ts";
 import { roamAccounts } from "./durable/roam-accounts.ts";
+import { plainText, TREE_FILTERS, type TreeFilter } from "./durable/tree.ts";
 import { navigateTreePlugin } from "./plugin.ts";
+import { TreeRemote } from "./remote.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -28,13 +46,31 @@ function log(message: string): void {
   reportError(message, new Error(message), context);
 }
 
+// Where Pi Roam's own unit binds the person's pi files.
+const agentDir = join(homedir(), ".config", "pi");
+const settings = () => readSettings(agentDir);
+
+/** pi's treeFilterMode setting, or its default. */
+function filterOf(value: unknown): TreeFilter {
+  return TREE_FILTERS.find((filter) => filter === value) ?? "default";
+}
+
+/** What a person typed: Pi Roam puts who sent it, and what it expands, around it. */
+function said(input: { kind: string; data?: unknown }, content: unknown) {
+  return Array.isArray(content) && inputAuthor(input)
+    ? plainText(saidParts(content, input))
+    : undefined;
+}
+
 export default defineFacet((host) => {
+  /** Made with the extension below; the pane asks only a session with a harness. */
+  let tree: Tree | undefined;
+  /** The panes to tell that a chat has changed. */
+  const watchers = new Set<() => void>();
+
   contribute(host, navigateTreePlugin.id("anchors"), (self) => {
     const session = self.registry(SessionHarness);
     const runtime = self.registry(WorkerRuntime);
-    // Where Pi Roam's own unit binds the person's pi files.
-    const agentDir = join(homedir(), ".config", "pi");
-    const settings = () => readSettings(agentDir);
     const accounts = roamAccounts(() => runtime.value.dir, log);
     const open = (): Harness | undefined => {
       const now = session.value;
@@ -51,7 +87,7 @@ export default defineFacet((host) => {
         context,
       );
     };
-    const extension = createTreeExtension(
+    tree = createTree(
       {
         agentDir,
         settings,
@@ -66,9 +102,16 @@ export default defineFacet((host) => {
           );
         },
         log,
+        said,
+        recordUsage: (tx, id, model, usage) =>
+          recordUsage(tx, id, "models", `${model.provider}/${model.id}`, usage),
+        changed: () => {
+          for (const tell of watchers) tell();
+        },
       },
       bindCore({ agentDir, settings }),
     );
+    const { extension } = tree;
     self.contribute(HarnessPlugins, [
       {
         ...extension,
@@ -77,4 +120,81 @@ export default defineFacet((host) => {
       } as Extension,
     ]);
   });
+
+  host.serve(
+    TreeRemote,
+    (_params, _principal, _admitted, self) => {
+      const session = self.registry(SessionHarness);
+      const changes = self.writable(0);
+      const tell = () => changes.set(changes.value + 1);
+      self.open(
+        async () => {
+          watchers.add(tell);
+        },
+        () => {
+          watchers.delete(tell);
+        },
+      );
+      const opened = async (ctx: Context): Promise<OpenHarness> =>
+        // Defined: `until` answers the first value its test passes.
+        (await until(session, (now) => now !== undefined, ctx)) as OpenHarness;
+      const chatOf = async (
+        key: ConversationKey,
+        ctx: Context,
+      ): Promise<Chat> => {
+        await opened(ctx);
+        const chat = await tree?.open(conversationId(key) as unknown as number);
+        if (!chat) throw invalid("args", `no conversation ${key} here`);
+        return chat;
+      };
+      const { doubleEscapeAction: action } = settings();
+      return {
+        changes,
+        // pi's default is "tree".
+        doubleEscape: self.writable<"tree" | "fork" | "none">(
+          action === "fork" || action === "none" ? action : "tree",
+        ),
+        tree: async ({ conversation, filter, search }, ctx) => {
+          const now = settings();
+          const used = filter ?? filterOf(now.treeFilterMode);
+          const chat = await chatOf(conversation, ctx);
+          const { skipPrompt } = (now.branchSummary ?? {}) as {
+            skipPrompt?: unknown;
+          };
+          return {
+            ...(await chat.tree(used, search)),
+            filter: used,
+            skipPrompt: skipPrompt === true,
+          };
+        },
+        text: async ({ conversation, id }, ctx) =>
+          (await (await chatOf(conversation, ctx)).textOf(id)) ?? null,
+        goTo: async (
+          { conversation, id, summarize, instructions },
+          ctx,
+        ) => {
+          const chat = await chatOf(conversation, ctx);
+          if (await chat.working()) {
+            await stopConversation(await opened(ctx), conversation, ctx);
+          }
+          const answer = await chat.goTo(id, {
+            summarize,
+            instructions,
+            signal: ctx.abortSignal ?? new AbortController().signal,
+          });
+          for (const each of watchers) each();
+          return answer;
+        },
+        setLabel: async ({ conversation, id, label }, ctx) => {
+          const done = await (await chatOf(conversation, ctx)).setLabel(
+            id,
+            label.trim() || undefined,
+          );
+          for (const each of watchers) each();
+          return done;
+        },
+      };
+    },
+    { admit: admitBySessionAccess(TreeRemote) },
+  );
 });

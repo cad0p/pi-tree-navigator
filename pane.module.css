@@ -1,0 +1,198 @@
+/* The tree pane: the search and the filter, the rows, and the foot. */
+.pane {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+	min-inline-size: 0;
+	min-block-size: 0;
+	block-size: 100%;
+}
+
+.bar {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.search {
+	flex: 1;
+	min-inline-size: 0;
+}
+
+.rows {
+	flex: 1;
+	min-block-size: 8rem;
+	overflow: hidden auto;
+	overscroll-behavior: contain;
+	border-radius: var(--semantic-dimension-radius-small);
+	outline: none;
+}
+
+.rows:focus-visible {
+	box-shadow: inset 0 0 0 var(--semantic-dimension-border-width-focus-ring) var(--semantic-color-focus-ring);
+}
+
+.all {
+	position: relative;
+}
+
+/* A branch that was left is fainter; the one the agent reads has pi's dot. */
+.row {
+	position: absolute;
+	inset-inline: 0;
+	display: flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	padding-inline: var(--semantic-dimension-space-padding-x-small);
+	border-radius: var(--semantic-dimension-radius-small);
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.row[data-on][data-kind="user"] {
+	color: var(--semantic-color-text-primary);
+}
+
+.row[aria-selected="true"] {
+	background: var(--semantic-color-background-fill-ghost-neutral-active);
+}
+
+@media (hover: hover) {
+	.row:hover {
+		background: var(--semantic-color-background-fill-ghost-neutral-hover);
+	}
+}
+
+.dot {
+	flex: none;
+	inline-size: 5px;
+	block-size: 5px;
+	border-radius: var(--semantic-dimension-radius-full);
+}
+
+.row[data-on] > .dot {
+	background: var(--semantic-color-text-link);
+}
+
+.lead {
+	flex: none;
+	color: var(--semantic-color-text-secondary);
+}
+
+.row[data-kind="user"] > .lead {
+	color: var(--semantic-color-text-link);
+}
+
+.row[data-kind="error"] > .text {
+	color: var(--semantic-color-text-negative);
+}
+
+.label {
+	flex: none;
+	color: var(--semantic-color-text-primary);
+	font-weight: var(--semantic-font-weight-ui-selected);
+}
+
+.text {
+	flex: 1;
+	min-inline-size: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.here {
+	flex: none;
+	padding-inline: var(--semantic-dimension-space-padding-x-small);
+	border-radius: var(--semantic-dimension-radius-small);
+	background: var(--semantic-color-background-fill-secondary-information);
+	color: var(--semantic-color-text-primary);
+}
+
+/* One level of the branch lines: │, ├, └ or nothing. */
+.line {
+	position: relative;
+	flex: none;
+	align-self: stretch;
+	inline-size: 14px;
+	margin-inline-end: calc(var(--semantic-dimension-space-gap-x-small) * -1);
+}
+
+.line:not([data-line=" "])::before {
+	content: "";
+	position: absolute;
+	inset-block: 0;
+	inset-inline-start: 4px;
+	border-inline-start: 1px solid var(--semantic-color-border-primary);
+}
+
+.line[data-line="└"]::before {
+	inset-block-end: 50%;
+}
+
+.line:is([data-line="├"], [data-line="└"])::after {
+	content: "";
+	position: absolute;
+	inset-block-start: 50%;
+	inset-inline: 4px 2px;
+	border-block-start: 1px solid var(--semantic-color-border-primary);
+}
+
+.status {
+	display: flex;
+	flex: none;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-small);
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-tertiary);
+}
+
+.foot,
+.form {
+	display: flex;
+	flex: none;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.foot {
+	padding-block-start: var(--semantic-dimension-space-padding-small);
+	border-block-start: var(--semantic-dimension-border-width-default) solid
+		var(--semantic-color-border-secondary);
+}
+
+.picked {
+	display: -webkit-box;
+	margin: 0;
+	overflow: hidden;
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-ui-secondary);
+	overflow-wrap: anywhere;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 3;
+}
+
+.question {
+	font-weight: var(--semantic-font-weight-ui-selected);
+}
+
+.choices,
+.small {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+@media (width < 48rem) {
+	.choice {
+		inline-size: 100%;
+	}
+}
+
+.note {
+	margin: 0;
+	color: var(--semantic-color-text-secondary);
+}
