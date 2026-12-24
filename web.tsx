@@ -10,6 +10,7 @@ import { HistoryIcon } from "@earendil-works/pi-roam/v1/web";
 import {
   type EntryRendererProps,
   entryRenderer,
+  toolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useState } from "react";
 import styles from "./line.module.css";
@@ -90,6 +91,12 @@ function OldRewind({ entry }: EntryRendererProps<never>) {
 }
 
 export default defineFacet((_host, self) => {
+  // The hidden call behind a summary or an answer (hideReply in
+  // durable/mirror.ts) has the reply in its arguments. Drawn as nothing.
+  toolCard(self, "navigate_tree", {
+    standalone: (args) => args.kind === "object" && "content" in args.value,
+    item: () => null,
+  });
   for (const kind of KINDS) {
     entryRenderer(self, { kind } as unknown as Entry<never>, Line);
   }

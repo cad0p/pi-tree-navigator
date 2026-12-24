@@ -251,6 +251,13 @@ describe("the extension on pi-durable", () => {
     const last = requests.at(-1) ?? [];
     assert.ok(!textOf(last).includes("filler"));
     assert.ok(textOf(last).includes("Ship the thing."));
+    // One line says all of it.
+    const lines = await linesOf(root);
+    assert.equal(lines.length, 1);
+    assert.match(
+      lines[0] ?? "",
+      /^Jumped back to "work-start" · \d+ messages summarized · context [\d.]+% → [\d.]+% of /,
+    );
     // Everything up to the anchor goes out byte for byte as before.
     const before = requests[1] ?? [];
     const head = before.slice(0, 3);

@@ -488,7 +488,7 @@ export class Mirror {
         return [{ kind: KINDS.edit, edits, data: json({ pi: entry }) }];
       }
       case "branch_summary":
-        return this.#rewindDrafts(entry, ids, omitted);
+        return this.#rewindDrafts(entry, batch, ids, omitted);
       default:
         return [{ kind: KINDS.note, data: dataOf(entry) }];
     }
@@ -554,6 +554,7 @@ export class Mirror {
    */
   #rewindDrafts(
     entry: PiEntry,
+    batch: readonly PiEntry[],
     ids: ReadonlyMap<string, number>,
     omitted: Set<number>,
   ): NativeDraft[] {
@@ -600,6 +601,11 @@ export class Mirror {
           anchor,
           edits.length,
           (entry as { summary?: string }).summary ?? "",
+          batch.find(
+            (e) =>
+              e.type === "custom_message" &&
+              record(e.details)?.summaryId === entry.id,
+          ),
         ),
       }),
     });
