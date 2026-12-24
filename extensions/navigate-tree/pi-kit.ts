@@ -52,6 +52,9 @@ export interface PiKit {
   >;
   estimateTokens: typeof Pi.estimateTokens;
   getAgentDir: typeof Pi.getAgentDir;
+  /** Lifetime of the prompt cache entry a request writes (pi-ai). */
+  getPromptCacheTtlMs: typeof PiAi.getPromptCacheTtlMs;
+  isCacheWarmingReplayable: typeof PiAi.isCacheWarmingReplayable;
   isContextOverflow: typeof PiAi.isContextOverflow;
   isRecoverableLength: typeof PiAi.isRecoverableLength;
   prepareBranchEntries: typeof Pi.prepareBranchEntries;
@@ -70,6 +73,8 @@ export let convertToLlm: PiKit["convertToLlm"];
 export let createPiSettings: PiKit["createPiSettings"];
 export let estimateTokens: PiKit["estimateTokens"];
 export let getAgentDir: PiKit["getAgentDir"];
+export let getPromptCacheTtlMs: PiKit["getPromptCacheTtlMs"];
+export let isCacheWarmingReplayable: PiKit["isCacheWarmingReplayable"];
 export let isContextOverflow: PiKit["isContextOverflow"];
 export let isRecoverableLength: PiKit["isRecoverableLength"];
 export let prepareBranchEntries: PiKit["prepareBranchEntries"];
@@ -90,6 +95,8 @@ export function bindPi(kit: PiKit): void {
     createPiSettings,
     estimateTokens,
     getAgentDir,
+    getPromptCacheTtlMs,
+    isCacheWarmingReplayable,
     isContextOverflow,
     isRecoverableLength,
     prepareBranchEntries,

@@ -1,6 +1,8 @@
 /** Hands pi's own functions to the core (pi-kit.ts). Import it for its effect. */
 import {
   calculateCost,
+  getPromptCacheTtlMs,
+  isCacheWarmingReplayable,
   isContextOverflow,
   isRecoverableLength,
 } from "@earendil-works/pi-ai";
@@ -32,6 +34,8 @@ bindPi({
   createPiSettings: (...args) => SettingsManager.create(...args),
   estimateTokens,
   getAgentDir,
+  getPromptCacheTtlMs,
+  isCacheWarmingReplayable,
   isContextOverflow,
   isRecoverableLength,
   prepareBranchEntries,

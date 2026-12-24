@@ -56,6 +56,7 @@ import {
   IDLE_REWIND_NOTE_TYPE,
   type IdleRewindEconomics,
   type IdleRewindTokens,
+  isIdleCacheWarm,
 } from "./idle-rewind.ts";
 import {
   buildSessionContext,
@@ -67,6 +68,8 @@ import {
   createPiSettings,
   estimateTokens,
   getAgentDir,
+  getPromptCacheTtlMs,
+  isCacheWarmingReplayable,
   isContextOverflow,
   isRecoverableLength,
   prepareBranchEntries,
@@ -784,6 +787,31 @@ export function lastPromptTokens(sm: SessionManager): number | undefined {
 }
 
 /**
+ * The thinking level the branch's last real request ran with (#180), from the
+ * assistant reply pi records it on. `undefined` past a branch summary or a
+ * compaction (that reply answered another context) and for a legacy reply
+ * without one: the cache then counts as warm, as before.
+ */
+function lastThinkingLevel(sm: SessionManager): string | undefined {
+  const branch = sm.getBranch();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.type === "branch_summary" || entry.type === "compaction") {
+      return undefined;
+    }
+    if (entry.type !== "message") continue;
+    const message = entry.message as Partial<AssistantMessage>;
+    if (message.role !== "assistant") continue;
+    if (message.stopReason === "aborted" || message.stopReason === "error") {
+      continue;
+    }
+    const level = message.thinkingLevel;
+    return typeof level === "string" ? level : undefined;
+  }
+  return undefined;
+}
+
+/**
  * The idle-rewind economics (#157) for `model`, or `undefined` when it has
  * no price table. Prices via pi-ai's `calculateCost`, one request at a time.
  */
@@ -791,6 +819,7 @@ function idleRewindEconomics(
   model: unknown,
   promptTokens: number,
   savingsTokens: number,
+  warmAtFire: boolean,
 ): IdleRewindEconomics | undefined {
   const cost = (model as { cost?: { cacheWrite?: unknown } } | undefined)?.cost;
   if (!cost || typeof cost !== "object") return undefined;
@@ -813,7 +842,42 @@ function idleRewindEconomics(
     savingsTokens,
     price,
     typeof cost.cacheWrite === "number" && cost.cacheWrite > 0,
+    warmAtFire,
   );
+}
+
+/**
+ * Whether the session's prompt cache is still warm when the idle turn goes
+ * out (#180), from the facts the session holds: pi's effective
+ * `cacheWarming` mode, whether pi can replay the last request to refresh the
+ * entry (the thinking level it ran with and the model's own rule), and the
+ * entry's lifetime. Any fact that cannot be read keeps the wake priced as
+ * before.
+ */
+function idleCacheWarmAtFire(
+  minutes: number,
+  model: ExtensionContext["model"],
+  sm: SessionManager,
+  cacheWarming: string | undefined,
+): boolean {
+  try {
+    const level = lastThinkingLevel(sm);
+    return isIdleCacheWarm(minutes, {
+      cacheWarming,
+      replayable:
+        level === undefined || !model
+          ? undefined
+          : isCacheWarmingReplayable(
+              model as Parameters<typeof isCacheWarmingReplayable>[0],
+              { reasoning: level !== "off" },
+            ),
+      ttlMs: model
+        ? getPromptCacheTtlMs(model as Parameters<typeof getPromptCacheTtlMs>[0])
+        : undefined,
+    });
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -4870,6 +4934,7 @@ export function createNavigateTreeCore(
     sm: SessionManager,
     sessionId: string,
     api: BackgroundWorkApi,
+    minutes: number,
   ): { table: string; economics: IdleRewindEconomics } | undefined {
     try {
       if (!ctx.isIdle() || ctx.hasPendingMessages()) return undefined;
@@ -4912,11 +4977,14 @@ export function createNavigateTreeCore(
         estimateAtEntry(allEntries, bp, byId, modelId),
       );
       if (savings < MIN_REWIND_SAVINGS_TOKENS) return undefined;
-      // The expected-savings gate (#157): the rewind must pay for itself.
+      // The expected-savings gate (#157): the rewind must pay for itself, at
+      // the price the idle turn is really billed at (#180): a cache read only
+      // while the cache is still warm when it goes out.
       const economics = idleRewindEconomics(
         ctx.model,
         lastPromptTokens(sm) ?? estimateActiveBranchTokens(sm),
         savings,
+        idleCacheWarmAtFire(minutes, ctx.model, sm, piCacheWarmingMode(sm)),
       );
       if (!economics?.fire) return undefined;
       const table = formatActiveAnchors(
@@ -5035,11 +5103,11 @@ export function createNavigateTreeCore(
         () => {
           state.timer = undefined;
           if (!current()) return;
-          if (!idleRewindTable(ctx, sm, sessionId, api)) return;
+          if (!idleRewindTable(ctx, sm, sessionId, api, minutes)) return;
           state.timer = setTimer(() => {
             state.timer = undefined;
             if (!current()) return;
-            const ready = idleRewindTable(ctx, sm, sessionId, api);
+            const ready = idleRewindTable(ctx, sm, sessionId, api, minutes);
             if (ready) sendIdleRewind(state, minutes, ready, hasUI);
           }, IDLE_REWIND_CONFIRM_DELAY_MS);
         },
