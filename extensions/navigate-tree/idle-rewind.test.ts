@@ -263,6 +263,9 @@ describe("is the cache warm when the timer fires (#181)", () => {
     // No lifetime known: nothing to decide from, the warm price stands.
     assert.equal(isIdleCacheWarm(30, {}), true);
     assert.equal(isIdleCacheWarm(45, { cacheWarming: "idle" }), true);
+    // A known lifetime and an UNKNOWN mode (pi without getSettings): still a
+    // cache read at 30m.
+    assert.equal(isIdleCacheWarm(30, { ttlMs: 5 * 60_000 }), true);
     assert.equal(isIdleCacheWarm(45, { replayable: false }), true);
     assert.equal(isIdleCacheWarm(600, { cacheWarming: "off" }), true);
   });

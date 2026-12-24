@@ -158,9 +158,10 @@ export interface IdleCacheFacts {
  * and the request can be replayed; otherwise nothing refreshes and the only
  * entry left is the one the request itself wrote.
  *
- * An unknown lifetime, an unknown `cacheWarming` (pi without `getSettings`)
- * or an unknown `replayable` (a host that cannot name the thinking level)
- * keep the warm price: the gate must not skip a wake that pays.
+ * An unknown lifetime, an unknown `cacheWarming` (pi without `getSettings`,
+ * so neither "off" nor "streaming") or an unknown `replayable` (a host that
+ * cannot name the thinking level) keep the warm price: the gate must not skip
+ * a wake that pays.
  */
 export function isIdleCacheWarm(
   minutes: number,
@@ -173,7 +174,8 @@ export function isIdleCacheWarm(
   // nothing refreshes, so only the request's own entry is left - and a long
   // retention (an hour) outlives the wait on its own.
   const warmingApplies =
-    facts.cacheWarming === "idle" &&
+    facts.cacheWarming !== "off" &&
+    facts.cacheWarming !== "streaming" &&
     facts.replayable !== false &&
     facts.piWarms !== false;
   const horizonMs = warmingApplies ? PI_IDLE_WARMING_MINUTES * 60_000 : 0;

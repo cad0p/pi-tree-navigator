@@ -15,6 +15,7 @@ import type {
 import { Type } from "typebox";
 import { bindPi } from "../extensions/navigate-tree/pi-kit.ts";
 import {
+  evaluateCacheWarming,
   getPromptCacheTtlMs,
   isCacheWarmingReplayable,
 } from "../node_modules/@earendil-works/pi-ai/dist/cache-warming.js";
@@ -94,6 +95,7 @@ export function bindCore(options: {
     convertToLlm,
     createPiSettings: settings,
     estimateTokens,
+    evaluateCacheWarming,
     getAgentDir: () => options.agentDir,
     getPromptCacheTtlMs,
     isCacheWarmingReplayable,
