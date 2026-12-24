@@ -13396,13 +13396,19 @@ describe("idle rewind (#153)", () => {
       ]);
     });
 
-    it("is silent at 30m with idle warming, without a UI, or on pi without getSettings", async () => {
+    it("is silent at 30m with idle warming and without a UI, and follows pi's default without getSettings", async () => {
       const ok = idleHarness();
       await ok.run();
       assert.deepEqual(ok.ctx.notifyCalls, []);
+      // No `getSettings` at all is not "no warning": pi still runs some mode,
+      // and that mode is pi's own default (#179).
       const old = idleHarness({ settings: null });
       await old.run();
-      assert.deepEqual(old.ctx.notifyCalls, []);
+      const mode = resolveCacheWarmingMode(undefined);
+      assert.deepEqual(
+        old.ctx.notifyCalls,
+        mode === "idle" ? [] : [[buildIdleRewindWarning(30, mode), "warning"]],
+      );
     });
   });
 
