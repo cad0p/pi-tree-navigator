@@ -58,10 +58,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import {
-  calculateContextTokens,
-  estimateTokens,
-} from "@earendil-works/pi-coding-agent";
+import { calculateContextTokens, estimateTokens } from "./pi-kit.ts";
 
 type Usage = Parameters<typeof calculateContextTokens>[0];
 
