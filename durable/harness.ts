@@ -48,6 +48,14 @@ export function isPersonInput({ kind, data }: NativeEntry): boolean {
   return author ? author.kind === "person" : PERSON_KINDS.has(kind);
 }
 
+/**
+ * Whether the person trusts this folder, so that its `.pi` settings count.
+ * Neither app asks that question yet, so only the person's own files count.
+ */
+export function isFolderTrusted(_cwd: string): boolean {
+  return false;
+}
+
 /** settings.json in `agentDir`; a missing or broken file has no settings. */
 export function readSettings(agentDir: string): Record<string, unknown> {
   try {
@@ -123,6 +131,7 @@ export function createTreeHost(
     readEnv: (name) => app.readEnv(name),
     aliases: () => app.aliases?.() ?? {},
     isPersonInput,
+    isFolderTrusted,
     notify: (id, text, level) => app.notify(id, text, level),
     log: (message) => app.log(message),
 

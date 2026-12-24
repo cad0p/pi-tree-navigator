@@ -145,7 +145,7 @@ export class Chat {
     this.#mirror = new Mirror(kit, cwd, `c${id}`);
     this.#core = createNavigateTreeCore(this.#api(), (n) => host.readEnv(n), {
       loadBackgroundWork: async () => ({
-        readBackgroundWorkPolicy: kit.readBackgroundWorkPolicy,
+        readBackgroundWorkPolicy: (options) => this.#waitPolicy(options),
         snapshotBackgroundWork: () => ({
           items: Array.from({ length: this.#idle.pending }),
         }),
@@ -363,7 +363,7 @@ export class Chat {
       const reply = this.#lastReply()?.entry.message;
       const model = this.#model;
       if (!reply || !model) return undefined;
-      const { maxBackgroundWait: wait } = this.#kit.readBackgroundWorkPolicy({
+      const { maxBackgroundWait: wait } = this.#waitPolicy({
         cwd: this.#mirror.sm.getCwd(),
         model,
       }).policy;
@@ -383,6 +383,17 @@ export class Chat {
     });
   }
 
+  /** That reader takes a folder's own file without asking, so ask here. */
+  #waitPolicy(
+    options: Parameters<ChatKit["readBackgroundWorkPolicy"]>[0],
+  ): ReturnType<ChatKit["readBackgroundWorkPolicy"]> {
+    return this.#kit.readBackgroundWorkPolicy(
+      this.#host.isFolderTrusted(options.cwd)
+        ? options
+        : { ...options, cwd: this.#host.agentDir },
+    );
+  }
+
   #ctx(): ExtensionContext {
     const self = this;
     return {
@@ -397,7 +408,7 @@ export class Chat {
           self.#host.notify(self.id, text, level),
       },
       signal: this.#signal,
-      isProjectTrusted: () => true,
+      isProjectTrusted: () => this.#host.isFolderTrusted(this.#mirror.sm.getCwd()),
       isIdle: () => !self.#running,
       hasPendingMessages: () => self.#idle.busy,
       getContextUsage: () =>

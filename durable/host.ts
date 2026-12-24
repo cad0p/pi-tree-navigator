@@ -50,6 +50,8 @@ export interface TreeHost {
   aliases?(): Readonly<Record<string, string>>;
   /** Background work that can still wake this chat: timers, agents. */
   pendingWork(id: number): Promise<number>;
+  /** Whether the person trusts a chat's folder, so its own settings count. */
+  isFolderTrusted(cwd: string): boolean;
   /** A chat without a person: no notices, and no idle rewind. */
   isSubagent(id: number): Promise<boolean>;
   /** Whether an entry of another writer is something the person sent. */
