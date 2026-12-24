@@ -571,14 +571,12 @@ export class Mirror {
       path.add(id);
       branchPoint = Math.max(branchPoint, id);
     }
-    const inForce = this.#heads.findLast((h) => h.id <= branchPoint);
-    if (this.#heads.some((h) => h.id > branchPoint)) {
-      drafts.push({
-        kind: KINDS.start,
-        head: inForce?.head ?? this.#withModel[0]?.id ?? branchPoint,
-        ...(inForce ? { model: this.#headModel(inForce.id) } : {}),
-      });
-    }
+    drafts.push(
+      ...this.#startDraft(
+        this.#heads.findLast((h) => h.id <= branchPoint),
+        branchPoint,
+      ),
+    );
     const edits: NativeEdit[] = [];
     const written = [...ids.values()].map((id) => ({ id, head: false }));
     for (const { id, head } of [...this.#withModel, ...written]) {
@@ -602,6 +600,24 @@ export class Mirror {
       }),
     });
     return drafts;
+  }
+
+  /**
+   * The context's start as the head `inForce` set it, or the chat's own start
+   * without one. Nothing to write when no later head has moved it.
+   */
+  #startDraft(
+    inForce: { id: number; head: number } | undefined,
+    fallback: number,
+  ): NativeDraft[] {
+    if (!this.#heads.some((h) => h.id > (inForce?.id ?? 0))) return [];
+    return [
+      {
+        kind: KINDS.start,
+        head: inForce?.head ?? this.#withModel[0]?.id ?? fallback,
+        ...(inForce ? { model: this.#headModel(inForce.id) } : {}),
+      },
+    ];
   }
 
   #headModel(native: number): readonly Message[] | undefined {
