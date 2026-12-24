@@ -341,6 +341,7 @@ The same rules run in two apps on pi's Durable engine: [Pi Roam](https://pi.dev)
 What differs from the CLI:
 
 - The collapsed turns stay on screen above the summary: a Durable chat has no branches.
+- The idle rewind runs in every chat a person has written in, with or without an open page. It never runs in a subagent's chat or in one only agents wrote in.
 - The idle rewind's timer survives a restart. If the prompt cache expired meanwhile, there is one line instead of a rewind.
 - A rewind to an anchor older than a compaction or a `/clear` misses the cache once.
 

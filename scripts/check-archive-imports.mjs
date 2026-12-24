@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { build } from "esbuild";
 
 const stage = resolve(process.argv[2] ?? "");
-const ROAM = /^@earendil-works\/(pi-roam\/v1|elanor-markdown\/)/;
+const ROAM = /^@earendil-works\/(pi-roam\/v1|elanor-react$|elanor-react\/|elanor-markdown\/)/;
 const HOSTS = { "durable/index.ts": [], "worker.ts": [ROAM], "web.tsx": [ROAM, /^react/] };
 
 for (const [entry, allowed] of Object.entries(HOSTS)) {
