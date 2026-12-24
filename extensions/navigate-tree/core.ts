@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
+  CacheWarmingMode,
   ContextEditEntryDraft,
   ExtensionAPI,
   ExtensionContext,
@@ -69,7 +70,6 @@ import {
   isContextOverflow,
   isRecoverableLength,
   prepareBranchEntries,
-  resolveCacheWarmingMode,
   sessionEntryToContextMessages,
   sessionHost,
   Type,
@@ -4821,16 +4821,35 @@ export function createNavigateTreeCore(
   }
 
   /**
-   * The `cacheWarming` mode pi runs with (#179): the configured value when pi
-   * knows it, else pi's own default for the running pi. Read through pi's
-   * settings manager rather than compared against a mode list and a default
-   * copied here: pi's default was "streaming" before 1.5.1 and is "idle" since,
-   * and pi treats a value outside its own list as unset. Settings pi cannot
-   * read (no `getSettings`, a broken file) still get pi's default, which is
-   * what pi would run.
+   * The `cacheWarming` mode pi runs with (#179), asked of pi's own settings
+   * manager: the live session's when it can be reached, else the one this
+   * session's files produce (as `piCompaction` does). Its
+   * `getCacheWarmingMode()` validates the configured value against pi's own
+   * list, falls back to pi's own default — "streaming" before pi 1.5.1,
+   * "idle" since — and reads the global layer only, which is where pi reads
+   * this key and where `getSettings()` cannot tell it from the project layer.
+   *
+   * `undefined` when neither manager is reachable (a pi before cache warming
+   * has no such setting): nothing is known, so nothing is said.
    */
-  function effectiveCacheWarmingMode(): string {
-    return resolveCacheWarmingMode(readPiSettings()?.cacheWarming);
+  function piCacheWarmingMode(
+    sm: SessionManager,
+  ): CacheWarmingMode | undefined {
+    try {
+      let manager = sessionHost.liveSettings(sm);
+      if (!manager) {
+        if (!piSettingsSource) return undefined;
+        manager = createPiSettings(
+          piSettingsSource.cwd,
+          piSettingsSource.agentDir,
+          { projectTrusted: piSettingsSource.projectTrusted },
+        );
+      }
+      return manager.getCacheWarmingMode();
+    } catch {
+      // A pi that cannot answer: its settings are unreadable or rejected.
+      return undefined;
+    }
   }
 
   /** pi's cache-miss notices: `notices.cacheMisses`, or the older flag. Default off. */
@@ -4997,10 +5016,11 @@ export function createNavigateTreeCore(
         return;
       }
       if (hasUI && !state.warned) {
-        const warning = buildIdleRewindWarning(
-          minutes,
-          effectiveCacheWarmingMode(),
-        );
+        const cacheWarming = piCacheWarmingMode(sm);
+        const warning =
+          cacheWarming === undefined
+            ? undefined
+            : buildIdleRewindWarning(minutes, cacheWarming);
         if (warning) {
           state.warned = true;
           try {

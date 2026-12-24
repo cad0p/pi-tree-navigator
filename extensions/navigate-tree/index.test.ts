@@ -99,7 +99,6 @@ import navigateTreeDefault, {
   SUMMARY_REQUEST_CUSTOM_TYPE,
   wrapPlainLine,
 } from "./index.ts";
-import { resolveCacheWarmingMode } from "./pi-kit.ts";
 import {
   buildRewindCacheMissText,
   REWIND_CACHE_NOTE_TYPE,
@@ -575,6 +574,8 @@ function setup(
  */
 interface FakeAgentSession {
   sessionManager: SessionManager;
+  /** Plain field on `AgentSession`; the settings the session decides from. */
+  settingsManager?: SettingsManager;
   agent: {
     state: { systemPrompt: string; messages: unknown[]; tools: unknown[] };
     prepareNextTurn?: unknown;
@@ -584,9 +585,17 @@ interface FakeAgentSession {
   _extensionRunner?: { emit?: (event: unknown) => Promise<unknown> | unknown };
 }
 
-function makeFakeSession(sm: SessionManager): FakeAgentSession {
+function makeFakeSession(
+  sm: SessionManager,
+  settings?: Record<string, unknown>,
+): FakeAgentSession {
   return {
     sessionManager: sm,
+    // pi's own manager, so a read through `settingsManager` answers as pi's
+    // session would (#179). Absent when the fixture has no settings at all.
+    ...(settings === undefined
+      ? {}
+      : { settingsManager: SettingsManager.inMemory(settings) }),
     agent: {
       state: { systemPrompt: "SYSTEM", messages: [], tools: [] },
       prepareNextTurn: undefined,
@@ -611,6 +620,8 @@ function setupRewindable(
     turnsAfter?: number;
     rewindToName?: string;
     tokenCounts?: number[];
+    /** The session's settings, for a read through `settingsManager` (#179). */
+    settings?: Record<string, unknown>;
   } = {},
 ): { fake?: FakeAgentSession; anchorId: string } {
   const rewindToName = opts.rewindToName ?? "start";
@@ -624,7 +635,7 @@ function setupRewindable(
     appendTurn(sm, `u${i + 2}`, `a${i + 2}`, tokenCounts[i + 1] ?? 100);
   }
   if (opts.capture) {
-    const fake = makeFakeSession(sm);
+    const fake = makeFakeSession(sm, opts.settings);
     __testHooks.captureSession(fake as unknown as AgentSession);
     return { fake, anchorId: t1.assistantId };
   }
@@ -12940,6 +12951,9 @@ function idleHarness(
   if (opts.rewindable ?? true) {
     setupRewindable(sm, pi, {
       capture: true,
+      // `settings: null` is the fixture with no pi settings at all: no
+      // `getSettings` and no session manager either.
+      settings: settings === null ? undefined : settings,
       tokenCounts: opts.tokenCounts ?? IDLE_TOKEN_COUNTS,
     });
   }
@@ -13359,28 +13373,21 @@ describe("idle rewind (#153)", () => {
 
     it("follows pi's own default when the settings never set cacheWarming (#179)", async () => {
       // The fault: an absent key was read as "streaming", so every session
-      // without the key carried a warning that pi's default is "idle" (pi
-      // 1.5.1+, pc's pi 1.11.0). The expectation comes from the pi that runs:
-      // pi's default was "streaming" before 1.5.1, and an older pi really does
-      // leave the cache cold, so the warning is true there.
-      for (const configured of [undefined, "sometimes"]) {
-        const h = idleHarness({
-          settings:
-            configured === undefined ? {} : { cacheWarming: configured },
-        });
+      // without the key carried a warning that pi's default disproves ("idle"
+      // from pi 1.5.1; pc's pi is 1.11.0). The expectation is pi's own getter,
+      // never this extension's code, so a wrong default cannot hide here; and
+      // it is pi's *default for the pi that runs*, so the case stays true on a
+      // pi whose default is still "streaming" (before 1.5.1, where it is).
+      const piDefault = SettingsManager.inMemory({}).getCacheWarmingMode();
+      for (const settings of [{}, { cacheWarming: "sometimes" }]) {
+        const h = idleHarness({ settings });
         await h.run();
-        const mode = resolveCacheWarmingMode(configured);
-        assert.equal(
-          mode,
-          resolveCacheWarmingMode(undefined),
-          `"${String(configured)}" is not a mode pi knows, so pi's default applies`,
-        );
         assert.deepEqual(
           h.ctx.notifyCalls,
-          mode === "idle"
+          piDefault === "idle"
             ? []
-            : [[buildIdleRewindWarning(30, mode), "warning"]],
-          `pi runs "${mode}"`,
+            : [[buildIdleRewindWarning(30, piDefault), "warning"]],
+          `pi's own default is "${piDefault}"`,
         );
       }
     });
@@ -13396,19 +13403,15 @@ describe("idle rewind (#153)", () => {
       ]);
     });
 
-    it("is silent at 30m with idle warming and without a UI, and follows pi's default without getSettings", async () => {
+    it("is silent at 30m with idle warming, without a UI, or with no pi settings at all", async () => {
       const ok = idleHarness();
       await ok.run();
       assert.deepEqual(ok.ctx.notifyCalls, []);
-      // No `getSettings` at all is not "no warning": pi still runs some mode,
-      // and that mode is pi's own default (#179).
+      // No pi settings at all: nothing knows the mode, so nothing is said
+      // (#179 reads them from the session's own manager).
       const old = idleHarness({ settings: null });
       await old.run();
-      const mode = resolveCacheWarmingMode(undefined);
-      assert.deepEqual(
-        old.ctx.notifyCalls,
-        mode === "idle" ? [] : [[buildIdleRewindWarning(30, mode), "warning"]],
-      );
+      assert.deepEqual(old.ctx.notifyCalls, []);
     });
   });
 
