@@ -23,7 +23,7 @@ rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
 for name in pi roam-accounts; do
   rm "$stage/durable/$name.ts"
   node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
-    '--external:../extensions/*' --log-level=warning --outfile="$stage/durable/$name.js"
+    '--external:../extensions/*' '--alias:@earendil-works/pi-ai/compat=./scripts/no-compat.mjs' --log-level=warning --outfile="$stage/durable/$name.js"
   sed -i "s#/$name\.ts\"#/$name.js\"#" "$stage/worker.ts" "$stage"/durable/*.ts
 done
 # The pi CLI's own entry, its pi bindings and its terminal rows stay out.
