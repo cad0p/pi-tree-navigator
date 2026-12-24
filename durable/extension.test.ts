@@ -57,7 +57,10 @@ interface Options {
 async function open({ files = {}, storage, extension = true }: Options = {}) {
   const piDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(piDir, { recursive: true, force: true }));
-  const all = { "settings.json": { compaction: { enabled: false } }, ...files };
+  const all = {
+    "settings.json": { compaction: { enabled: false }, cacheWarming: "idle" },
+    ...files,
+  };
   for (const [name, value] of Object.entries(all)) {
     writeFileSync(join(piDir, name), JSON.stringify(value));
   }
@@ -104,6 +107,8 @@ async function open({ files = {}, storage, extension = true }: Options = {}) {
     { models, registry, settings: { compaction: { enabled: false } } },
     context,
   );
+  // As both apps do after opening: tasks a restart left go on.
+  harness.resume();
   const close = async () => {
     await harness?.close(context);
     harness = undefined;
