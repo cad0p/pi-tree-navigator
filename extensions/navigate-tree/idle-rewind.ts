@@ -118,6 +118,71 @@ export function buildIdleRewindWarning(
 }
 
 // -----------------------------------------------------------------------------
+// Is the cache warm when the timer fires? (#181)
+// -----------------------------------------------------------------------------
+
+/**
+ * What the session knows about its prompt cache when the idle timer fires
+ * (#181). Every field is optional, and an unknown fact never reads as cold:
+ * a session that cannot tell keeps the warm price, as before.
+ */
+export interface IdleCacheFacts {
+  /** pi's `cacheWarming` setting: only `"idle"` refreshes between turns. */
+  cacheWarming?: string;
+  /**
+   * Whether pi can replay the session's last request with a one-token output
+   * cap (`isCacheWarmingReplayable`, pi-ai): an Anthropic request with
+   * thinking on is replayable only when the model sets
+   * `compat.forceAdaptiveThinking`.
+   */
+  replayable?: boolean;
+  /**
+   * Whether pi's own warming keeps the entry alive at this prompt size
+   * (`evaluateCacheWarming(model, promptTokens, "idle").action`): pi stops by
+   * itself when a refresh would not save its $0.05, and then nothing refreshes
+   * however the mode is set.
+   */
+  piWarms?: boolean;
+  /** Lifetime of the cache entry the last request wrote, in ms. */
+  ttlMs?: number;
+}
+
+/**
+ * Whether the prompt cache is still warm `minutes` after the last request,
+ * i.e. whether the idle turn reads the cache or writes it (#181).
+ *
+ * A known lifetime decides it: pi refreshes at 90% of the entry's lifetime
+ * while warming applies, so the last refresh it can still send
+ * ({@link PI_IDLE_WARMING_MINUTES} in) leaves an entry that outlives that
+ * horizon by one lifetime. Warming applies only when pi's mode is `"idle"`
+ * and the request can be replayed; otherwise nothing refreshes and the only
+ * entry left is the one the request itself wrote.
+ *
+ * An unknown lifetime, an unknown `cacheWarming` (pi without `getSettings`,
+ * so neither "off" nor "streaming") or an unknown `replayable` (a host that
+ * cannot name the thinking level) keep the warm price: the gate must not skip
+ * a wake that pays.
+ */
+export function isIdleCacheWarm(
+  minutes: number,
+  facts: IdleCacheFacts,
+): boolean {
+  const ttl = facts.ttlMs;
+  if (ttl === undefined || !Number.isFinite(ttl) || ttl <= 0) return true;
+  // A known lifetime decides: the wait only matters through the last refresh
+  // pi can still send. With warming off, or a request pi cannot replay,
+  // nothing refreshes, so only the request's own entry is left - and a long
+  // retention (an hour) outlives the wait on its own.
+  const warmingApplies =
+    facts.cacheWarming !== "off" &&
+    facts.cacheWarming !== "streaming" &&
+    facts.replayable !== false &&
+    facts.piWarms !== false;
+  const horizonMs = warmingApplies ? PI_IDLE_WARMING_MINUTES * 60_000 : 0;
+  return minutes * 60_000 <= horizonMs + ttl;
+}
+
+// -----------------------------------------------------------------------------
 // Expected savings (#157)
 // -----------------------------------------------------------------------------
 
@@ -175,6 +240,8 @@ export type IdleRewindPrice = (tokens: IdleRewindTokens) => number;
 export interface IdleRewindEconomics {
   /** The last request's prompt size. */
   promptTokens: number;
+  /** Whether the prompt cache is still warm when the idle turn goes out. */
+  warmAtFire: boolean;
   /** The context after the rewind: kept tokens plus the summary. */
   afterTokens: number;
   /** How much more the user's cold return costs without the rewind. */
@@ -196,9 +263,13 @@ export interface IdleRewindEconomics {
  * - The user's return after the cache expired writes the whole prompt
  *   (`cacheWrite`, or `input` when the model has no cache-write price):
  *   P without the rewind, S = P − savings + summary with it.
- * - The rewind costs the idle turn and the summary turn (each a cache read
- *   of P) and the turn after it (a cache read of the kept context and a
- *   write of the appended summary and done message), plus their output.
+ * - The rewind costs the idle turn, the summary turn and the turn after it,
+ *   plus their output. The turn after it reads the kept context and writes
+ *   the appended summary and done message. The first two turns read P from
+ *   the cache **while it is warm**; on a cache that expired before the timer
+ *   fires (`warmAtFire` false, see {@link isIdleCacheWarm}) the idle turn
+ *   writes the whole prompt instead and the summary turn reads that entry
+ *   back, so the miss is paid once, on the idle turn (#181).
  *
  * Unavailable (no prices, or no prompt size) never fires, like pi's
  * "cache economics unavailable".
@@ -208,6 +279,7 @@ export function evaluateIdleRewind(
   savingsTokens: number,
   price: IdleRewindPrice,
   hasCacheWritePrice: boolean,
+  warmAtFire = true,
 ): IdleRewindEconomics {
   const p = Math.max(0, promptTokens);
   const kept = Math.max(0, p - Math.max(0, savingsTokens));
@@ -216,8 +288,11 @@ export function evaluateIdleRewind(
     hasCacheWritePrice ? { cacheWrite: tokens } : { input: tokens };
   const missFull = price(write(p));
   const missAvoided = Math.max(0, missFull - price(write(after)));
+  // A cold idle turn writes the prompt the expired entry held; the summary
+  // turn, one turn later, reads that entry back.
+  const idleTurn = warmAtFire ? { cacheRead: p } : write(p);
   const rewindCost =
-    price({ cacheRead: p, output: IDLE_REWIND_OUTPUT_TOKENS.idle }) +
+    price({ ...idleTurn, output: IDLE_REWIND_OUTPUT_TOKENS.idle }) +
     price({ cacheRead: p, output: IDLE_REWIND_OUTPUT_TOKENS.summary }) +
     price({
       cacheRead: kept,
@@ -233,6 +308,7 @@ export function evaluateIdleRewind(
     Number.isFinite(rewindCost);
   return {
     promptTokens: p,
+    warmAtFire,
     afterTokens: after,
     missAvoided,
     rewindCost,

@@ -24,6 +24,7 @@ import {
   IDLE_REWIND_RETURN_PROBABILITY,
   IDLE_REWIND_SUMMARY_TOKENS,
   type IdleRewindPrice,
+  isIdleCacheWarm,
   PI_IDLE_WARMING_MINUTES,
 } from "./idle-rewind.ts";
 import { buildRewindDoneText } from "./index.ts";
@@ -255,5 +256,101 @@ describe("idle-rewind expected savings (#157)", () => {
     assert.equal(tiny.afterTokens, 1_000);
     assert.equal(tiny.missAvoided, 0);
     assert.equal(tiny.fire, false);
+  });
+});
+describe("is the cache warm when the timer fires (#181)", () => {
+  it("an unknown fact never reads as cold", () => {
+    // No lifetime known: nothing to decide from, the warm price stands.
+    assert.equal(isIdleCacheWarm(30, {}), true);
+    assert.equal(isIdleCacheWarm(45, { cacheWarming: "idle" }), true);
+    // A known lifetime and an UNKNOWN mode (pi without getSettings): still a
+    // cache read at 30m.
+    assert.equal(isIdleCacheWarm(30, { ttlMs: 5 * 60_000 }), true);
+    assert.equal(isIdleCacheWarm(45, { replayable: false }), true);
+    assert.equal(isIdleCacheWarm(600, { cacheWarming: "off" }), true);
+  });
+
+  it("pi's warming off, or a request pi cannot replay, leaves only the request's own entry", () => {
+    const shortMs = 5 * 60_000;
+    assert.equal(
+      isIdleCacheWarm(30, { cacheWarming: "off", ttlMs: shortMs }),
+      false,
+    );
+    assert.equal(
+      isIdleCacheWarm(30, { cacheWarming: "streaming", ttlMs: shortMs }),
+      false,
+    );
+    // Anthropic with thinking on and no compat.forceAdaptiveThinking: pi-ai's
+    // isCacheWarmingReplayable refuses, so no refresh is ever sent.
+    assert.equal(isIdleCacheWarm(30, { replayable: false, ttlMs: shortMs }), false);
+    // A long retention outlives the wait on its own: still a cache read.
+    assert.equal(
+      isIdleCacheWarm(30, { cacheWarming: "off", ttlMs: 60 * 60_000 }),
+      true,
+    );
+  });
+
+  it("the last refresh it sends outlives the 30m horizon by one lifetime", () => {
+    // Anthropic's short retention: 5 minutes, warming on.
+    const ttlMs = 5 * 60_000;
+    assert.equal(isIdleCacheWarm(34, { cacheWarming: "idle", ttlMs }), true);
+    assert.equal(isIdleCacheWarm(35, { cacheWarming: "idle", ttlMs }), true);
+    assert.equal(isIdleCacheWarm(36, { cacheWarming: "idle", ttlMs }), false);
+    assert.equal(isIdleCacheWarm(31, { cacheWarming: "idle", ttlMs }), true);
+  });
+
+it("pi's own warming stopping for its $0.05 means cold too", () => {
+    // claude-haiku-4-5 at 84k with thinking OFF: the request is replayable and
+    // the mode is idle, but pi's own evaluateCacheWarming gives $0.0061 <
+    // $0.05, so pi stops refreshing and the entry dies with the reply.
+    const ttlMs = 5 * 60_000;
+    assert.equal(
+      isIdleCacheWarm(30, {
+        cacheWarming: "idle",
+        replayable: true,
+        piWarms: false,
+        ttlMs,
+      }),
+      false,
+    );
+    assert.equal(
+      isIdleCacheWarm(30, {
+        cacheWarming: "idle",
+        replayable: true,
+        piWarms: true,
+        ttlMs,
+      }),
+      true,
+    );
+  });
+
+  it("a cold idle turn is priced as the cache write it really is", () => {
+    // claude-haiku-4-5, $/M: input 1, output 5, cache read 0.1, cache write 1.25.
+    const HAIKU = { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25 };
+    const haiku: IdleRewindPrice = (t) =>
+      ((t.input ?? 0) * HAIKU.input +
+        (t.output ?? 0) * HAIKU.output +
+        (t.cacheRead ?? 0) * HAIKU.cacheRead +
+        (t.cacheWrite ?? 0) * HAIKU.cacheWrite) /
+      1_000_000;
+    // Pier's chat of 2026-12-24 22:27Z: 84,225 tokens, 11,375 left after the
+    // rewind; the wake's first turn really cost a full cache write, $0.1053.
+    const warm = evaluateIdleRewind(84_225, 72_850, haiku, true, true);
+    const cold = evaluateIdleRewind(84_225, 72_850, haiku, true, false);
+    assert.equal(warm.fire, true);
+    assert.ok(Math.abs(warm.rewindCost - 0.0305) < 0.0005);
+    // The idle turn is the write, not the read, and nothing else moves.
+    assert.ok(
+      Math.abs(
+        cold.rewindCost -
+          warm.rewindCost -
+          (1.25 * 84_225 - 0.1 * 84_225) / 1e6,
+      ) < 1e-9,
+    );
+    assert.ok(Math.abs(cold.rewindCost - 0.1273) < 0.0005);
+    assert.equal(cold.fire, false);
+    assert.equal(cold.missAvoided, warm.missAvoided);
+    assert.equal(cold.warmAtFire, false);
+    assert.equal(warm.warmAtFire, true);
   });
 });
