@@ -792,7 +792,9 @@ export function lastPromptTokens(sm: SessionManager): number | undefined {
  * compaction (that reply answered another context) and for a legacy reply
  * without one: the cache then counts as warm, as before.
  */
-function lastThinkingLevel(sm: SessionManager): string | undefined {
+function lastThinkingLevel(
+  sm: SessionManager,
+): AssistantMessage["thinkingLevel"] {
   const branch = sm.getBranch();
   for (let i = branch.length - 1; i >= 0; i--) {
     const entry = branch[i];
@@ -805,8 +807,7 @@ function lastThinkingLevel(sm: SessionManager): string | undefined {
     if (message.stopReason === "aborted" || message.stopReason === "error") {
       continue;
     }
-    const level = message.thinkingLevel;
-    return typeof level === "string" ? level : undefined;
+    return message.thinkingLevel;
   }
   return undefined;
 }
@@ -861,19 +862,18 @@ function idleCacheWarmAtFire(
   cacheWarming: string | undefined,
 ): boolean {
   try {
+    // Reasoning is what the request asked for; pi omits it when thinking is
+    // off, the one level the reply records and pi never sends.
     const level = lastThinkingLevel(sm);
+    const reasoning = level === "off" ? undefined : level;
+    const sized = model as Parameters<typeof isCacheWarmingReplayable>[0];
     return isIdleCacheWarm(minutes, {
       cacheWarming,
       replayable:
         level === undefined || !model
           ? undefined
-          : isCacheWarmingReplayable(
-              model as Parameters<typeof isCacheWarmingReplayable>[0],
-              { reasoning: level !== "off" },
-            ),
-      ttlMs: model
-        ? getPromptCacheTtlMs(model as Parameters<typeof getPromptCacheTtlMs>[0])
-        : undefined,
+          : isCacheWarmingReplayable(sized, { reasoning }),
+      ttlMs: model ? getPromptCacheTtlMs(sized, undefined) : undefined,
     });
   } catch {
     return true;
