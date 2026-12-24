@@ -2545,7 +2545,12 @@ export type ReadEnv = (name: string) => string | undefined;
 
 /** What the idle rewind (#153) uses from `@cad0p/pi-background-work`. */
 export interface BackgroundWorkApi {
-  readBackgroundWorkPolicy(options: { cwd: string }): {
+  /** Versions before `modelOverrides` ignore `model` and `aliasProviders`. */
+  readBackgroundWorkPolicy(options: {
+    cwd: string;
+    model?: string;
+    aliasProviders?: ReadonlyMap<string, string>;
+  }): {
     policy: { maxBackgroundWait: number };
   };
   snapshotBackgroundWork(sessionIds: readonly string[]): {
@@ -4925,11 +4930,13 @@ export function createNavigateTreeCore(
     let sessionId: string;
     let hasUI: boolean;
     let cwd: string;
+    let model: string | undefined;
     try {
       sm = ctx.sessionManager as SessionManager;
       sessionId = sm.getSessionId();
       hasUI = ctx.hasUI;
       cwd = ctx.cwd;
+      model = ctx.model && `${ctx.model.provider}/${ctx.model.id}`;
     } catch {
       return;
     }
@@ -4946,8 +4953,10 @@ export function createNavigateTreeCore(
       if (!api || !current()) return;
       let minutes: number;
       try {
-        minutes = api.readBackgroundWorkPolicy({ cwd }).policy
-          .maxBackgroundWait;
+        // The model's own wait when it has one (#176): providers keep a
+        // prompt cache for different times.
+        minutes = api.readBackgroundWorkPolicy({ cwd, model, aliasProviders })
+          .policy.maxBackgroundWait;
       } catch {
         return;
       }
