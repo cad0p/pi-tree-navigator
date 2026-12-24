@@ -45,6 +45,7 @@ All notable changes to this project will be documented in this file.
 - *(rewind)* Cancel the pending rewind when another call runs after it (closes #169)
 - *(idle-rewind)* Lower the expected-savings floor to $0.01, so cheap models fire too (closes #171)
 - *(idle-rewind)* Ask for a low-context anchor, priced by the cache miss on the user's return (closes #173) ([#174](https://github.com/cad0p/pi-tree-navigator/pull/174))
+- *(idle-rewind)* Read pi's own cacheWarming default for the cold-cache warning (closes #179)
 
 ### ⚙️ Miscellaneous Tasks
 
