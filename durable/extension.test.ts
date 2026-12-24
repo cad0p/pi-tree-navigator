@@ -52,9 +52,16 @@ interface Options {
   files?: Record<string, unknown>;
   storage?: Storage;
   extension?: boolean;
+  /** The app lists the model under this provider, as Pi Roam does; replies say "faux". */
+  listedAs?: string;
 }
 
-async function open({ files = {}, storage, extension = true }: Options = {}) {
+async function open({
+  files = {},
+  storage,
+  extension = true,
+  listedAs,
+}: Options = {}) {
   const piDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(piDir, { recursive: true, force: true }));
   const all = {
@@ -75,7 +82,17 @@ async function open({ files = {}, storage, extension = true }: Options = {}) {
     ],
   });
   const models = createModels();
-  models.setProvider(faux.provider);
+  const { provider } = faux;
+  models.setProvider(
+    listedAs === undefined
+      ? provider
+      : {
+          ...provider,
+          id: listedAs,
+          getModels: () =>
+            provider.getModels().map((m) => ({ ...m, provider: listedAs })),
+        },
+  );
   const requests: Message[][] = [];
   const script = (...steps: FauxResponseStep[]) => {
     faux.appendResponses(
@@ -116,7 +133,9 @@ async function open({ files = {}, storage, extension = true }: Options = {}) {
   cleanups.push(close);
   const model = faux.getModel();
   const root = await harness.root(context, {
-    agent: { model: { provider: model.provider, modelId: model.id } },
+    agent: {
+      model: { provider: listedAs ?? model.provider, modelId: model.id },
+    },
   });
   return { root, script, requests, logs, notices, faux, close };
 }
@@ -242,23 +261,27 @@ describe("the extension on pi-durable", () => {
     assert.ok(!textOf(requests.at(-1) ?? []).includes("filler"));
   });
 
-  it("rewinds by itself when the context is too long", async () => {
-    const { root, script, requests, logs } = await open({
-      files: { "tree-navigator.json": { rewindHintReserveTokens: 20_000 } },
+  for (const listedAs of [undefined, "an-account"]) {
+    const under = listedAs ? ", listed under an account" : "";
+    it(`rewinds by itself when the context is too long${under}`, async () => {
+      const { root, script, requests, logs } = await open({
+        files: { "tree-navigator.json": { rewindHintReserveTokens: 20_000 } },
+        listedAs,
+      });
+      await work({ root, script });
+      script(
+        OVERFLOW,
+        rewind("work-start"),
+        fauxAssistantMessage(SUMMARY),
+        fauxAssistantMessage("done"),
+      );
+      const settled = await say(root, "go on");
+      assert.deepEqual(logs, []);
+      assert.equal(settled.status, "done");
+      assert.ok(!textOf(requests.at(-1) ?? []).includes("filler"));
+      assert.ok(!textOf(requests.at(-1) ?? []).includes(TURN_CALL_PREFIX));
     });
-    await work({ root, script });
-    script(
-      OVERFLOW,
-      rewind("work-start"),
-      fauxAssistantMessage(SUMMARY),
-      fauxAssistantMessage("done"),
-    );
-    const settled = await say(root, "go on");
-    assert.deepEqual(logs, []);
-    assert.equal(settled.status, "done");
-    assert.ok(!textOf(requests.at(-1) ?? []).includes("filler"));
-    assert.ok(!textOf(requests.at(-1) ?? []).includes(TURN_CALL_PREFIX));
-  });
+  }
 
   it("fails as the CLI does when there is nothing to rewind to", async () => {
     const { root, script, logs } = await open({
