@@ -329,6 +329,21 @@ agent: ...continues with the freed context, the next API call is back at ~4%...
 
 The freed context is available to the **next assistant turn within the same `prompt()` call**, not just on the next user prompt. This is the key feature — autonomous agents don't have to wait for a user round-trip to benefit from a rewind.
 
+## Pi Roam and bb
+
+The same rules run in two apps on pi's Durable engine: [Pi Roam](https://pi.dev) (`plugin.ts`, `worker.ts`, `web.tsx`) and bb on a piercloud (`durable/index.ts`). Both load one archive, `pi-tree-navigator-<version>-pc.tar.gz`, attached to each release and built by `pnpm run pack:pc`.
+
+- `extensions/navigate-tree/core.ts` holds every rule and imports nothing of pi at run time; `pi-kit.ts` is where a host hands it pi's functions. `index.ts` does that for the pi CLI, `durable/pi.ts` for the two apps (bundled, since neither app has pi's packages).
+- `durable/mirror.ts` replays a chat's Durable entries into pi's own in-memory `SessionManager`; what the core writes there goes back to the chat as `tree.*` entries. Nothing is stored twice.
+- `durable/chat.ts` turns Durable's hooks into the pi events the core listens to. A reply the core answers in the same run is stored as a tool round with one hidden `navigate_tree` call, because Durable goes on after a tool round and never after a final answer.
+- Settings are the pi CLI's files (`tree-navigator.json`, `background-work.json`, `settings.json`) in the app's pi folder. A chat folder's own `.pi` files count only when the folder is trusted; neither app asks that yet, so they are not read.
+
+What differs from the CLI:
+
+- The collapsed turns stay on screen above the summary: a Durable chat has no branches.
+- The idle rewind's timer survives a restart. If the prompt cache expired meanwhile, there is one line instead of a rewind.
+- A rewind to an anchor older than a compaction or a `/clear` misses the cache once.
+
 ## Implementation notes
 
 Why this is more involved than just calling pi's `branchWithSummary`:
