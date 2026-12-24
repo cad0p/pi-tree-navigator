@@ -67,10 +67,7 @@ const SEARCH_MS = 150;
 /** Lines deeper than this would leave no room for the text. */
 const MAX_LINES = 8;
 
-export function TreePane({
-  session,
-  conversation,
-}: SidePartProps<undefined>) {
+export function TreePane({ session, conversation }: SidePartProps<undefined>) {
   const { t } = useMessages(messages);
   const hold = useHeld(TreeRemote, { session }, ["changes"]);
   switch (hold.kind) {
@@ -82,7 +79,8 @@ export function TreePane({
       return <ErrorLine text={hold.error} />;
     case "ready": {
       const { can, data } = hold.held;
-      if (!can.read) return <Text className={styles.note}>{t("noAccess")}</Text>;
+      if (!can.read)
+        return <Text className={styles.note}>{t("noAccess")}</Text>;
       return (
         <Tree
           changes={data.changes}
@@ -153,10 +151,9 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
   }, [narrow]);
 
   const rows = answer?.rows ?? [];
-  const at = Math.max(
-    0,
-    rows.findIndex((row) => row.id === (selected ?? answer?.here)),
-  );
+  const found = rows.findIndex((row) => row.id === (selected ?? answer?.here));
+  // As in pi: the last row, when the one it stands at is not among them.
+  const at = found < 0 ? Math.max(0, rows.length - 1) : found;
 
   const choose = (row: TreeRow | undefined) => {
     if (!row) return;
@@ -324,7 +321,10 @@ function Rows({
       className={styles.rows}
       id="pc-tree"
       onScroll={({ currentTarget }) =>
-        setView({ top: currentTarget.scrollTop, size: currentTarget.clientHeight })
+        setView({
+          top: currentTarget.scrollTop,
+          size: currentTarget.clientHeight,
+        })
       }
       ref={box}
       role="tree"
@@ -384,7 +384,6 @@ function Lead({ kind }: { readonly kind: TreeRow["kind"] }) {
 function Lines({ lines }: { readonly lines: string }) {
   const shown = [...lines].slice(-MAX_LINES);
   return shown.map((line, i) => (
-    // biome-ignore lint/suspicious/noArrayIndexKey: a level has no other name.
     <span aria-hidden className={styles.line} data-line={line} key={i} />
   ));
 }

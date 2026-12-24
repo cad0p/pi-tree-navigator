@@ -135,6 +135,11 @@ export default defineFacet((host) => {
           watchers.delete(tell);
         },
       );
+      const { doubleEscapeAction: action } = settings();
+      const doubleEscape = self.writable<"tree" | "fork" | "none">(
+        // pi's default is "tree".
+        action === "fork" || action === "none" ? action : "tree",
+      );
       const opened = async (ctx: Context): Promise<OpenHarness> =>
         // Defined: `until` answers the first value its test passes.
         (await until(session, (now) => now !== undefined, ctx)) as OpenHarness;
@@ -147,13 +152,10 @@ export default defineFacet((host) => {
         if (!chat) throw invalid("args", `no conversation ${key} here`);
         return chat;
       };
-      const { doubleEscapeAction: action } = settings();
       return {
-        changes,
-        // pi's default is "tree".
-        doubleEscape: self.writable<"tree" | "fork" | "none">(
-          action === "fork" || action === "none" ? action : "tree",
-        ),
+        // A writable becomes state through a derive.
+        changes: () => self.derive([changes], ([value]) => value),
+        doubleEscape: () => self.derive([doubleEscape], ([value]) => value),
         tree: async ({ conversation, filter, search }, ctx) => {
           const now = settings();
           const used = filter ?? filterOf(now.treeFilterMode);
@@ -169,10 +171,7 @@ export default defineFacet((host) => {
         },
         text: async ({ conversation, id }, ctx) =>
           (await (await chatOf(conversation, ctx)).textOf(id)) ?? null,
-        goTo: async (
-          { conversation, id, summarize, instructions },
-          ctx,
-        ) => {
+        goTo: async ({ conversation, id, summarize, instructions }, ctx) => {
           const chat = await chatOf(conversation, ctx);
           if (await chat.working()) {
             await stopConversation(await opened(ctx), conversation, ctx);

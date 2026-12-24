@@ -897,7 +897,9 @@ export class Chat {
   tree(
     filter: TreeFilter,
     search: string,
-  ): Promise<TreeView & { /** Picking `here` moves nothing. */ stay: boolean }> {
+  ): Promise<
+    TreeView & { /** Picking `here` moves nothing. */ stay: boolean }
+  > {
     return this.#locked(async () => {
       await this.#refresh();
       const { sm } = this.#mirror;
@@ -977,10 +979,9 @@ export class Chat {
     const door = await this.#host.chat(this.id);
     if (!door) return { kind: "refused", why: "working" };
     const { sm } = this.#mirror;
-    let summary: Exclude<
-      BranchSummary,
-      { aborted: true } | { error: string }
-    > | undefined;
+    let summary:
+      | Exclude<BranchSummary, { aborted: true } | { error: string }>
+      | undefined;
     let seen: number | undefined;
     for (let attempt = 0; attempt < MOVE_TRIES; attempt++) {
       if (this.#running || (await door.busy())) {
@@ -1021,8 +1022,7 @@ export class Chat {
         summary = made;
         if (made?.usage) await door.recordUsage(model, made.usage);
       }
-      const back =
-        leaf !== null && sm.getBranch(leaf).some((e) => e.id === id);
+      const back = leaf !== null && sm.getBranch(leaf).some((e) => e.id === id);
       const { last } = this.#mirror;
       let written = false;
       await this.#mirror

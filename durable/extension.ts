@@ -318,7 +318,10 @@ export function createTree(
     extension,
     async open(id) {
       const harness = app.harness();
-      const chat = await harness?.conversation(id as ConversationId, app.context);
+      const chat = await harness?.conversation(
+        id as ConversationId,
+        app.context,
+      );
       if (!harness || !chat) return undefined;
       return chatOf(id, (await chat.agent(app.context)).cwd);
     },

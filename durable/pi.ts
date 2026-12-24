@@ -116,7 +116,12 @@ export function bindCore(options: {
     orderToolResults: (messages) => orderToolResults(messages),
     contextUsage,
     promptCacheLifetime,
-    async summarizeBranch(sm, from, to, { model, stream, signal, instructions }) {
+    async summarizeBranch(
+      sm,
+      from,
+      to,
+      { model, stream, signal, instructions },
+    ) {
       const { entries } = collectEntriesForBranchSummary(sm, from, to);
       if (entries.length === 0) return undefined;
       const own = settings();

@@ -21,7 +21,6 @@ import {
 } from "../node_modules/@earendil-works/pi-ai/dist/providers/faux.js";
 import type { Chat } from "./chat.ts";
 import { createTree } from "./extension.ts";
-import { isFolderTrusted } from "./harness.ts";
 import type { Line } from "./lines.ts";
 import { bindCore } from "./pi.ts";
 
@@ -72,7 +71,6 @@ async function open(storage: Storage = new MemoryStorage()) {
       context,
       harness: () => harness,
       readEnv: () => undefined,
-      isFolderTrusted,
       notify: () => {},
       log: (text) => logs.push(text),
     },
@@ -312,7 +310,10 @@ describe("a person in the tree", () => {
     const left = rows.find(({ text }) => text.startsWith("big filler"));
     assert.equal(left?.on, false);
     // Before the message the rewind left behind.
-    assert.equal((await chat.goTo(left?.id ?? "", { summarize: false, signal })).kind, "moved");
+    assert.equal(
+      (await chat.goTo(left?.id ?? "", { summarize: false, signal })).kind,
+      "moved",
+    );
     const before = await asks(opened, "instead");
     assert.ok(!before.join().includes("Ship it."));
     assert.equal(before.at(-2), "anchored");

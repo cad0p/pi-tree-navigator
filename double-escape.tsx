@@ -43,8 +43,7 @@ function isFree(event: KeyboardEvent): boolean {
 export function TreeCommands({ session, open }: SideCommandsProps<undefined>) {
   useCommand(OpenTree, () => open());
   const hold = useHeld(TreeRemote, { session }, ["doubleEscape"]);
-  const on =
-    hold.kind === "ready" && hold.held.data.doubleEscape === "tree";
+  const on = hold.kind === "ready" && hold.held.data.doubleEscape === "tree";
   const opener = useRef(open);
   opener.current = open;
   useEffect(() => {

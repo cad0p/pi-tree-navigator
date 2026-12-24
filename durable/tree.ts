@@ -67,8 +67,7 @@ function contentText(entry: SessionEntry, said: Said): string {
   if (entry.type === "custom_message") return plainText(entry.content);
   if (entry.type !== "message") return "";
   return (
-    said(entry) ??
-    plainText((entry.message as { content?: unknown }).content)
+    said(entry) ?? plainText((entry.message as { content?: unknown }).content)
   );
 }
 
@@ -161,6 +160,12 @@ function describe(
       );
     case "label":
       return other(`[label: ${entry.label ?? "(cleared)"}]`);
+    case "model_change":
+      return other(`[model: ${entry.modelId}]`);
+    case "thinking_level_change":
+      return other(`[thinking: ${entry.thinkingLevel}]`);
+    case "session_info":
+      return other(`[title: ${entry.name || "empty"}]`);
     default:
       return other(`[${entry.type}]`);
   }
@@ -171,7 +176,10 @@ function searchText(node: SessionTreeNode, said: Said): string {
   const parts = [node.label ?? ""];
   switch (entry.type) {
     case "message":
-      parts.push(entry.message.role, contentText(entry, said).slice(0, TEXT_MAX));
+      parts.push(
+        entry.message.role,
+        contentText(entry, said).slice(0, TEXT_MAX),
+      );
       break;
     case "custom_message":
       parts.push(entry.customType, plainText(entry.content));
@@ -395,7 +403,8 @@ export function moveLine(
   },
 ): Line {
   const text = oneLine(
-    contentText(entry, options.said) || describe(entry, options.said, new Map()).text,
+    contentText(entry, options.said) ||
+      describe(entry, options.said, new Map()).text,
   );
   const short =
     text.length > LINE_MAX ? `${text.slice(0, LINE_MAX).trimEnd()}…` : text;
@@ -404,7 +413,9 @@ export function moveLine(
   const count = `${options.left} ${options.left === 1 ? "message" : "messages"}`;
   return {
     text: [
-      options.back ? `Went back to ${where}` : `Went to ${where} on another branch`,
+      options.back
+        ? `Went back to ${where}`
+        : `Went to ${where} on another branch`,
       ...(options.left > 0
         ? [`${count} ${options.summary ? "summarized" : "left out"}`]
         : []),

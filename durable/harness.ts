@@ -140,10 +140,6 @@ export type IdleWake = Task<
 export const FIND_MODELS_KIND = "tree.find-models";
 export type FindModels = Task<null, { phase: string }, unknown, object>;
 
-/** How long a chat's model may take to be found. */
-const FIND_MS = 10_000;
-const FIND_POLL_MS = 25;
-
 export function createTreeHost(
   app: HarnessHost,
   models: () => Models | undefined,
@@ -172,8 +168,7 @@ export function createTreeHost(
           allEntries(after, (query, limit, cursor) =>
             chat.entries(query, limit, cursor, context),
           ),
-        commit: (change) =>
-          chat.commit((tx) => change(writerOf(tx)), context),
+        commit: (change) => chat.commit((tx) => change(writerOf(tx)), context),
         commitAfter: (last, change) =>
           chat.commit(async (tx) => {
             const newest = await tx.latestEntryId(chat.id);
@@ -185,17 +180,17 @@ export function createTreeHost(
           }, context),
         async findModel() {
           if (models()) return;
-          await chat.commit(async (tx) => {
-            await tx.createTask(findModels, null, {
-              ownership: { kind: "conversation" },
-              conversationId: chat.id,
-              background: true,
-            });
-          }, context);
-          const until = Date.now() + FIND_MS;
-          while (!models() && Date.now() < until) {
-            await new Promise((resolve) => setTimeout(resolve, FIND_POLL_MS));
-          }
+          const task = await chat.commit(
+            (tx) =>
+              tx.createTask(findModels, null, {
+                ownership: { kind: "conversation" },
+                conversationId: chat.id,
+                background: true,
+              }),
+            context,
+          );
+          // It also starts the tasks of a harness nobody has asked anything yet.
+          await harness.waitForTask(task, context);
         },
         stream: (model, request, options) => {
           const known = models();

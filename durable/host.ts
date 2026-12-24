@@ -1,6 +1,7 @@
 /** What an app gives the extension: bb (index.ts) and Pi Roam (../worker.ts). */
-import type { Api, Model, Usage } from "@earendil-works/pi-ai";
+
 import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import type { NativeDraft, NativeEntry, StoredInput } from "./mirror.ts";
 
 /** A chat's model, and the provider name the person's settings know it by. */
