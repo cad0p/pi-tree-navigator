@@ -561,7 +561,9 @@ export class Mirror {
     const path = new Set<number>();
     let branchPoint = 0;
     let anchor: string | undefined;
-    for (const e of this.sm.getBranch(entry.parentId ?? undefined)) {
+    // Without a parent the summary starts the chat; pi reads no id as the leaf.
+    const kept = entry.parentId ? this.sm.getBranch(entry.parentId) : [];
+    for (const e of kept) {
       const label = this.sm.getLabel(e.id);
       if (label?.startsWith(LABEL_PREFIX)) {
         anchor = label.slice(LABEL_PREFIX.length);
@@ -571,6 +573,8 @@ export class Mirror {
       path.add(id);
       branchPoint = Math.max(branchPoint, id);
     }
+    // The start in force when the branch point was written: every move back
+    // writes a new one, so the last one before it is that one.
     drafts.push(
       ...this.#startDraft(
         this.#heads.findLast((h) => h.id <= branchPoint),
