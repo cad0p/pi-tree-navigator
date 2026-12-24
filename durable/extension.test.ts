@@ -29,8 +29,8 @@ const OVERFLOW = fauxAssistantMessage([], {
   stopReason: "error",
   errorMessage: "prompt is too long: 45000 tokens > 40000 maximum",
 });
-/** About 10,000 tokens, more than a rewind must free. */
-const FILLER = "filler ".repeat(6_000);
+/** Work of about 10,000 tokens, more than a rewind must free. */
+const WORK = fauxAssistantMessage("filler ".repeat(6_000));
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -57,7 +57,10 @@ interface Options {
 async function open({ files = {}, storage, extension = true }: Options = {}) {
   const piDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(piDir, { recursive: true, force: true }));
-  const all = { "settings.json": { compaction: { enabled: false } }, ...files };
+  const all = {
+    "settings.json": { compaction: { enabled: false }, cacheWarming: "idle" },
+    ...files,
+  };
   for (const [name, value] of Object.entries(all)) {
     writeFileSync(join(piDir, name), JSON.stringify(value));
   }
@@ -104,6 +107,8 @@ async function open({ files = {}, storage, extension = true }: Options = {}) {
     { models, registry, settings: { compaction: { enabled: false } } },
     context,
   );
+  // As both apps do after opening: tasks a restart left go on.
+  harness.resume();
   const close = async () => {
     await harness?.close(context);
     harness = undefined;
@@ -116,14 +121,44 @@ async function open({ files = {}, storage, extension = true }: Options = {}) {
   return { root, script, requests, logs, notices, faux, close };
 }
 
+type Opened = Awaited<ReturnType<typeof open>>;
+
 async function say(root: Conversation, content: string) {
   const submission = await root.submit({ type: "input", content }, context);
-  return await submission.wait(context);
+  const settled = await submission.wait(context);
+  await dump(root);
+  return settled;
 }
 
 async function entriesOf(root: Conversation) {
   return (await root.entries({ order: "ascending" }, 500, undefined, context))
     .items;
+}
+
+/** A chat with an anchor and enough work after it. */
+async function work({ root, script }: Pick<Opened, "root" | "script">) {
+  script(anchor("work-start"), fauxAssistantMessage("anchored"));
+  await say(root, "the task");
+  script(WORK);
+  await say(root, "do the work");
+}
+
+/** The chat's entries, for a look at a failing test: TREE_DUMP=1. */
+async function dump(root: Conversation) {
+  if (!process.env.TREE_DUMP) return;
+  for (const e of await entriesOf(root)) {
+    const line = JSON.stringify({
+      h: e.head,
+      d: e.data,
+      m: e.model,
+      x: e.edits,
+    });
+    console.log(
+      e.id,
+      e.kind,
+      line.replace(/(filler )+/g, "FILLER ").slice(0, 420),
+    );
+  }
 }
 
 async function linesOf(root: Conversation): Promise<string[]> {
@@ -179,16 +214,15 @@ describe("the extension on pi-durable", () => {
 
   it("collapses the work since an anchor into the model's summary", async () => {
     const { root, script, requests, logs } = await open();
-    script(anchor("work-start"), fauxAssistantMessage("anchored"));
-    await say(root, "the task");
+    await work({ root, script });
     script(
       rewind("work-start"),
       fauxAssistantMessage(SUMMARY),
       fauxAssistantMessage("done"),
     );
-    const settled = await say(root, FILLER);
+    const settled = await say(root, "go on");
     assert.deepEqual(logs, []);
-    assert.equal(settled.status, "answered");
+    assert.equal(settled.status, "done");
     const last = requests.at(-1) ?? [];
     assert.ok(!textOf(last).includes("filler"));
     assert.ok(textOf(last).includes("Ship the thing."));
@@ -203,28 +237,36 @@ describe("the extension on pi-durable", () => {
   });
 
   it("rewinds by itself when the context is too long", async () => {
-    const { root, script, requests, logs } = await open();
-    script(anchor("work-start"), fauxAssistantMessage("anchored"));
-    await say(root, "the task");
+    const { root, script, requests, logs } = await open({
+      files: { "tree-navigator.json": { rewindHintReserveTokens: 20_000 } },
+    });
+    await work({ root, script });
     script(
       OVERFLOW,
       rewind("work-start"),
       fauxAssistantMessage(SUMMARY),
       fauxAssistantMessage("done"),
     );
-    const settled = await say(root, FILLER);
+    const settled = await say(root, "go on");
     assert.deepEqual(logs, []);
-    assert.equal(settled.status, "answered");
+    assert.equal(settled.status, "done");
     assert.ok(!textOf(requests.at(-1) ?? []).includes("filler"));
     assert.ok(!textOf(requests.at(-1) ?? []).includes(TURN_CALL_PREFIX));
   });
 
   it("fails as the CLI does when there is nothing to rewind to", async () => {
     const { root, script, logs } = await open({
-      files: { "tree-navigator.json": { anchorStartAfterTurns: null } },
+      files: {
+        "tree-navigator.json": {
+          anchorStartAfterTurns: null,
+          rewindHintReserveTokens: 20_000,
+        },
+      },
     });
+    script(WORK);
+    await say(root, "do the work");
     script(OVERFLOW, OVERFLOW);
-    const settled = await say(root, FILLER);
+    const settled = await say(root, "go on");
     assert.deepEqual(logs, []);
     assert.equal(settled.status, "unanswered");
   });
@@ -232,14 +274,13 @@ describe("the extension on pi-durable", () => {
   it("goes on after a restart", async () => {
     const storage = kept(new MemoryStorage());
     const first = await open({ storage });
-    first.script(anchor("work-start"), fauxAssistantMessage("anchored"));
-    await say(first.root, "the task");
+    await work(first);
     first.script(
       rewind("work-start"),
       fauxAssistantMessage(SUMMARY),
       fauxAssistantMessage("done"),
     );
-    await say(first.root, FILLER);
+    await say(first.root, "go on");
     first.script(fauxAssistantMessage("yes"));
     await say(first.root, "still there?");
     await first.close();
@@ -256,10 +297,9 @@ describe("the extension on pi-durable", () => {
     const storage = kept(new MemoryStorage());
     const files = { "background-work.json": { maxBackgroundWait: 0.05 } };
     const first = await open({ storage, files });
-    first.script(anchor("work-start"), fauxAssistantMessage("anchored"));
-    await say(first.root, "the task");
+    await work(first);
     first.script(fauxAssistantMessage("read it", { timestamp }));
-    await say(first.root, FILLER);
+    await say(first.root, "go on");
     await new Promise((resolve) => setTimeout(resolve, 200));
     await first.close();
     assert.deepEqual(first.logs, []);
@@ -295,19 +335,18 @@ describe("the extension on pi-durable", () => {
     const { root, script, requests, logs, faux } = await open({
       files: { "background-work.json": { maxBackgroundWait: 0.005 } },
     });
-    script(anchor("work-start"), fauxAssistantMessage("anchored"));
-    await say(root, "the task");
+    await work({ root, script });
     script(
       fauxAssistantMessage("read it"),
       rewind("work-start"),
       fauxAssistantMessage(SUMMARY),
       fauxAssistantMessage("waiting for you"),
     );
-    await say(root, FILLER);
+    await say(root, "go on");
     await until(() => faux.getPendingResponseCount() === 0);
     await new Promise((resolve) => setTimeout(resolve, 2_500));
     assert.deepEqual(logs, []);
-    assert.equal(requests.length, 6);
+    assert.equal(requests.length, 7);
     assert.ok(!textOf(requests.at(-1) ?? []).includes("filler"));
     assert.ok((await linesOf(root)).some((line) => line.includes("idle")));
   });

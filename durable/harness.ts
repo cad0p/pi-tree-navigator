@@ -9,7 +9,6 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import type {
   Agent,
-  AnyTask,
   ConversationId,
   EntryDraft,
   EntryId,
@@ -17,6 +16,7 @@ import type {
   Harness,
   HookApi,
   SubmissionDraft,
+  Task,
   Tx,
 } from "@earendil-works/pi-durable";
 import type { ChatDoor, ChatModel, EntryWriter, TreeHost } from "./host.ts";
@@ -26,7 +26,7 @@ import type { NativeEntry } from "./mirror.ts";
 export interface HarnessHost
   extends Omit<
     TreeHost,
-    "chat" | "pendingWork" | "isSubagent" | "isPersonInput"
+    "chat" | "pendingWork" | "isSubagent" | "isPersonInput" | "isFolderTrusted"
   > {
   /** The open Harness; undefined before it opens and after it closes. */
   harness(): Harness | undefined;
@@ -85,7 +85,10 @@ export function modelOf(
   const ref = agent.model;
   const model = ref && models.getModel(ref.provider, ref.modelId);
   return (
-    model && { model, account: host.accountOf?.(ref.provider) ?? model.provider }
+    model && {
+      model,
+      account: host.accountOf?.(ref.provider) ?? model.provider,
+    }
   );
 }
 
@@ -126,7 +129,16 @@ export function writerOf(tx: Tx): EntryWriter {
 
 /** The stored half of a chat's idle timer; the task is in extension.ts. */
 export const IDLE_WAKE_KIND = "tree.idle-wake";
+export type IdleWake = Task<
+  { due: number },
+  { phase: string },
+  unknown,
+  object
+>;
+
+/** The stored half of the task that only leaves the models at hand. */
 export const FIND_MODELS_KIND = "tree.find-models";
+export type FindModels = Task<null, { phase: string }, unknown, object>;
 
 /** How long a chat's model may take to be found. */
 const FIND_MS = 10_000;
@@ -135,9 +147,9 @@ const FIND_POLL_MS = 25;
 export function createTreeHost(
   app: HarnessHost,
   models: () => Models | undefined,
-  idleWake: AnyTask,
+  idleWake: IdleWake,
   /** A task that ends at once, and leaves what `models` gives. */
-  findModels: AnyTask,
+  findModels: FindModels,
 ): TreeHost {
   const { context } = app;
   return {

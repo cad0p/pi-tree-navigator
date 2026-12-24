@@ -28,8 +28,10 @@ import {
   allEntries,
   createTreeHost,
   FIND_MODELS_KIND,
+  type FindModels,
   type HarnessHost,
   IDLE_WAKE_KIND,
+  type IdleWake,
   modelOf,
   writerOf,
 } from "./harness.ts";
@@ -134,7 +136,7 @@ export function createTree(
       },
       abort: endAborted,
     },
-  } as unknown as AnyTask;
+  } as unknown as IdleWake;
   const findModels = {
     definition: {
       name: FIND_MODELS_KIND,
@@ -154,7 +156,7 @@ export function createTree(
       },
       abort: endAborted,
     },
-  } as unknown as AnyTask;
+  } as unknown as FindModels;
   const host = createTreeHost(app, () => models, idleWake, findModels);
   const chats = new Map<number, Chat>();
 
@@ -185,8 +187,7 @@ export function createTree(
         allEntries(after, (query, limit, cursor) =>
           api.entries(query, limit, cursor, context),
         ),
-      commit: (change) =>
-        runtime.commit((tx) => change(writerOf(tx)), context),
+      commit: (change) => runtime.commit((tx) => change(writerOf(tx)), context),
       model: async () => modelOf(app, api.models, agent),
       signal: context.abortSignal,
     };

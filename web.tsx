@@ -49,7 +49,8 @@ interface LineData {
 function Line({ entry }: EntryRendererProps<never>) {
   const line = (entry.data as LineData | undefined)?.line;
   if (!line) return null;
-  if (line.more === undefined) return <p className={styles.line}>{line.text}</p>;
+  if (line.more === undefined)
+    return <p className={styles.line}>{line.text}</p>;
   return (
     <details className={styles.line}>
       <summary>{line.text}</summary>
@@ -114,7 +115,11 @@ export default defineFacet((_host, self) => {
   for (const kind of ["tree.rewind", "tree.move"]) {
     entryRenderer(self, { kind } as unknown as Entry<never>, Jump);
   }
-  entryRenderer(self, { kind: "pc.rewind" } as unknown as Entry<never>, OldRewind);
+  entryRenderer(
+    self,
+    { kind: "pc.rewind" } as unknown as Entry<never>,
+    OldRewind,
+  );
   self.contribute(SessionParts, [
     sidePart({
       token: TreePaneToken,

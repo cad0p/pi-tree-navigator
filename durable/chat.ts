@@ -425,7 +425,8 @@ export class Chat {
       // The refreshes that kept the cache ended with the old process.
       const lifetime = this.#kit.promptCacheLifetime(model) ?? wait;
       const cold =
-        now - due > LATE_MS || now - reply.timestamp > lifetime * MINUTE_MS + LATE_MS;
+        now - due > LATE_MS ||
+        now - reply.timestamp > lifetime * MINUTE_MS + LATE_MS;
       this.#resumed = {
         cold: cold
           ? `navigate_tree: no rewind after ${formatIdleMinutes(wait)} idle: a restart stopped the prompt cache's refreshes, so it has expired`
@@ -445,9 +446,7 @@ export class Chat {
     options: Parameters<ChatKit["readBackgroundWorkPolicy"]>[0],
   ): ReturnType<ChatKit["readBackgroundWorkPolicy"]> {
     return this.#kit.readBackgroundWorkPolicy(
-      this.#trusted
-        ? options
-        : { ...options, cwd: this.#host.agentDir },
+      this.#trusted ? options : { ...options, cwd: this.#host.agentDir },
     );
   }
 

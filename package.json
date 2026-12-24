@@ -40,7 +40,7 @@
     "lint:fix": "biome check --write extensions/ durable/ plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx pane.tsx web.tsx worker.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.roam.json",
     "pack:pc": "scripts/pack-pc.sh",
-    "test": "node --test extensions/**/*.test.ts durable/**/*.test.ts"
+    "test": "node --import ./durable/test-types.ts --test extensions/**/*.test.ts durable/**/*.test.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.14",
