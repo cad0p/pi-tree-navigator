@@ -38,9 +38,14 @@ interface LineData {
   };
 }
 
+/** An entry with nothing for a person: its row goes too, padding included. */
+function None() {
+  return <span className={styles.none} />;
+}
+
 function Line({ entry }: EntryRendererProps<never>) {
   const line = (entry.data as LineData | undefined)?.line;
-  if (!line) return null;
+  if (!line) return <None />;
   if (line.more === undefined)
     return <p className={styles.line}>{line.text}</p>;
   return (
@@ -57,7 +62,7 @@ function Line({ entry }: EntryRendererProps<never>) {
 function Jump({ entry }: EntryRendererProps<never>) {
   const [open, setOpen] = useState(false);
   const line = (entry.data as LineData | undefined)?.line;
-  if (!line) return null;
+  if (!line) return <None />;
   return (
     <>
       <Marker.Root placement="center">
@@ -95,7 +100,7 @@ export default defineFacet((_host, self) => {
   // durable/mirror.ts) has the reply in its arguments. Drawn as nothing.
   toolCard(self, "navigate_tree", {
     standalone: (args) => args.kind === "object" && "content" in args.value,
-    item: () => null,
+    item: None,
   });
   for (const kind of KINDS) {
     entryRenderer(self, { kind } as unknown as Entry<never>, Line);

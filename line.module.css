@@ -10,6 +10,10 @@
 	cursor: pointer;
 }
 
+[data-row-key]:has(.none) {
+	display: none;
+}
+
 .jump {
 	margin: 0;
 	padding: 0;
