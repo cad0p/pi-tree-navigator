@@ -4987,7 +4987,8 @@ export function createNavigateTreeCore(
       // The expected-savings gate (#157): the rewind must pay for itself, at
       // the price the idle turn is really billed at (#181): a cache read only
       // while the cache is still warm when it goes out.
-      const promptTokens = lastPromptTokens(sm) ?? estimateActiveBranchTokens(sm);
+      const promptTokens =
+        lastPromptTokens(sm) ?? estimateActiveBranchTokens(sm);
       const economics = idleRewindEconomics(
         ctx.model,
         promptTokens,
