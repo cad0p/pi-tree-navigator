@@ -1,0 +1,148 @@
+/**
+ * A TreeHost over an open pi-durable Harness, for both apps. What differs
+ * between them (settings, account names, how a notice is shown) is in
+ * `HarnessHost`; everything here is pi-durable's own API.
+ */
+import type { Context } from "@earendil-works/chord/context";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type {
+  Agent,
+  ConversationId,
+  EntryDraft,
+  EntryId,
+  EntryRecord,
+  Harness,
+  SubmissionDraft,
+  Tx,
+} from "@earendil-works/pi-durable";
+import type { ChatDoor, ChatModel, EntryWriter, TreeHost } from "./host.ts";
+import type { NativeEntry } from "./mirror.ts";
+
+/** What an app adds to its Harness. */
+export interface HarnessHost
+  extends Omit<TreeHost, "chat" | "pendingWork" | "isSubagent"> {
+  /** The open Harness; undefined before it opens and after it closes. */
+  harness(): Harness | undefined;
+  /** The context for work outside a task: chord's BACKGROUND_CONTEXT. */
+  readonly context: Context;
+  /** The person's name of a model provider, where the app stores another. */
+  accountOf?(provider: string): string | undefined;
+}
+
+type Models = {
+  getModel(provider: string, id: string): Model<Api> | undefined;
+};
+
+/** The model an agent runs on. */
+export function modelOf(
+  host: Pick<HarnessHost, "accountOf">,
+  models: Models,
+  agent: Pick<Agent, "model">,
+): ChatModel | undefined {
+  const ref = agent.model;
+  const model = ref && models.getModel(ref.provider, ref.modelId);
+  return (
+    model && { model, account: host.accountOf?.(ref.provider) ?? model.provider }
+  );
+}
+
+/** Every page of a chat's entries above `after`, oldest first. */
+export async function allEntries(
+  after: number,
+  page: (
+    query: { minEntryId: EntryId; order: "ascending" },
+    limit: number,
+    cursor: never,
+  ) => Promise<{ items: readonly EntryRecord[]; next?: unknown }>,
+): Promise<NativeEntry[]> {
+  const all: NativeEntry[] = [];
+  let cursor: unknown;
+  do {
+    const { items, next } = await page(
+      { minEntryId: (after + 1) as EntryId, order: "ascending" },
+      500,
+      cursor as never,
+    );
+    all.push(...(items as readonly unknown[] as NativeEntry[]));
+    cursor = next;
+  } while (cursor !== undefined);
+  return all;
+}
+
+export function writerOf(tx: Tx): EntryWriter {
+  return {
+    appendEntry: async (conversationId, draft) => {
+      const { id } = await tx.appendEntry(
+        conversationId as ConversationId,
+        draft as unknown as EntryDraft,
+      );
+      return { id: id as unknown as number };
+    },
+  };
+}
+
+export function createTreeHost(
+  app: HarnessHost,
+  models: () => Models | undefined,
+): TreeHost {
+  const { context } = app;
+  return {
+    agentDir: app.agentDir,
+    settings: () => app.settings(),
+    readEnv: (name) => app.readEnv(name),
+    aliases: () => app.aliases?.() ?? {},
+    isPersonInput: (entry) => app.isPersonInput(entry),
+    notify: (id, text, level) => app.notify(id, text, level),
+    log: (message) => app.log(message),
+
+    async chat(id): Promise<ChatDoor | undefined> {
+      const harness = app.harness();
+      const chat = await harness?.conversation(id as ConversationId, context);
+      if (!harness || !chat) return undefined;
+      return {
+        entries: (after) =>
+          allEntries(after, (query, limit, cursor) =>
+            chat.entries(query, limit, cursor, context),
+          ),
+        commit: (change) =>
+          chat.commit((tx) => change(writerOf(tx)), context),
+        submit: (draft) => chat.submit(draft as SubmissionDraft, context),
+        async busy() {
+          const { tasks, submissions } = await harness.inspect(context);
+          return (
+            tasks.some(
+              ({ record }) =>
+                record.conversationId === chat.id && !record.background,
+            ) ||
+            submissions.some(
+              (s) => s.conversationId === chat.id && s.status === "queued",
+            )
+          );
+        },
+        async model() {
+          const known = models();
+          return known && modelOf(app, known, await chat.agent(context));
+        },
+      };
+    },
+
+    /** Timers and agents run as background tasks of the chat they wake. */
+    async pendingWork(id) {
+      const { tasks } = (await app.harness()?.inspect(context)) ?? {
+        tasks: [],
+      };
+      return tasks.filter(
+        ({ record }) =>
+          record.background && (record.conversationId as unknown) === id,
+      ).length;
+    },
+
+    /** A subagent's chat is owned by the task that started it. */
+    async isSubagent(id) {
+      const record = await app
+        .harness()
+        ?.commit((tx) => tx.conversation(id as ConversationId), context);
+      return record?.owner !== undefined;
+    },
+  };
+}
