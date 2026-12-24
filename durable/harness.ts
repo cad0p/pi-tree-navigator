@@ -9,13 +9,13 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
   Agent,
-  AnyTask,
   ConversationId,
   EntryDraft,
   EntryId,
   EntryRecord,
   Harness,
   SubmissionDraft,
+  Task,
   Tx,
 } from "@earendil-works/pi-durable";
 import type { ChatDoor, ChatModel, EntryWriter, TreeHost } from "./host.ts";
@@ -25,7 +25,7 @@ import type { NativeEntry } from "./mirror.ts";
 export interface HarnessHost
   extends Omit<
     TreeHost,
-    "chat" | "pendingWork" | "isSubagent" | "isPersonInput"
+    "chat" | "pendingWork" | "isSubagent" | "isPersonInput" | "isFolderTrusted"
   > {
   /** The open Harness; undefined before it opens and after it closes. */
   harness(): Harness | undefined;
@@ -77,7 +77,10 @@ export function modelOf(
   const ref = agent.model;
   const model = ref && models.getModel(ref.provider, ref.modelId);
   return (
-    model && { model, account: host.accountOf?.(ref.provider) ?? model.provider }
+    model && {
+      model,
+      account: host.accountOf?.(ref.provider) ?? model.provider,
+    }
   );
 }
 
@@ -118,11 +121,17 @@ export function writerOf(tx: Tx): EntryWriter {
 
 /** The stored half of a chat's idle timer; the task is in extension.ts. */
 export const IDLE_WAKE_KIND = "tree.idle-wake";
+export type IdleWake = Task<
+  { due: number },
+  { phase: string },
+  unknown,
+  object
+>;
 
 export function createTreeHost(
   app: HarnessHost,
   models: () => Models | undefined,
-  idleWake: AnyTask,
+  idleWake: IdleWake,
 ): TreeHost {
   const { context } = app;
   return {
@@ -144,8 +153,7 @@ export function createTreeHost(
           allEntries(after, (query, limit, cursor) =>
             chat.entries(query, limit, cursor, context),
           ),
-        commit: (change) =>
-          chat.commit((tx) => change(writerOf(tx)), context),
+        commit: (change) => chat.commit((tx) => change(writerOf(tx)), context),
         submit: (draft) => chat.submit(draft as SubmissionDraft, context),
         async busy() {
           const { tasks, submissions } = await harness.inspect(context);

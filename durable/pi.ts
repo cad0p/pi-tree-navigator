@@ -13,6 +13,7 @@ import type {
   SessionManager as PiSessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { bindPi } from "../extensions/navigate-tree/pi-kit.ts";
 import { calculateCost } from "../node_modules/@earendil-works/pi-ai/dist/models.js";
 import {
   isContextOverflow,
@@ -37,7 +38,6 @@ import {
 } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/session-manager.js";
 import { SettingsManager } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/settings-manager.js";
 import { orderToolResults } from "../node_modules/@earendil-works/pi-durable/dist/harness/context.js";
-import { bindPi } from "../extensions/navigate-tree/pi-kit.ts";
 import type { ChatKit } from "./chat.ts";
 
 /** AgentSession.getContextUsage(), on a session without an AgentSession. */

@@ -28,6 +28,7 @@ import {
   createTreeHost,
   type HarnessHost,
   IDLE_WAKE_KIND,
+  type IdleWake,
   modelOf,
   writerOf,
 } from "./harness.ts";
@@ -115,7 +116,7 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
       },
       abort: endAborted,
     },
-  } as unknown as AnyTask;
+  } as unknown as IdleWake;
   const host = createTreeHost(app, () => models, idleWake);
   const chats = new Map<number, Chat>();
 
@@ -146,8 +147,7 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
         allEntries(after, (query, limit, cursor) =>
           api.entries(query, limit, cursor, context),
         ),
-      commit: (change) =>
-        runtime.commit((tx) => change(writerOf(tx)), context),
+      commit: (change) => runtime.commit((tx) => change(writerOf(tx)), context),
       model: async () => modelOf(app, api.models, agent),
       signal: context.abortSignal,
     };

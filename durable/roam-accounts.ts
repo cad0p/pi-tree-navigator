@@ -42,7 +42,9 @@ export function roamAccounts(
       ).nameOf;
     } catch (error) {
       nameOf = () => undefined;
-      log(`navigate_tree: the model providers are unreadable: ${String(error)}`);
+      log(
+        `navigate_tree: the model providers are unreadable: ${String(error)}`,
+      );
     }
   };
   return {

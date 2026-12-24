@@ -122,7 +122,7 @@ export function hideReply(message: AssistantMessage): void {
       type: "toolCall",
       id,
       name: TOOL_NAME,
-      arguments: { action: "list", content: json(content) },
+      arguments: { action: "list", content: json(content) as never },
     },
   ];
   message.stopReason = "toolUse";
@@ -138,7 +138,7 @@ export function realMessage(message: Message): Message {
   const stopReason = call.id.slice(TURN_CALL_PREFIX.length).split("-")[0];
   return {
     ...message,
-    content: call.arguments.content as AssistantMessage["content"],
+    content: call.arguments.content as unknown as AssistantMessage["content"],
     stopReason: stopReason as AssistantMessage["stopReason"],
   };
 }
