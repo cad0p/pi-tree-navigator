@@ -51,6 +51,8 @@ export interface PiKit {
     | "getSettings"
   >;
   estimateTokens: typeof Pi.estimateTokens;
+  /** pi's own idle cache-warming decision for a prompt (pi-ai). */
+  evaluateCacheWarming: typeof PiAi.evaluateCacheWarming;
   getAgentDir: typeof Pi.getAgentDir;
   /** Lifetime of the prompt cache entry a request writes (pi-ai). */
   getPromptCacheTtlMs: typeof PiAi.getPromptCacheTtlMs;
@@ -72,6 +74,7 @@ export let collectEntriesForBranchSummary: PiKit["collectEntriesForBranchSummary
 export let convertToLlm: PiKit["convertToLlm"];
 export let createPiSettings: PiKit["createPiSettings"];
 export let estimateTokens: PiKit["estimateTokens"];
+export let evaluateCacheWarming: PiKit["evaluateCacheWarming"];
 export let getAgentDir: PiKit["getAgentDir"];
 export let getPromptCacheTtlMs: PiKit["getPromptCacheTtlMs"];
 export let isCacheWarmingReplayable: PiKit["isCacheWarmingReplayable"];
@@ -94,6 +97,7 @@ export function bindPi(kit: PiKit): void {
     convertToLlm,
     createPiSettings,
     estimateTokens,
+    evaluateCacheWarming,
     getAgentDir,
     getPromptCacheTtlMs,
     isCacheWarmingReplayable,

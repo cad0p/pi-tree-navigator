@@ -67,6 +67,7 @@ import {
   convertToLlm,
   createPiSettings,
   estimateTokens,
+  evaluateCacheWarming,
   getAgentDir,
   getPromptCacheTtlMs,
   isCacheWarmingReplayable,
@@ -787,7 +788,7 @@ export function lastPromptTokens(sm: SessionManager): number | undefined {
 }
 
 /**
- * The thinking level the branch's last real request ran with (#180), from the
+ * The thinking level the branch's last real request ran with (#181), from the
  * assistant reply pi records it on. `undefined` past a branch summary or a
  * compaction (that reply answered another context) and for a legacy reply
  * without one: the cache then counts as warm, as before.
@@ -849,7 +850,7 @@ function idleRewindEconomics(
 
 /**
  * Whether the session's prompt cache is still warm when the idle turn goes
- * out (#180), from the facts the session holds: pi's effective
+ * out (#181), from the facts the session holds: pi's effective
  * `cacheWarming` mode, whether pi can replay the last request to refresh the
  * entry (the thinking level it ran with and the model's own rule), and the
  * entry's lifetime. Any fact that cannot be read keeps the wake priced as
@@ -857,6 +858,7 @@ function idleRewindEconomics(
  */
 function idleCacheWarmAtFire(
   minutes: number,
+  promptTokens: number,
   model: ExtensionContext["model"],
   sm: SessionManager,
   cacheWarming: string | undefined,
@@ -873,6 +875,11 @@ function idleCacheWarmAtFire(
         level === undefined || !model
           ? undefined
           : isCacheWarmingReplayable(sized, { reasoning }),
+      // pi stops refreshing by itself when a refresh would not save its
+      // $0.05: whatever the mode says, nothing keeps the entry alive then.
+      piWarms: model
+        ? evaluateCacheWarming(sized, promptTokens, "idle").action === "warm"
+        : undefined,
       ttlMs: model ? getPromptCacheTtlMs(sized, undefined) : undefined,
     });
   } catch {
@@ -4978,13 +4985,20 @@ export function createNavigateTreeCore(
       );
       if (savings < MIN_REWIND_SAVINGS_TOKENS) return undefined;
       // The expected-savings gate (#157): the rewind must pay for itself, at
-      // the price the idle turn is really billed at (#180): a cache read only
+      // the price the idle turn is really billed at (#181): a cache read only
       // while the cache is still warm when it goes out.
+      const promptTokens = lastPromptTokens(sm) ?? estimateActiveBranchTokens(sm);
       const economics = idleRewindEconomics(
         ctx.model,
-        lastPromptTokens(sm) ?? estimateActiveBranchTokens(sm),
+        promptTokens,
         savings,
-        idleCacheWarmAtFire(minutes, ctx.model, sm, piCacheWarmingMode(sm)),
+        idleCacheWarmAtFire(
+          minutes,
+          promptTokens,
+          ctx.model,
+          sm,
+          piCacheWarmingMode(sm),
+        ),
       );
       if (!economics?.fire) return undefined;
       const table = formatActiveAnchors(

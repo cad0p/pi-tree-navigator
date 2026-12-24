@@ -258,30 +258,67 @@ describe("idle-rewind expected savings (#157)", () => {
     assert.equal(tiny.fire, false);
   });
 });
-describe("is the cache warm when the timer fires (#180)", () => {
+describe("is the cache warm when the timer fires (#181)", () => {
   it("an unknown fact never reads as cold", () => {
+    // No lifetime known: nothing to decide from, the warm price stands.
     assert.equal(isIdleCacheWarm(30, {}), true);
-    assert.equal(isIdleCacheWarm(30, { cacheWarming: "idle" }), true);
-    assert.equal(isIdleCacheWarm(45, { replayable: true }), true);
-    // No lifetime known: no horizon to apply, the warm price stands.
     assert.equal(isIdleCacheWarm(45, { cacheWarming: "idle" }), true);
+    assert.equal(isIdleCacheWarm(45, { replayable: false }), true);
+    assert.equal(isIdleCacheWarm(600, { cacheWarming: "off" }), true);
   });
 
-  it("pi's warming off, or a request pi cannot replay, means cold", () => {
-    assert.equal(isIdleCacheWarm(30, { cacheWarming: "off" }), false);
-    assert.equal(isIdleCacheWarm(30, { cacheWarming: "streaming" }), false);
+  it("pi's warming off, or a request pi cannot replay, leaves only the request's own entry", () => {
+    const shortMs = 5 * 60_000;
+    assert.equal(
+      isIdleCacheWarm(30, { cacheWarming: "off", ttlMs: shortMs }),
+      false,
+    );
+    assert.equal(
+      isIdleCacheWarm(30, { cacheWarming: "streaming", ttlMs: shortMs }),
+      false,
+    );
     // Anthropic with thinking on and no compat.forceAdaptiveThinking: pi-ai's
     // isCacheWarmingReplayable refuses, so no refresh is ever sent.
-    assert.equal(isIdleCacheWarm(30, { replayable: false }), false);
+    assert.equal(isIdleCacheWarm(30, { replayable: false, ttlMs: shortMs }), false);
+    // A long retention outlives the wait on its own: still a cache read.
+    assert.equal(
+      isIdleCacheWarm(30, { cacheWarming: "off", ttlMs: 60 * 60_000 }),
+      true,
+    );
   });
 
   it("the last refresh it sends outlives the 30m horizon by one lifetime", () => {
-    // Anthropic's short retention: 5 minutes.
+    // Anthropic's short retention: 5 minutes, warming on.
     const ttlMs = 5 * 60_000;
-    assert.equal(isIdleCacheWarm(34, { ttlMs }), true);
-    assert.equal(isIdleCacheWarm(35, { ttlMs }), true);
-    assert.equal(isIdleCacheWarm(36, { ttlMs }), false);
-    assert.equal(isIdleCacheWarm(31, { ttlMs }), true);
+    assert.equal(isIdleCacheWarm(34, { cacheWarming: "idle", ttlMs }), true);
+    assert.equal(isIdleCacheWarm(35, { cacheWarming: "idle", ttlMs }), true);
+    assert.equal(isIdleCacheWarm(36, { cacheWarming: "idle", ttlMs }), false);
+    assert.equal(isIdleCacheWarm(31, { cacheWarming: "idle", ttlMs }), true);
+  });
+
+it("pi's own warming stopping for its $0.05 means cold too", () => {
+    // claude-haiku-4-5 at 84k with thinking OFF: the request is replayable and
+    // the mode is idle, but pi's own evaluateCacheWarming gives $0.0061 <
+    // $0.05, so pi stops refreshing and the entry dies with the reply.
+    const ttlMs = 5 * 60_000;
+    assert.equal(
+      isIdleCacheWarm(30, {
+        cacheWarming: "idle",
+        replayable: true,
+        piWarms: false,
+        ttlMs,
+      }),
+      false,
+    );
+    assert.equal(
+      isIdleCacheWarm(30, {
+        cacheWarming: "idle",
+        replayable: true,
+        piWarms: true,
+        ttlMs,
+      }),
+      true,
+    );
   });
 
   it("a cold idle turn is priced as the cache write it really is", () => {

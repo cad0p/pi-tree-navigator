@@ -118,12 +118,12 @@ export function buildIdleRewindWarning(
 }
 
 // -----------------------------------------------------------------------------
-// Is the cache warm when the timer fires? (#180)
+// Is the cache warm when the timer fires? (#181)
 // -----------------------------------------------------------------------------
 
 /**
  * What the session knows about its prompt cache when the idle timer fires
- * (#180). Every field is optional, and an unknown fact never reads as cold:
+ * (#181). Every field is optional, and an unknown fact never reads as cold:
  * a session that cannot tell keeps the warm price, as before.
  */
 export interface IdleCacheFacts {
@@ -136,36 +136,48 @@ export interface IdleCacheFacts {
    * `compat.forceAdaptiveThinking`.
    */
   replayable?: boolean;
+  /**
+   * Whether pi's own warming keeps the entry alive at this prompt size
+   * (`evaluateCacheWarming(model, promptTokens, "idle").action`): pi stops by
+   * itself when a refresh would not save its $0.05, and then nothing refreshes
+   * however the mode is set.
+   */
+  piWarms?: boolean;
   /** Lifetime of the cache entry the last request wrote, in ms. */
   ttlMs?: number;
 }
 
 /**
  * Whether the prompt cache is still warm `minutes` after the last request,
- * i.e. whether the idle turn reads the cache or writes it (#180). pi
- * refreshes at 90% of the entry's lifetime while the stretch is younger than
- * {@link PI_IDLE_WARMING_MINUTES}, so the last refresh it sends leaves an
- * entry that outlives that horizon by one lifetime; a longer wait finds
- * nothing to read.
+ * i.e. whether the idle turn reads the cache or writes it (#181).
  *
- * False only on a fact the session holds. An unknown `cacheWarming` (pi
- * without `getSettings`), an unknown `replayable` (a host that cannot name
- * the thinking level) or an unknown lifetime keep the warm price: the gate
- * must not skip a wake that pays.
+ * A known lifetime decides it: pi refreshes at 90% of the entry's lifetime
+ * while warming applies, so the last refresh it can still send
+ * ({@link PI_IDLE_WARMING_MINUTES} in) leaves an entry that outlives that
+ * horizon by one lifetime. Warming applies only when pi's mode is `"idle"`
+ * and the request can be replayed; otherwise nothing refreshes and the only
+ * entry left is the one the request itself wrote.
+ *
+ * An unknown lifetime, an unknown `cacheWarming` (pi without `getSettings`)
+ * or an unknown `replayable` (a host that cannot name the thinking level)
+ * keep the warm price: the gate must not skip a wake that pays.
  */
 export function isIdleCacheWarm(
   minutes: number,
   facts: IdleCacheFacts,
 ): boolean {
-  if (facts.cacheWarming !== undefined && facts.cacheWarming !== "idle") {
-    return false;
-  }
-  if (facts.replayable === false) return false;
   const ttl = facts.ttlMs;
-  if (ttl !== undefined && Number.isFinite(ttl) && ttl > 0) {
-    return minutes * 60_000 <= PI_IDLE_WARMING_MINUTES * 60_000 + ttl;
-  }
-  return true;
+  if (ttl === undefined || !Number.isFinite(ttl) || ttl <= 0) return true;
+  // A known lifetime decides: the wait only matters through the last refresh
+  // pi can still send. With warming off, or a request pi cannot replay,
+  // nothing refreshes, so only the request's own entry is left - and a long
+  // retention (an hour) outlives the wait on its own.
+  const warmingApplies =
+    facts.cacheWarming === "idle" &&
+    facts.replayable !== false &&
+    facts.piWarms !== false;
+  const horizonMs = warmingApplies ? PI_IDLE_WARMING_MINUTES * 60_000 : 0;
+  return minutes * 60_000 <= horizonMs + ttl;
 }
 
 // -----------------------------------------------------------------------------
@@ -255,7 +267,7 @@ export interface IdleRewindEconomics {
  *   the cache **while it is warm**; on a cache that expired before the timer
  *   fires (`warmAtFire` false, see {@link isIdleCacheWarm}) the idle turn
  *   writes the whole prompt instead and the summary turn reads that entry
- *   back, so the miss is paid once, on the idle turn (#180).
+ *   back, so the miss is paid once, on the idle turn (#181).
  *
  * Unavailable (no prices, or no prompt size) never fires, like pi's
  * "cache economics unavailable".
