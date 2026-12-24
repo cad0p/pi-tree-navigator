@@ -26,10 +26,11 @@ export interface ChatDoor {
     draft:
       | {
           type: "input";
+          requestId: string;
           content: unknown;
           entry: { kind: string; data: unknown };
         }
-      | { type: "continue" },
+      | { type: "continue"; requestId: string },
   ): Promise<unknown>;
   /** A live run, or input waiting for one. */
   busy(): Promise<boolean>;

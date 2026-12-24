@@ -277,6 +277,7 @@ export class Chat {
       const door = await this.#host.chat(this.id);
       await door?.submit({
         type: "input",
+        requestId: `tree:${crypto.randomUUID()}`,
         content: message.content,
         entry: {
           kind: KINDS.message,
@@ -786,7 +787,10 @@ export class Chat {
       if (goOn) {
         this.#continuing = true;
         await this.#save(door);
-        await door.submit({ type: "continue" });
+        await door.submit({
+          type: "continue",
+          requestId: `tree-continue:${crypto.randomUUID()}`,
+        });
         return;
       }
       this.#resumed = undefined;

@@ -35,8 +35,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Lint
-        run: ./node_modules/.bin/biome check extensions/
+        run: pnpm lint
       - name: Type check
-        run: ./node_modules/.bin/tsc --noEmit
+        run: pnpm typecheck
       - name: Run tests
-        run: node --test extensions/**/*.test.ts
+        run: pnpm test
+      - name: Build the archive for piercloud
+        run: scripts/pack-pc.sh
