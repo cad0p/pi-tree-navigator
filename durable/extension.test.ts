@@ -123,8 +123,14 @@ async function open({ files = {}, storage, extension = true }: Options = {}) {
 
 type Opened = Awaited<ReturnType<typeof open>>;
 
-async function say(root: Conversation, content: string) {
-  const submission = await root.submit({ type: "input", content }, context);
+async function say(root: Conversation, content: string, author?: string) {
+  const entry = author && {
+    entry: { kind: "pi.harness.input", data: { author: { kind: author } } },
+  };
+  const submission = await root.submit(
+    { type: "input", content, ...entry },
+    context,
+  );
   const settled = await submission.wait(context);
   await dump(root);
   return settled;
@@ -329,6 +335,28 @@ describe("the extension on pi-durable", () => {
     assert.equal(second.requests.length, 0);
     assert.equal(second.notices.length, 1);
     assert.match(second.notices[0] ?? "", /no rewind after 3s idle/);
+  });
+
+  it("leaves an idle chat alone that only agents wrote in", async () => {
+    const { root, script, requests, logs } = await open({
+      files: { "background-work.json": { maxBackgroundWait: 0.005 } },
+    });
+    script(anchor("work-start"), fauxAssistantMessage("anchored"));
+    await say(root, "the task", "agent");
+    script(WORK);
+    await say(root, "do the work", "agent");
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    assert.equal(requests.length, 3);
+    // Once a person writes, the chat is theirs, whoever writes last.
+    script(fauxAssistantMessage("yes"));
+    await say(root, "may I?", "person");
+    script(
+      rewind("work-start"),
+      fauxAssistantMessage(SUMMARY),
+      fauxAssistantMessage("waiting for you"),
+    );
+    await until(() => requests.length >= 7);
+    assert.deepEqual(logs, []);
   });
 
   it("rewinds an idle chat once", async () => {

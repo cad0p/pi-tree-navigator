@@ -21,10 +21,15 @@ cp pc.json plugin.json *.module.css README.md CHANGELOG.md LICENSE "$stage/"
 cp plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx pane.tsx web.tsx worker.ts "$stage/"
 cp durable/*.ts "$stage/durable/"
 rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
+# Some packages inside are CommonJS and ask for node's modules with require().
+banner='import { createRequire } from "node:module"; const require = createRequire(import.meta.url);'
 for name in pi roam-accounts; do
   rm "$stage/durable/$name.ts"
   node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
-    '--external:../extensions/*' --log-level=warning --outfile="$stage/durable/$name.js"
+    '--external:../extensions/*' "--banner:js=$banner" \
+    --alias:@earendil-works/pi-ai/compat=./scripts/not-bundled.mjs \
+    --alias:undici=./scripts/not-bundled.mjs --alias:cross-spawn=./scripts/not-bundled.mjs \
+    --log-level=warning --outfile="$stage/durable/$name.js"
   sed -i "s#/$name\.ts\"#/$name.js\"#" "$stage/worker.ts" "$stage"/durable/*.ts
 done
 # The pi CLI's own entry, its pi bindings and its terminal rows stay out.

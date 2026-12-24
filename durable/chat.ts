@@ -169,6 +169,8 @@ export class Chat {
   #account: string | undefined;
   #signal: AbortSignal | undefined;
   #subagent = false;
+  /** A person has written in this chat, whoever wrote last. */
+  #personWrote = false;
   /** Messages the core sent during a turn, placed after it. */
   #steers: OutMessage[] = [];
   /** Calls the core blocked, with whether the run must end there. */
@@ -450,15 +452,23 @@ export class Chat {
     );
   }
 
-  #ctx(): ExtensionContext {
+  /**
+   * An app has no terminal to ask about: a subagent's chat has no screen, and
+   * the idle rewind (armed on `agent_settled`) needs a person who may come
+   * back, so a chat only agents wrote in has none either. An open page does
+   * not count.
+   */
+  #ctx(event?: string): ExtensionContext {
     const self = this;
+    const hasUI =
+      !this.#subagent && (event !== "agent_settled" || this.#personWrote);
     return {
       sessionManager: this.#mirror.sm,
       get model() {
         return self.#model;
       },
       cwd: this.#mirror.sm.getCwd(),
-      hasUI: !this.#subagent,
+      hasUI,
       ui: {
         notify: (text: string, level: "info" | "warning" | "error" = "info") =>
           self.#host.notify(self.id, text, level),
@@ -477,7 +487,7 @@ export class Chat {
   /** Send an event to every handler; the last answer that is one wins. */
   async #emit(type: string, event: Record<string, unknown>): Promise<Result> {
     await this.#askTrust();
-    const ctx = this.#ctx();
+    const ctx = this.#ctx(type);
     let result: Result;
     for (const handler of this.#handlers.get(type) ?? []) {
       const answer = (await handler({ type, ...event }, ctx)) as Result;
@@ -531,6 +541,8 @@ export class Chat {
     const { added, compacted } = this.#mirror.replay(
       await door.entries(this.#mirror.last),
     );
+    const fromPerson = added.some((entry) => this.#host.isPersonInput(entry));
+    if (fromPerson) this.#personWrote = true;
     if (!this.#started) {
       this.#started = true;
       this.#subagent = await this.#host.isSubagent(this.id);
@@ -539,7 +551,7 @@ export class Chat {
       return;
     }
     if (compacted) await this.#emit("session_compact", {});
-    if (added.some((entry) => this.#host.isPersonInput(entry))) {
+    if (fromPerson) {
       await this.#emit("input", { source: "interactive" });
     }
   }
