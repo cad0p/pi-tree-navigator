@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Build the archive that Pi Roam and bb load on a piercloud:
+# pi-tree-navigator-<version>-pc.tar.gz and its .sha256.
+#
+# Everything goes out as source but two files: durable/pi.ts and
+# durable/roam-accounts.ts are bundled with what they import, because neither
+# app has pi's packages. extensions/ stays outside the bundles: the core and
+# pi-kit.ts must exist once.
+#
+# Reproducible: sorted names, fixed owner, mode and mtime, gzip without a name.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=${1:-$root/dist-pc}
+version=${2:-$(node -p "require('$root/package.json').version")}
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || { echo "pack-pc: '$version' is not a version" >&2; exit 2; }
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/durable" "$stage/extensions/navigate-tree"
+cd "$root"
+cp pc.json plugin.json plugin.ts worker.ts web.tsx line.module.css README.md CHANGELOG.md LICENSE "$stage/"
+cp durable/*.ts "$stage/durable/"
+rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
+# Some packages inside are CommonJS and ask for node's modules with require().
+# A Pi Roam plugin may not read import.meta; nothing here loads a file by it.
+banner='import { createRequire } from "node:module"; const require = createRequire("file:///");'
+for name in pi roam-accounts; do
+  rm "$stage/durable/$name.ts"
+  node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
+    '--external:../extensions/*' "--banner:js=$banner" \
+    '--define:import.meta.url="file:///pi-tree-navigator/pi.js"' \
+    --alias:@earendil-works/pi-ai/compat=./scripts/not-bundled.mjs \
+    --alias:undici=./scripts/not-bundled.mjs --alias:cross-spawn=./scripts/not-bundled.mjs \
+    --log-level=warning --outfile="$stage/durable/$name.js"
+  sed -i "s#/$name\.ts\"#/$name.js\"#" "$stage/worker.ts" "$stage"/durable/*.ts
+done
+# The pi CLI's own entry, its pi bindings and its terminal rows stay out.
+for file in extensions/navigate-tree/*.ts; do
+  case "$(basename "$file")" in
+    *.test.ts | index.ts | pi-bind.ts | pi-session.ts | rows.ts | context-tokens.ts) ;;
+    *) cp "$file" "$stage/extensions/navigate-tree/" ;;
+  esac
+done
+node -e '
+const fs = require("fs");
+const [dir, version, root] = process.argv.slice(1);
+const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const write = (name, value) => fs.writeFileSync(dir + "/" + name, JSON.stringify(value, null, 2) + "\n");
+for (const name of ["pc.json", "plugin.json"]) write(name, { ...read(dir + "/" + name), version });
+const { name, description, license } = read(root + "/package.json");
+write("package.json", { name, version, type: "module", description, license, peerDependencies: { "@earendil-works/pi-roam": "^1.11.0" } });
+' "$stage" "$version" "$root"
+node scripts/check-archive-imports.mjs "$stage"
+mkdir -p "$out"
+name="pi-tree-navigator-$version-pc.tar.gz"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' --mode='u=rwX,go=rX' -C "$stage" -cf - . | gzip -9 -n > "$out/$name"
+(cd "$out" && sha256sum "$name" > "$name.sha256")
+echo "$out/$name"

@@ -1,0 +1,42 @@
+.line {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+
+.line > summary {
+	cursor: pointer;
+}
+
+[data-row-key]:has(.none) {
+	display: none;
+}
+
+.jump {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: var(--semantic-dimension-radius-small);
+	background: none;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+
+.jump:hover {
+	color: var(--semantic-color-text-primary);
+}
+
+/* The page's own font, as Pi Roam sets it for its answers. */
+.more {
+	--semantic-typography-prose-primary-font-family: var(
+		--semantic-typography-ui-primary-font-family
+	);
+	--semantic-typography-prose-secondary-font-family: var(
+		--semantic-typography-ui-secondary-font-family
+	);
+	white-space: normal;
+	padding-block: 6px;
+}

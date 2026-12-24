@@ -1,0 +1,653 @@
+/**
+ * A pi session beside a pi-durable conversation, in memory only.
+ *
+ * The core (extensions/navigate-tree/core.ts) works on pi's SessionManager: a
+ * tree with labels, branch summaries and context edits. pi-durable keeps a flat
+ * list of entries with a head marker and edits. This file replays the list into
+ * a real SessionManager and writes what the core adds back as entries of the
+ * conversation, so the conversation stays the only stored copy: drop the mirror
+ * and the next replay gives the same tree.
+ *
+ * Entry ids: "d<n>" is Durable entry n ("d<n>.<i>" when it holds several
+ * messages). What the core wrote keeps pi's own id inside data.pi.
+ */
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import type {
+  SessionEntry,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import {
+  LABEL_PREFIX,
+  TOOL_NAME,
+} from "../extensions/navigate-tree/helpers.ts";
+import { type LineSource, lineOf, rewindLine } from "./lines.ts";
+
+/** The kinds this extension writes. */
+export const KINDS = {
+  /** A label on an entry: an anchor. */
+  label: "tree.label",
+  /** A note only the extension reads (pi's custom entry). */
+  note: "tree.note",
+  /** A message the model reads (pi's custom message). */
+  message: "tree.message",
+  /** Edits of earlier entries. */
+  edit: "tree.edit",
+  /** Moves the context's start back, when a compaction came after the anchor. */
+  start: "tree.start",
+  /** The summary of a rewind; its edits leave the collapsed entries out. */
+  rewind: "tree.rewind",
+  /** A person's message that arrived during a rewind, repeated after it. */
+  again: "tree.again",
+  /** A line for the person only: what pi's terminal shows as a notice. */
+  notice: "tree.notice",
+} as const;
+
+/** The hidden call that keeps a run open for the core (see chat.ts). */
+export const TURN_CALL_PREFIX = "tree-turn-";
+
+export interface NativeEdit {
+  readonly target: number;
+  readonly action: "omit" | "replace";
+  readonly messages?: readonly Message[];
+}
+
+/** pi-durable's EntryRecord, as far as it is read here. */
+export interface NativeEntry {
+  readonly id: number;
+  readonly kind: string;
+  readonly model?: readonly Message[];
+  readonly data?: unknown;
+  readonly head?: number;
+  readonly edits?: readonly NativeEdit[];
+}
+
+/** pi-durable's EntryDraft. */
+export interface NativeDraft {
+  readonly kind: string;
+  readonly model?: readonly Message[];
+  readonly data?: unknown;
+  readonly head?: number | "self";
+  readonly edits?: readonly NativeEdit[];
+}
+
+/** One commit of the conversation: `append` places a draft and gives its id. */
+export type MirrorCommit = (
+  change: (append: (draft: NativeDraft) => Promise<number>) => Promise<void>,
+) => Promise<unknown>;
+
+/** pi's functions the mirror needs. */
+export interface MirrorKit {
+  createSession(cwd: string, id: string): SessionManager;
+  convertToLlm(messages: never[]): Message[];
+  sessionEntryToContextMessages(entry: SessionEntry): unknown[];
+}
+
+type PiEntry = SessionEntry & Record<string, unknown>;
+type RawManager = { _appendEntry(entry: PiEntry): void };
+
+const OWN = new Set<string>(Object.values(KINDS));
+const EPOCH = new Date(0).toISOString();
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** A JSON copy: Durable refuses undefined members, and freezes what it stores. */
+function json<T>(value: T): T {
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
+}
+
+/** An entry's data: pi's entry without what `model` already holds, and its line. */
+export function dataOf(
+  entry: LineSource & Record<string, unknown>,
+  ...inModel: string[]
+): unknown {
+  const pi = Object.fromEntries(
+    Object.entries(entry).filter(([key]) => !inModel.includes(key)),
+  );
+  return json({ pi, line: lineOf(entry) });
+}
+
+/**
+ * Turn a reply into a tool round of one hidden call. The call carries the
+ * reply's stop reason and content, so a chat does not show a summary twice.
+ */
+export function hideReply(message: AssistantMessage): void {
+  const id = `${TURN_CALL_PREFIX}${message.stopReason}-${crypto.randomUUID().slice(0, 8)}`;
+  const content = message.content.filter((part) => part.type !== "toolCall");
+  message.content = [
+    {
+      type: "toolCall",
+      id,
+      name: TOOL_NAME,
+      arguments: { action: "list", content: json(content) as never },
+    },
+  ];
+  message.stopReason = "toolUse";
+}
+
+/** The reply behind a hidden call; any other message as it is. */
+export function realMessage(message: Message): Message {
+  if (message.role !== "assistant") return message;
+  const call = message.content.find(
+    (part) => part.type === "toolCall" && part.id.startsWith(TURN_CALL_PREFIX),
+  );
+  if (call?.type !== "toolCall") return message;
+  const stopReason = call.id.slice(TURN_CALL_PREFIX.length).split("-")[0];
+  return {
+    ...message,
+    content: call.arguments.content as unknown as AssistantMessage["content"],
+    stopReason: stopReason as AssistantMessage["stopReason"],
+  };
+}
+
+/** Text of a stored message's content. */
+function contentOf(message: Message | undefined): unknown {
+  return message?.content ?? "";
+}
+
+export class Mirror {
+  readonly sm: SessionManager;
+  readonly #kit: MirrorKit;
+  /** The newest Durable entry read or written. */
+  #last = 0;
+  readonly #ownWrites = new Set<number>();
+  /** Durable entry behind a pi entry, and the pi entries of a Durable one. */
+  readonly #nativeOf = new Map<string, number>();
+  readonly #partsOf = new Map<number, string[]>();
+  /** Every Durable entry with a model, for the edits of a rewind. */
+  readonly #withModel: { id: number; head: boolean }[] = [];
+  readonly #omitted = new Set<number>();
+  readonly #heads: { id: number; head: number }[] = [];
+  /** The model messages of another writer's compaction, by its pi entry id. */
+  readonly #foreign = new Map<string, readonly Message[]>();
+  #out: PiEntry[] = [];
+  #replaying = false;
+  #touched = false;
+
+  constructor(kit: MirrorKit, cwd: string, id: string) {
+    this.#kit = kit;
+    this.sm = kit.createSession(cwd, id);
+    const raw = this.sm as unknown as RawManager;
+    const append = raw._appendEntry;
+    raw._appendEntry = (entry) => {
+      append.call(this.sm, entry);
+      if (!this.#replaying) {
+        this.#out.push(entry);
+        this.#mark(entry.type);
+      }
+    };
+  }
+
+  /** The newest Durable entry the mirror holds. */
+  get last(): number {
+    return this.#last;
+  }
+
+  /** Whether the core has changed what the model reads: then its context goes out. */
+  get touched(): boolean {
+    return this.#touched;
+  }
+
+  get dirty(): boolean {
+    return this.#out.length > 0;
+  }
+
+  foreignMessages(piId: string): readonly Message[] | undefined {
+    return this.#foreign.get(piId);
+  }
+
+  #mark(type: string): void {
+    if (
+      type === "custom_message" ||
+      type === "context_edit" ||
+      type === "branch_summary" ||
+      type === "message"
+    ) {
+      this.#touched = true;
+    }
+  }
+
+  /**
+   * Add the entries that are new since the last call, oldest first. Returns the
+   * ones another writer made; `compacted` says one of them started a new context.
+   */
+  replay(entries: readonly NativeEntry[]): {
+    added: NativeEntry[];
+    compacted: boolean;
+  } {
+    const added: NativeEntry[] = [];
+    let compacted = false;
+    this.#replaying = true;
+    try {
+      for (const entry of entries) {
+        if (entry.id <= this.#last) continue;
+        this.#last = entry.id;
+        if (this.#ownWrites.has(entry.id)) continue;
+        if (OWN.has(entry.kind)) this.#replayOwn(entry);
+        else {
+          added.push(entry);
+          if (this.#replayForeign(entry)) compacted = true;
+        }
+        this.#noteNative(entry);
+      }
+    } finally {
+      this.#replaying = false;
+    }
+    return { added, compacted };
+  }
+
+  #noteNative(entry: {
+    id: number;
+    model?: readonly Message[];
+    head?: number;
+    edits?: readonly NativeEdit[];
+  }): void {
+    if (entry.model && entry.model.length > 0) {
+      this.#withModel.push({ id: entry.id, head: entry.head !== undefined });
+    }
+    if (entry.head !== undefined) {
+      this.#heads.push({ id: entry.id, head: entry.head });
+    }
+    for (const edit of entry.edits ?? []) {
+      if (edit.action === "omit") this.#omitted.add(edit.target);
+      else this.#omitted.delete(edit.target);
+    }
+  }
+
+  #bind(piId: string, native: number): void {
+    this.#nativeOf.set(piId, native);
+    const parts = this.#partsOf.get(native);
+    if (parts) parts.push(piId);
+    else this.#partsOf.set(native, [piId]);
+  }
+
+  #inject(entry: Record<string, unknown> & { type: string; id: string }): void {
+    const full = {
+      parentId: this.sm.getLeafId(),
+      timestamp: EPOCH,
+      ...entry,
+    } as unknown as PiEntry;
+    (this.sm as unknown as RawManager)._appendEntry(full);
+  }
+
+  /** Through pi, which indexes labels there. Nothing addresses a label's own id. */
+  #label(targetId: string, label: string | undefined): void {
+    if (this.sm.getEntry(targetId)) this.sm.appendLabelChange(targetId, label);
+  }
+
+  #timestamp(messages: readonly Message[] | undefined): string {
+    const at = messages?.[0]?.timestamp;
+    return typeof at === "number" ? new Date(at).toISOString() : EPOCH;
+  }
+
+  /** Another writer's entry. True when it starts a new context. */
+  #replayForeign(entry: NativeEntry): boolean {
+    let compacted = false;
+    if (entry.head !== undefined) {
+      const id = "d" + entry.id;
+      const kept = this.sm
+        .getBranch()
+        .find((e) => (this.#nativeOf.get(e.id) ?? -1) >= (entry.head ?? 0));
+      this.#foreign.set(id, entry.model ?? []);
+      this.#inject({
+        type: "compaction",
+        id,
+        timestamp: this.#timestamp(entry.model),
+        summary: textOf(entry.model),
+        // Its own id keeps nothing before it.
+        firstKeptEntryId: entry.head === entry.id ? id : (kept?.id ?? id),
+        tokensBefore: 0,
+      });
+      this.#bind(id, entry.id);
+      compacted = true;
+    } else {
+      const messages = (entry.model ?? []).filter(
+        (message) =>
+          !(
+            message.role === "toolResult" &&
+            message.toolCallId.startsWith(TURN_CALL_PREFIX)
+          ),
+      );
+      messages.forEach((message, i) => {
+        const id =
+          messages.length === 1 ? "d" + entry.id : "d" + entry.id + "." + i;
+        this.#inject({
+          type: "message",
+          id,
+          timestamp: this.#timestamp([message]),
+          message: realMessage(message),
+        });
+        this.#bind(id, entry.id);
+      });
+    }
+    this.#replayEdits(entry);
+    // Anchors of the plugin this one replaced.
+    if (entry.kind === "pc.anchor") {
+      const data = record(entry.data);
+      const target = this.#partsOf.get(Number(data?.entry))?.at(-1);
+      if (target && typeof data?.name === "string") {
+        this.#label(target, "anchor:" + data.name);
+      }
+    }
+    return compacted;
+  }
+
+  #replayEdits(entry: NativeEntry): void {
+    let n = 0;
+    for (const edit of entry.edits ?? []) {
+      const parts = this.#partsOf.get(edit.target) ?? [];
+      parts.forEach((targetId, i) => {
+        const message = edit.messages?.[i];
+        this.#inject({
+          type: "context_edit",
+          id: "d" + entry.id + ".e" + n++,
+          targetId,
+          replacement:
+            edit.action === "omit" || message === undefined
+              ? null
+              : { content: message.content },
+        });
+      });
+    }
+  }
+
+  #replayOwn(entry: NativeEntry): void {
+    const pi = record(record(entry.data)?.pi);
+    const id = typeof pi?.id === "string" ? pi.id : "d" + entry.id;
+    switch (entry.kind) {
+      case KINDS.label:
+        if (typeof pi?.targetId === "string") {
+          this.#label(
+            pi.targetId,
+            typeof pi.label === "string" ? pi.label : undefined,
+          );
+        }
+        return;
+      case KINDS.start:
+        this.#foreign.set("d" + entry.id, entry.model ?? []);
+        return;
+      case KINDS.message:
+        this.#touched = true;
+        this.#inject({
+          ...pi,
+          type: "custom_message",
+          id,
+          parentId: this.sm.getLeafId(),
+          timestamp: pi?.timestamp ?? this.#timestamp(entry.model),
+          content: contentOf(entry.model?.[0]),
+        });
+        this.#bind(id, entry.id);
+        return;
+      case KINDS.again:
+        this.#touched = true;
+        this.#inject({
+          type: "message",
+          id,
+          timestamp: this.#timestamp(entry.model),
+          message: entry.model?.[0],
+        });
+        this.#bind(id, entry.id);
+        return;
+      default: {
+        if (!pi) return;
+        if (entry.kind !== KINDS.note) this.#touched = true;
+        this.#inject({
+          ...pi,
+          type: String(pi.type),
+          id,
+          // Only a rewind moves back to an earlier entry.
+          parentId:
+            entry.kind === KINDS.rewind ? pi.parentId : this.sm.getLeafId(),
+        });
+        if (entry.kind === KINDS.rewind) this.#bind(id, entry.id);
+      }
+    }
+  }
+
+  /**
+   * Write what the core added since the last save, in one commit and in order.
+   * After a failed commit the entries wait for the next save.
+   */
+  async save(commit: MirrorCommit): Promise<void> {
+    if (this.#out.length === 0) return;
+    const batch = this.#out;
+    this.#out = [];
+    const placed: { entry: PiEntry; id: number; draft: NativeDraft }[] = [];
+    try {
+      await commit(async (append) => {
+        placed.length = 0;
+        // Ids given inside this commit: a later draft may target an earlier one.
+        const ids = new Map<string, number>();
+        const omitted = new Set(this.#omitted);
+        for (const entry of batch) {
+          for (const draft of this.#drafts(entry, batch, ids, omitted)) {
+            const id = await append(draft);
+            ids.set(entry.id, id);
+            placed.push({ entry, id, draft });
+          }
+        }
+      });
+    } catch (error) {
+      this.#out = [...batch, ...this.#out];
+      throw error;
+    }
+    for (const { entry, id, draft } of placed) {
+      this.#ownWrites.add(id);
+      if (draft.kind === KINDS.start) {
+        this.#foreign.set("d" + id, draft.model ?? []);
+      } else if (draft.model?.length) {
+        this.#bind(entry.id, id);
+      }
+      this.#noteNative({
+        id,
+        model: draft.model,
+        head: draft.head === "self" ? id : draft.head,
+        edits: draft.edits,
+      });
+    }
+  }
+
+  #drafts(
+    entry: PiEntry,
+    batch: readonly PiEntry[],
+    ids: ReadonlyMap<string, number>,
+    omitted: Set<number>,
+  ): NativeDraft[] {
+    const nativeOf = (piId: string) =>
+      ids.get(piId) ?? this.#nativeOf.get(piId);
+    switch (entry.type) {
+      case "label":
+        return [{ kind: KINDS.label, data: json({ pi: entry }) }];
+      case "custom_message": {
+        return [
+          {
+            kind: KINDS.message,
+            model: this.#render(entry),
+            data: dataOf(entry, "content"),
+          },
+        ];
+      }
+      case "message": {
+        return [
+          {
+            kind: KINDS.again,
+            model: this.#render(entry),
+            data: dataOf(entry, "message"),
+          },
+        ];
+      }
+      case "context_edit": {
+        const target = nativeOf(entry.targetId);
+        const edits =
+          target === undefined
+            ? undefined
+            : [this.#editOf(target, entry, batch, omitted)];
+        // Pi Roam copies an entry with edits as {...entry, model}, and its page
+        // stops updating on a missing one.
+        return [
+          { kind: KINDS.edit, model: [], edits, data: json({ pi: entry }) },
+        ];
+      }
+      case "branch_summary":
+        return this.#rewindDrafts(entry, batch, ids, omitted);
+      default:
+        return [{ kind: KINDS.note, data: dataOf(entry) }];
+    }
+  }
+
+  /** What the model reads of one entry. */
+  #render(entry: SessionEntry): Message[] {
+    return json(
+      this.#kit.convertToLlm(
+        this.#kit.sessionEntryToContextMessages(entry) as never[],
+      ),
+    );
+  }
+
+  /** The state of a Durable entry after the edits up to and including `upTo`. */
+  #editOf(
+    target: number,
+    upTo: PiEntry,
+    batch: readonly PiEntry[],
+    omitted: Set<number>,
+  ): NativeEdit {
+    const latest = new Map<string, { content: unknown } | null>();
+    const until = batch.indexOf(upTo);
+    const later = new Set(batch.slice(until + 1).map((e) => e.id));
+    for (const e of this.sm.getBranch(upTo.id)) {
+      if (e.type === "context_edit" && !later.has(e.id)) {
+        latest.set(e.targetId, e.replacement);
+      }
+    }
+    const parts = this.#partsOf.get(target) ?? [
+      (upTo as { targetId?: string }).targetId ?? "",
+    ];
+    const messages = parts.flatMap((piId) => {
+      const replacement = latest.get(piId);
+      if (replacement === null) return [];
+      const source = this.sm.getEntry(piId);
+      if (!source) return [];
+      return this.#render(source).map((message) =>
+        replacement === undefined
+          ? message
+          : ({
+              ...message,
+              content:
+                message.role !== "user" &&
+                typeof replacement.content === "string"
+                  ? [{ type: "text", text: replacement.content }]
+                  : replacement.content,
+            } as Message),
+      );
+    });
+    if (messages.length === 0) {
+      omitted.add(target);
+      return { target, action: "omit" };
+    }
+    omitted.delete(target);
+    return { target, action: "replace", messages: json(messages) };
+  }
+
+  /**
+   * A rewind: the summary, and every entry after the branch point left out. A
+   * head marker written after the branch point would keep the entries before it
+   * out of the context, so the head goes back first.
+   */
+  #rewindDrafts(
+    entry: PiEntry,
+    batch: readonly PiEntry[],
+    ids: ReadonlyMap<string, number>,
+    omitted: Set<number>,
+  ): NativeDraft[] {
+    const drafts: NativeDraft[] = [];
+    const path = new Set<number>();
+    let branchPoint = 0;
+    let anchor: string | undefined;
+    // Without a parent the summary starts the chat; pi reads no id as the leaf.
+    const kept = entry.parentId ? this.sm.getBranch(entry.parentId) : [];
+    for (const e of kept) {
+      const label = this.sm.getLabel(e.id);
+      if (label?.startsWith(LABEL_PREFIX)) {
+        anchor = label.slice(LABEL_PREFIX.length);
+      }
+      const id = ids.get(e.id) ?? this.#nativeOf.get(e.id);
+      if (id === undefined) continue;
+      path.add(id);
+      branchPoint = Math.max(branchPoint, id);
+    }
+    // The start in force when the branch point was written: every move back
+    // writes a new one, so the last one before it is that one.
+    drafts.push(
+      ...this.#startDraft(
+        this.#heads.findLast((h) => h.id <= branchPoint),
+        branchPoint,
+      ),
+    );
+    const edits: NativeEdit[] = [];
+    const written = [...ids.values()].map((id) => ({ id, head: false }));
+    for (const { id, head } of [...this.#withModel, ...written]) {
+      if (id <= branchPoint || path.has(id) || head || omitted.has(id)) {
+        continue;
+      }
+      omitted.add(id);
+      edits.push({ target: id, action: "omit" });
+    }
+    drafts.push({
+      kind: KINDS.rewind,
+      model: this.#render(entry),
+      ...(edits.length > 0 ? { edits } : {}),
+      data: json({
+        pi: entry,
+        line: rewindLine(
+          anchor,
+          edits.length,
+          (entry as { summary?: string }).summary ?? "",
+          batch.find(
+            (e) =>
+              e.type === "custom_message" &&
+              record(e.details)?.summaryId === entry.id,
+          ),
+        ),
+      }),
+    });
+    return drafts;
+  }
+
+  /**
+   * The context's start as the head `inForce` set it, or the chat's own start
+   * without one. Nothing to write when no later head has moved it.
+   */
+  #startDraft(
+    inForce: { id: number; head: number } | undefined,
+    fallback: number,
+  ): NativeDraft[] {
+    if (!this.#heads.some((h) => h.id > (inForce?.id ?? 0))) return [];
+    return [
+      {
+        kind: KINDS.start,
+        head: inForce?.head ?? this.#withModel[0]?.id ?? fallback,
+        ...(inForce ? { model: this.#headModel(inForce.id) } : {}),
+      },
+    ];
+  }
+
+  #headModel(native: number): readonly Message[] | undefined {
+    const model = this.#foreign.get("d" + native);
+    return model && model.length > 0 ? model : undefined;
+  }
+}
+
+function textOf(messages: readonly Message[] | undefined): string {
+  return (messages ?? [])
+    .map((message) =>
+      typeof message.content === "string"
+        ? message.content
+        : message.content
+            .map((part) => (part.type === "text" ? part.text : ""))
+            .join("\n"),
+    )
+    .join("\n");
+}

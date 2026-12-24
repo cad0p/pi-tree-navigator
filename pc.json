@@ -1,0 +1,17 @@
+{
+  "name": "navigatetree",
+  "version": "0.3.0",
+  "label": "pc",
+  "durable": "durable/index.ts",
+  "tools": [
+    "navigate_tree"
+  ],
+  "ops": [],
+  "provides": [],
+  "authority": {
+    "network": "none",
+    "filesystem": "read",
+    "secrets": "none"
+  },
+  "disclosure": "Gives the agent the navigate_tree tool: it marks points in a chat and collapses the work since one into a summary the model writes. Near the model's limit it says so to the agent, at the limit it starts a rewind itself, and it starts one before the prompt cache of an idle chat expires, when that is cheaper. It reads tree-navigator.json, background-work.json and settings.json in the person's pi folder, and the chat's own entries. It writes entries to the chat and removes none. It sends nothing itself and holds no key."
+}
