@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type {
+  CacheWarmingMode,
   ContextEditEntryDraft,
   ExtensionAPI,
   ExtensionContext,
@@ -4819,6 +4820,38 @@ export function createNavigateTreeCore(
     }
   }
 
+  /**
+   * The `cacheWarming` mode pi runs with (#179), asked of pi's own settings
+   * manager: the live session's when it can be reached, else the one this
+   * session's files produce (as `piCompaction` does). Its
+   * `getCacheWarmingMode()` validates the configured value against pi's own
+   * list, falls back to pi's own default — "streaming" before pi 1.5.1,
+   * "idle" since — and reads the global layer only, which is where pi reads
+   * this key and where `getSettings()` cannot tell it from the project layer.
+   *
+   * `undefined` when neither manager is reachable (a pi before cache warming
+   * has no such setting): nothing is known, so nothing is said.
+   */
+  function piCacheWarmingMode(
+    sm: SessionManager,
+  ): CacheWarmingMode | undefined {
+    try {
+      let manager = sessionHost.liveSettings(sm);
+      if (!manager) {
+        if (!piSettingsSource) return undefined;
+        manager = createPiSettings(
+          piSettingsSource.cwd,
+          piSettingsSource.agentDir,
+          { projectTrusted: piSettingsSource.projectTrusted },
+        );
+      }
+      return manager.getCacheWarmingMode();
+    } catch {
+      // A pi that cannot answer: its settings are unreadable or rejected.
+      return undefined;
+    }
+  }
+
   /** pi's cache-miss notices: `notices.cacheMisses`, or the older flag. Default off. */
   function cacheMissNoticesOn(): boolean {
     const settings = readPiSettings();
@@ -4983,15 +5016,11 @@ export function createNavigateTreeCore(
         return;
       }
       if (hasUI && !state.warned) {
-        const settings = readPiSettings();
-        const warning = settings
-          ? buildIdleRewindWarning(
-              minutes,
-              typeof settings.cacheWarming === "string"
-                ? settings.cacheWarming
-                : "streaming",
-            )
-          : undefined;
+        const cacheWarming = piCacheWarmingMode(sm);
+        const warning =
+          cacheWarming === undefined
+            ? undefined
+            : buildIdleRewindWarning(minutes, cacheWarming);
         if (warning) {
           state.warned = true;
           try {

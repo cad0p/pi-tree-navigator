@@ -17,7 +17,9 @@ export interface SessionHost {
   /** The settings the session decides from, when it can be reached. */
   liveSettings(
     sm: SessionManager,
-  ): Pick<Pi.SettingsManager, "getCompactionSettings"> | undefined;
+  ):
+    | Pick<Pi.SettingsManager, "getCacheWarmingMode" | "getCompactionSettings">
+    | undefined;
   /** Whether the running session of `sm` can be reached. */
   ownsSession(sm: SessionManager): boolean;
   /** Reload the running session's messages after a branch; false when it cannot. */
@@ -43,7 +45,10 @@ export interface PiKit {
     ...args: Parameters<typeof Pi.SettingsManager.create>
   ) => Pick<
     Pi.SettingsManager,
-    "getCompactionSettings" | "getCompactionReserveTokens" | "getSettings"
+    | "getCacheWarmingMode"
+    | "getCompactionSettings"
+    | "getCompactionReserveTokens"
+    | "getSettings"
   >;
   estimateTokens: typeof Pi.estimateTokens;
   getAgentDir: typeof Pi.getAgentDir;
