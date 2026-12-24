@@ -3,7 +3,10 @@
  * bundles this one file with what it imports; every other file of the archive
  * goes out as it is. The deep paths keep pi's TUI and SDKs out of the bundle.
  */
-import { readBackgroundWorkPolicy } from "@cad0p/pi-background-work/policy";
+import {
+  promptCacheLifetime,
+  readBackgroundWorkPolicy,
+} from "@cad0p/pi-background-work/policy";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type {
   ContextUsage,
@@ -111,6 +114,7 @@ export function bindCore(options: {
     sessionEntryToContextMessages,
     orderToolResults: (messages) => orderToolResults(messages),
     contextUsage,
+    promptCacheLifetime,
     readBackgroundWorkPolicy: (policy) =>
       readBackgroundWorkPolicy({ ...policy, agentDir: options.agentDir }),
   };

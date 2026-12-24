@@ -9,6 +9,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
   Agent,
+  AnyTask,
   ConversationId,
   EntryDraft,
   EntryId,
@@ -107,9 +108,13 @@ export function writerOf(tx: Tx): EntryWriter {
   };
 }
 
+/** The stored half of a chat's idle timer; the task is in extension.ts. */
+export const IDLE_WAKE_KIND = "tree.idle-wake";
+
 export function createTreeHost(
   app: HarnessHost,
   models: () => Models | undefined,
+  idleWake: AnyTask,
 ): TreeHost {
   const { context } = app;
   return {
@@ -145,6 +150,27 @@ export function createTreeHost(
             )
           );
         },
+        async wakeAt(due) {
+          const { tasks } = await harness.inspect(context);
+          // One per chat: a live one asks the chat again when it wakes.
+          const live = tasks.some(
+            ({ record }) =>
+              record.conversationId === chat.id &&
+              record.kind === IDLE_WAKE_KIND,
+          );
+          if (live) return;
+          await chat.commit(async (tx) => {
+            await tx.createTask(
+              idleWake,
+              { due },
+              {
+                ownership: { kind: "conversation" },
+                conversationId: chat.id,
+                background: true,
+              },
+            );
+          }, context);
+        },
         async model() {
           const known = models();
           return known && modelOf(app, known, await chat.agent(context));
@@ -159,7 +185,9 @@ export function createTreeHost(
       };
       return tasks.filter(
         ({ record }) =>
-          record.background && (record.conversationId as unknown) === id,
+          record.background &&
+          record.kind !== IDLE_WAKE_KIND &&
+          (record.conversationId as unknown) === id,
       ).length;
     },
 

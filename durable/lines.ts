@@ -36,6 +36,21 @@ export interface LineSource {
   readonly summary?: unknown;
 }
 
+/** The mark where the chat went back to an anchor. */
+export function rewindLine(
+  anchor: string | undefined,
+  messages: number,
+  summary: string,
+): Line {
+  const where = anchor ? `"${anchor}"` : "an earlier point";
+  const count = `${messages} ${messages === 1 ? "message" : "messages"} summarized`;
+  return {
+    text: `Jumped back to ${where} · ${count}`,
+    level: "info",
+    more: summary,
+  };
+}
+
 function firstLine(text: string, level: LineLevel): Line | undefined {
   const full = text.trim();
   if (full === "") return undefined;
@@ -47,11 +62,6 @@ function firstLine(text: string, level: LineLevel): Line | undefined {
 
 /** The line of an entry, or undefined when a person has nothing to read in it. */
 export function lineOf(entry: LineSource): Line | undefined {
-  if (entry.type === "branch_summary") {
-    return typeof entry.summary === "string"
-      ? { text: "Branch summary", level: "info", more: entry.summary }
-      : undefined;
-  }
   if (entry.type === "custom_message") {
     if (entry.display !== true) return undefined;
     const text = extractTextContent(entry.content);

@@ -10,6 +10,21 @@
 	cursor: pointer;
 }
 
+.jump {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: var(--semantic-dimension-radius-small);
+	background: none;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+
+.jump:hover {
+	color: var(--semantic-color-text-primary);
+}
+
 .more {
 	white-space: normal;
 	padding-block: 6px;

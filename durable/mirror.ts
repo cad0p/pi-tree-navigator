@@ -16,8 +16,11 @@ import type {
   SessionEntry,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { TOOL_NAME } from "../extensions/navigate-tree/helpers.ts";
-import { type LineSource, lineOf } from "./lines.ts";
+import {
+  LABEL_PREFIX,
+  TOOL_NAME,
+} from "../extensions/navigate-tree/helpers.ts";
+import { type LineSource, lineOf, rewindLine } from "./lines.ts";
 
 /** The kinds this extension writes. */
 export const KINDS = {
@@ -557,7 +560,12 @@ export class Mirror {
     const drafts: NativeDraft[] = [];
     const path = new Set<number>();
     let branchPoint = 0;
+    let anchor: string | undefined;
     for (const e of this.sm.getBranch(entry.parentId ?? undefined)) {
+      const label = this.sm.getLabel(e.id);
+      if (label?.startsWith(LABEL_PREFIX)) {
+        anchor = label.slice(LABEL_PREFIX.length);
+      }
       const id = ids.get(e.id) ?? this.#nativeOf.get(e.id);
       if (id === undefined) continue;
       path.add(id);
@@ -584,7 +592,14 @@ export class Mirror {
       kind: KINDS.rewind,
       model: this.#render(entry),
       ...(edits.length > 0 ? { edits } : {}),
-      data: dataOf(entry),
+      data: json({
+        pi: entry,
+        line: rewindLine(
+          anchor,
+          edits.length,
+          (entry as { summary?: string }).summary ?? "",
+        ),
+      }),
     });
     return drafts;
   }

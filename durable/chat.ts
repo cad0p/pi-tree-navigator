@@ -24,6 +24,11 @@ import {
   createNavigateTreeCore,
   type NavigateTreeCore,
 } from "../extensions/navigate-tree/core.ts";
+import {
+  formatIdleMinutes,
+  IDLE_REWIND_CUSTOM_TYPE,
+  IDLE_REWIND_NOTE_TYPE,
+} from "../extensions/navigate-tree/idle-rewind.ts";
 import type { ChatDoor, ChatModel, EntryWriter, TreeHost } from "./host.ts";
 import {
   dataOf,
@@ -41,6 +46,8 @@ export interface ChatKit extends MirrorKit {
   orderToolResults(messages: Message[]): Message[];
   contextUsage(sm: SessionManager, model: Model<Api>): ContextUsage | undefined;
   readBackgroundWorkPolicy: BackgroundWorkApi["readBackgroundWorkPolicy"];
+  /** Minutes the provider keeps the model's prompt cache; undefined: unknown. */
+  promptCacheLifetime(model: Model<Api>): number | undefined;
 }
 
 /** Reads and one commit of the task a hook or a tool runs in. */
@@ -82,6 +89,9 @@ interface OutMessage {
 }
 
 const EXCLUDED = new Set(["aborted", "error", "deferred"]);
+/** An idle rewind this much too late finds the prompt cache gone. */
+const LATE_MS = 60_000;
+const MINUTE_MS = 60_000;
 const ALIAS_MAP_EVENT = "pi-fallback-provider:aliases";
 const ALIAS_MAP_REQUEST_EVENT = "pi-fallback-provider:aliases:request";
 
@@ -117,6 +127,14 @@ export class Chat {
   /** What the idle check may read without waiting. */
   #idle = { pending: 0, busy: false };
   #timers = 0;
+  /** When the idle rewind is due, while its timer runs in this process. */
+  #idleDue: number | undefined;
+  /** A run ended in this process, so the core has armed what there is to arm. */
+  #settledHere = false;
+  /** The idle rewind a restart interrupted: due now, or skipped with `cold`. */
+  #resumed: { readonly cold: string | undefined } | undefined;
+  /** The core sets its second, short timer while its first one fires. */
+  #confirming = false;
   #tail: Promise<unknown> = Promise.resolve();
   lastUsed = Date.now();
 
@@ -199,6 +217,7 @@ export class Chat {
         sm().appendLabelChange(id, label);
       },
       appendEntry: (customType: string, data: unknown) => {
+        if (this.#resumed?.cold && customType === IDLE_REWIND_NOTE_TYPE) return;
         sm().appendCustomEntry(customType, data);
       },
       getSettings: () => this.#host.settings(),
@@ -206,7 +225,10 @@ export class Chat {
         message: OutMessage,
         options?: { triggerTurn?: boolean },
       ) => {
-        if (this.#running) this.#steers.push(message);
+        const cold = this.#resumed?.cold;
+        if (cold && message.customType === IDLE_REWIND_CUSTOM_TYPE) {
+          this.#host.notify(this.id, cold, "info");
+        } else if (this.#running) this.#steers.push(message);
         else if (options?.triggerTurn) void this.#submit(message);
         else this.#append(message);
       },
@@ -268,10 +290,15 @@ export class Chat {
   #setTimer(fn: () => void, ms: number): { clear(): void } {
     let live = true;
     this.#timers++;
+    const first = !this.#confirming;
+    if (first) this.#idleDue = Date.now() + ms;
     const done = () => {
       if (live) this.#timers--;
+      if (live && first) this.#idleDue = undefined;
       live = false;
     };
+    if (first && this.#resumed) ms = 0;
+    else if (first) void this.#store(Date.now() + ms);
     const handle = setTimeout(async () => {
       try {
         await this.#locked(async () => {
@@ -290,7 +317,12 @@ export class Chat {
       }
       if (!live) return;
       done();
-      fn();
+      this.#confirming = true;
+      try {
+        fn();
+      } finally {
+        this.#confirming = false;
+      }
       // The note about the idle rewind is written outside a run.
       await this.#safely("saving", () => this.#saveOutside());
     }, ms);
@@ -301,6 +333,53 @@ export class Chat {
         done();
       },
     };
+  }
+
+  /** Keep the idle timer over a restart. */
+  #store(due: number): Promise<void> {
+    return this.#safely("storing the idle timer", async () => {
+      await (await this.#host.chat(this.id))?.wakeAt(due);
+    }) as Promise<void>;
+  }
+
+  /**
+   * The stored idle timer woke: the time to sleep until, or undefined when it
+   * is done. The timer of this process does the work itself. After a restart
+   * there is none, and the core checks and rewinds from here.
+   */
+  wake(): Promise<number | undefined> {
+    return this.#safely("waking the idle timer", async () => {
+      const now = Date.now();
+      const door = await this.#host.chat(this.id);
+      // The harness is still opening.
+      if (!door) return now + 1_000;
+      if (this.#settledHere) {
+        const due = this.#idleDue ?? 0;
+        return due > now ? due : undefined;
+      }
+      if (this.#running || (await door.busy())) return undefined;
+      await this.#sync(door);
+      const reply = this.#lastReply()?.entry.message;
+      const model = this.#model;
+      if (!reply || !model) return undefined;
+      const { maxBackgroundWait: wait } = this.#kit.readBackgroundWorkPolicy({
+        cwd: this.#mirror.sm.getCwd(),
+        model,
+      }).policy;
+      const due = reply.timestamp + wait * MINUTE_MS;
+      if (due > now) return due;
+      // The refreshes that kept the cache ended with the old process.
+      const lifetime = this.#kit.promptCacheLifetime(model) ?? wait;
+      const cold =
+        now - due > LATE_MS || now - reply.timestamp > lifetime * MINUTE_MS + LATE_MS;
+      this.#resumed = {
+        cold: cold
+          ? `navigate_tree: no rewind after ${formatIdleMinutes(wait)} idle: a restart stopped the prompt cache's refreshes, so it has expired`
+          : undefined,
+      };
+      await this.#emit("agent_settled", { aborted: false });
+      return undefined;
+    });
   }
 
   #ctx(): ExtensionContext {
@@ -467,6 +546,7 @@ export class Chat {
     return this.#safely("preparing a request", async () => {
       this.#signal = door.signal;
       await this.#sync(door);
+      this.#resumed = undefined;
       if (!this.#running) {
         this.#running = true;
         this.#turnIndex = 0;
@@ -709,6 +789,8 @@ export class Chat {
         await door.submit({ type: "continue" });
         return;
       }
+      this.#resumed = undefined;
+      this.#settledHere = true;
       await this.#emit("agent_settled", { aborted });
       await this.#save(door);
     }) as Promise<void>;

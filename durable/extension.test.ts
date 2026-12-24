@@ -251,6 +251,46 @@ describe("the extension on pi-durable", () => {
     assert.deepEqual(second.requests[0]?.slice(0, before.length), before);
   });
 
+  /** A chat worth rewinding, closed while its idle timer runs. */
+  async function closedWhileIdle(timestamp = Date.now()) {
+    const storage = kept(new MemoryStorage());
+    const files = { "background-work.json": { maxBackgroundWait: 0.05 } };
+    const first = await open({ storage, files });
+    first.script(anchor("work-start"), fauxAssistantMessage("anchored"));
+    await say(first.root, "the task");
+    first.script(fauxAssistantMessage("read it", { timestamp }));
+    await say(first.root, FILLER);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await first.close();
+    assert.deepEqual(first.logs, []);
+    return { storage, files };
+  }
+
+  it("keeps the idle timer over a restart", async () => {
+    const second = await open(await closedWhileIdle());
+    second.script(
+      rewind("work-start"),
+      fauxAssistantMessage(SUMMARY),
+      fauxAssistantMessage("waiting for you"),
+    );
+    await until(() => second.faux.getPendingResponseCount() === 0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(second.logs, []);
+    assert.equal(second.requests.length, 3);
+    assert.ok(!textOf(second.requests.at(-1) ?? []).includes("filler"));
+  });
+
+  it("says why it skips an idle rewind a restart made pointless", async () => {
+    const hourAgo = Date.now() - 60 * 60_000;
+    const second = await open(await closedWhileIdle(hourAgo));
+    await until(() => second.notices.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(second.logs, []);
+    assert.equal(second.requests.length, 0);
+    assert.equal(second.notices.length, 1);
+    assert.match(second.notices[0] ?? "", /no rewind after 3s idle/);
+  });
+
   it("rewinds an idle chat once", async () => {
     const { root, script, requests, logs, faux } = await open({
       files: { "background-work.json": { maxBackgroundWait: 0.005 } },

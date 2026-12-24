@@ -1,11 +1,17 @@
-/** Pi Roam's page: one quiet line for each entry a person should see. */
+/**
+ * Pi Roam's page: a mark where the chat jumped back, and one quiet line for each
+ * other entry a person should see.
+ */
 import { Markdown } from "@earendil-works/elanor-markdown/react";
+import { Marker } from "@earendil-works/elanor-react";
 import type { Entry } from "@earendil-works/pi-durable";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
+import { HistoryIcon } from "@earendil-works/pi-roam/v1/web";
 import {
   type EntryRendererProps,
   entryRenderer,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+import { useState } from "react";
 import styles from "./line.module.css";
 
 /**
@@ -18,7 +24,6 @@ const KINDS = [
   "tree.message",
   "tree.edit",
   "tree.start",
-  "tree.rewind",
   "tree.again",
   "tree.notice",
 ] as const;
@@ -46,6 +51,37 @@ function Line({ entry }: EntryRendererProps<never>) {
   );
 }
 
+/** The jump itself, drawn as Pi Roam's own "Context compacted": a press shows the summary. */
+function Jump({ entry }: EntryRendererProps<never>) {
+  const [open, setOpen] = useState(false);
+  const line = (entry.data as LineData | undefined)?.line;
+  if (!line) return null;
+  return (
+    <>
+      <Marker.Root placement="center">
+        <Marker.Label
+          render={
+            <button
+              type="button"
+              className={styles.jump}
+              aria-expanded={open}
+              onClick={() => setOpen(!open)}
+            />
+          }
+        >
+          <HistoryIcon />
+          {line.text}
+        </Marker.Label>
+      </Marker.Root>
+      {open && line.more ? (
+        <div className={styles.more}>
+          <Markdown text={line.more} />
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 /** Rewinds written before 2026-12-24, by the plugin this one replaces. */
 function OldRewind({ entry }: EntryRendererProps<never>) {
   const anchor = (entry.data as { anchor?: unknown } | undefined)?.anchor;
@@ -56,5 +92,6 @@ export default defineFacet((_host, self) => {
   for (const kind of KINDS) {
     entryRenderer(self, { kind } as unknown as Entry<never>, Line);
   }
+  entryRenderer(self, { kind: "tree.rewind" } as unknown as Entry<never>, Jump);
   entryRenderer(self, { kind: "pc.rewind" } as unknown as Entry<never>, OldRewind);
 });

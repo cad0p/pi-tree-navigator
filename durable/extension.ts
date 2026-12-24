@@ -27,6 +27,7 @@ import {
   allEntries,
   createTreeHost,
   type HarnessHost,
+  IDLE_WAKE_KIND,
   modelOf,
   writerOf,
 } from "./harness.ts";
@@ -34,6 +35,23 @@ import {
 export const EXTENSION_NAME = "pi-tree-navigator";
 /** A chat nobody used for this long is dropped, and replayed when needed. */
 const FORGET_MS = 2 * 60 * 60_000;
+
+/** The idle task's record, as far as it is read. */
+interface Sleeper {
+  readonly input: { readonly due: number };
+}
+
+const sleepUntil = (due: number) => ({
+  status: "sleeping",
+  until: due,
+  checkpoint: { phase: "wake", due },
+});
+
+const endAborted = (_task: unknown, runtime: Runtime, context: Context) =>
+  runtime.commit(
+    () => ({ status: "terminal", outcome: { status: "aborted" } }),
+    context,
+  );
 
 /**
  * Ends a run after a tool round. pi-durable takes that decision from a task a
@@ -54,11 +72,7 @@ const END_RUN = {
           context,
         ),
     },
-    abort: (_task: unknown, runtime: Runtime, context: Context) =>
-      runtime.commit(
-        () => ({ status: "terminal", outcome: { status: "aborted" } }),
-        context,
-      ),
+    abort: endAborted,
   },
 } satisfies AnyTask;
 
@@ -73,7 +87,36 @@ type Runtime = HookApi & {
 
 export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
   let models: HookApi["models"] | undefined;
-  const host = createTreeHost(app, () => models);
+  /** Sleeps until the idle rewind is due. The sleep is stored, so it survives a restart. */
+  const idleWake = {
+    definition: {
+      name: IDLE_WAKE_KIND,
+      version: 1,
+      initial: () => ({ phase: "sleep" }),
+      phases: {
+        sleep: (task: Sleeper, runtime: Runtime, context: Context) =>
+          runtime.commit(() => sleepUntil(task.input.due), context),
+        wake: async (_task: Sleeper, runtime: Runtime, context: Context) => {
+          models = runtime.models;
+          const { cwd } = await runtime.agent(context);
+          const id = runtime.conversationId as unknown as number;
+          const next = await chatOf(id, cwd).wake();
+          await runtime.commit(
+            () =>
+              next === undefined
+                ? {
+                    status: "terminal",
+                    outcome: { status: "completed", result: null },
+                  }
+                : sleepUntil(next),
+            context,
+          );
+        },
+      },
+      abort: endAborted,
+    },
+  } as unknown as AnyTask;
+  const host = createTreeHost(app, () => models, idleWake);
   const chats = new Map<number, Chat>();
 
   const forget = () => {
@@ -227,6 +270,6 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
       { task: "pi.generation", handlers: generation },
       { task: "pi.tool", handlers: calls },
     ],
-    tasks: [END_RUN],
+    tasks: [END_RUN, idleWake],
   };
 }
