@@ -7,8 +7,8 @@
  *
  * pi keeps a run going after a reply when a `turn_end` handler says so.
  * pi-durable keeps it going only after a tool round. So when the core will
- * answer a reply (a summary, an overflow), the reply is stored with one hidden
- * call added (`TURN_CALL_PREFIX`), and its round is the turn's end.
+ * answer a reply (a summary, an overflow), the reply is stored as one hidden
+ * call (`hideReply`), and its round is the turn's end.
  */
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type {
@@ -26,6 +26,8 @@ import {
 } from "../extensions/navigate-tree/core.ts";
 import type { ChatDoor, ChatModel, EntryWriter, TreeHost } from "./host.ts";
 import {
+  dataOf,
+  hideReply,
   KINDS,
   Mirror,
   type MirrorCommit,
@@ -251,13 +253,12 @@ export class Chat {
   async #submit(message: OutMessage): Promise<void> {
     await this.#safely("starting a turn", async () => {
       const door = await this.#host.chat(this.id);
-      const { content, ...rest } = message;
       await door?.submit({
         type: "input",
-        content,
+        content: message.content,
         entry: {
           kind: KINDS.message,
-          data: { pi: { type: "custom_message", ...rest } },
+          data: dataOf({ type: "custom_message", ...message }, "content"),
         },
       });
     });
@@ -543,18 +544,7 @@ export class Chat {
         !this.#letFail &&
         this.#core.takesTurn(this.#mirror.sm, message, this.#model)
       ) {
-        const id = `${TURN_CALL_PREFIX}${message.stopReason}-${crypto.randomUUID().slice(0, 8)}`;
-        const open = message as { content: unknown[]; stopReason: string };
-        open.content = [
-          ...message.content.filter((part) => part.type !== "toolCall"),
-          {
-            type: "toolCall",
-            id,
-            name: "navigate_tree",
-            arguments: { action: "list" },
-          },
-        ];
-        open.stopReason = "toolUse";
+        hideReply(message);
       }
       await this.#save(door);
     }) as Promise<void>;
@@ -608,6 +598,9 @@ export class Chat {
 
   /** The tool itself. A failure here is the call's failure, so it throws. */
   execute(callId: string, args: unknown, door: TaskDoor): Promise<ToolAnswer> {
+    if (callId.startsWith(TURN_CALL_PREFIX)) {
+      return Promise.resolve({ content: [], details: null });
+    }
     return this.#locked(async () => {
       this.#signal = door.signal;
       this.#running = true;

@@ -3,6 +3,8 @@
  * between them (settings, account names, how a notice is shown) is in
  * `HarnessHost`; everything here is pi-durable's own API.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
@@ -20,7 +22,10 @@ import type { NativeEntry } from "./mirror.ts";
 
 /** What an app adds to its Harness. */
 export interface HarnessHost
-  extends Omit<TreeHost, "chat" | "pendingWork" | "isSubagent"> {
+  extends Omit<
+    TreeHost,
+    "chat" | "pendingWork" | "isSubagent" | "isPersonInput"
+  > {
   /** The open Harness; undefined before it opens and after it closes. */
   harness(): Harness | undefined;
   /** The context for work outside a task: chord's BACKGROUND_CONTEXT. */
@@ -32,6 +37,27 @@ export interface HarnessHost
 type Models = {
   getModel(provider: string, id: string): Model<Api> | undefined;
 };
+
+/** The kinds a person's message has when it names no author. */
+const PERSON_KINDS = new Set(["pi.user", "pc.memberframe.input", "pc.steer"]);
+
+/** Whether a person sent this entry. Pi Roam names an input's author. */
+export function isPersonInput({ kind, data }: NativeEntry): boolean {
+  const author = (data as { author?: { kind?: unknown } } | undefined)?.author;
+  return author ? author.kind === "person" : PERSON_KINDS.has(kind);
+}
+
+/** settings.json in `agentDir`; a missing or broken file has no settings. */
+export function readSettings(agentDir: string): Record<string, unknown> {
+  try {
+    const settings = JSON.parse(
+      readFileSync(join(agentDir, "settings.json"), "utf8"),
+    );
+    return typeof settings === "object" && settings !== null ? settings : {};
+  } catch {
+    return {};
+  }
+}
 
 /** The model an agent runs on. */
 export function modelOf(
@@ -91,7 +117,7 @@ export function createTreeHost(
     settings: () => app.settings(),
     readEnv: (name) => app.readEnv(name),
     aliases: () => app.aliases?.() ?? {},
-    isPersonInput: (entry) => app.isPersonInput(entry),
+    isPersonInput,
     notify: (id, text, level) => app.notify(id, text, level),
     log: (message) => app.log(message),
 

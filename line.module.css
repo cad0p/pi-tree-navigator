@@ -1,0 +1,16 @@
+.line {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+
+.line > summary {
+	cursor: pointer;
+}
+
+.more {
+	white-space: normal;
+	padding-block: 6px;
+}

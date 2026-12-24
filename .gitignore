@@ -4,3 +4,4 @@ node_modules/
 bun.lock
 
 # pnpm lockfile IS committed for reproducibility.
+dist-pc/

@@ -11,11 +11,13 @@
  * Entry ids: "d<n>" is Durable entry n ("d<n>.<i>" when it holds several
  * messages). What the core wrote keeps pi's own id inside data.pi.
  */
-import type { Message } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type {
   SessionEntry,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { TOOL_NAME } from "../extensions/navigate-tree/helpers.ts";
+import { type LineSource, lineOf } from "./lines.ts";
 
 /** The kinds this extension writes. */
 export const KINDS = {
@@ -33,6 +35,8 @@ export const KINDS = {
   rewind: "tree.rewind",
   /** A person's message that arrived during a rewind, repeated after it. */
   again: "tree.again",
+  /** A line for the person only: what pi's terminal shows as a notice. */
+  notice: "tree.notice",
 } as const;
 
 /** The hidden call that keeps a run open for the core (see chat.ts). */
@@ -92,19 +96,47 @@ function json<T>(value: T): T {
   return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
 }
 
-/** The stop reason a hidden turn call was made from, and the message without it. */
+/** An entry's data: pi's entry without what `model` already holds, and its line. */
+export function dataOf(
+  entry: LineSource & Record<string, unknown>,
+  ...inModel: string[]
+): unknown {
+  const pi = Object.fromEntries(
+    Object.entries(entry).filter(([key]) => !inModel.includes(key)),
+  );
+  return json({ pi, line: lineOf(entry) });
+}
+
+/**
+ * Turn a reply into a tool round of one hidden call. The call carries the
+ * reply's stop reason and content, so a chat does not show a summary twice.
+ */
+export function hideReply(message: AssistantMessage): void {
+  const id = `${TURN_CALL_PREFIX}${message.stopReason}-${crypto.randomUUID().slice(0, 8)}`;
+  const content = message.content.filter((part) => part.type !== "toolCall");
+  message.content = [
+    {
+      type: "toolCall",
+      id,
+      name: TOOL_NAME,
+      arguments: { action: "list", content: json(content) },
+    },
+  ];
+  message.stopReason = "toolUse";
+}
+
+/** The reply behind a hidden call; any other message as it is. */
 export function realMessage(message: Message): Message {
   if (message.role !== "assistant") return message;
-  const at = message.content.findIndex(
+  const call = message.content.find(
     (part) => part.type === "toolCall" && part.id.startsWith(TURN_CALL_PREFIX),
   );
-  if (at < 0) return message;
-  const id = (message.content[at] as { id: string }).id;
-  const stopReason = id.slice(TURN_CALL_PREFIX.length).split("-")[0];
+  if (call?.type !== "toolCall") return message;
+  const stopReason = call.id.slice(TURN_CALL_PREFIX.length).split("-")[0];
   return {
     ...message,
-    content: message.content.filter((_, i) => i !== at),
-    stopReason: stopReason as typeof message.stopReason,
+    content: call.arguments.content as AssistantMessage["content"],
+    stopReason: stopReason as AssistantMessage["stopReason"],
   };
 }
 
@@ -427,22 +459,20 @@ export class Mirror {
       case "label":
         return [{ kind: KINDS.label, data: json({ pi: entry }) }];
       case "custom_message": {
-        const { content: _content, ...rest } = entry;
         return [
           {
             kind: KINDS.message,
             model: this.#render(entry),
-            data: json({ pi: rest }),
+            data: dataOf(entry, "content"),
           },
         ];
       }
       case "message": {
-        const { message: _message, ...rest } = entry;
         return [
           {
             kind: KINDS.again,
             model: this.#render(entry),
-            data: json({ pi: rest }),
+            data: dataOf(entry, "message"),
           },
         ];
       }
@@ -457,7 +487,7 @@ export class Mirror {
       case "branch_summary":
         return this.#rewindDrafts(entry, ids, omitted);
       default:
-        return [{ kind: KINDS.note, data: json({ pi: entry }) }];
+        return [{ kind: KINDS.note, data: dataOf(entry) }];
     }
   }
 
@@ -554,7 +584,7 @@ export class Mirror {
       kind: KINDS.rewind,
       model: this.#render(entry),
       ...(edits.length > 0 ? { edits } : {}),
-      data: json({ pi: entry }),
+      data: dataOf(entry),
     });
     return drafts;
   }

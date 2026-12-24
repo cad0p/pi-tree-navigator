@@ -1,0 +1,7 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "pc.navigate",
+  "version": "0.3.0",
+  "title": "Anchors and rewinds",
+  "description": "Marks points in a long chat and collapses the work since one into a summary, so the chat goes on for days: before its context is full, when it is, and before its prompt cache expires. The same extension as in the pi CLI."
+}
