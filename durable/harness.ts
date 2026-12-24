@@ -52,7 +52,7 @@ export function isPersonInput({ kind, data }: NativeEntry): boolean {
  * Whether the person trusts this folder, so that its `.pi` settings count.
  * Neither app asks that question yet, so only the person's own files count.
  */
-export function isFolderTrusted(_cwd: string): boolean {
+export async function isFolderTrusted(_folder: string): Promise<boolean> {
   return false;
 }
 

@@ -131,6 +131,8 @@ export class Chat {
   #idleDue: number | undefined;
   /** A run ended in this process, so the core has armed what there is to arm. */
   #settledHere = false;
+  /** Whether the chat's folder is trusted; asked again before every event. */
+  #trusted = false;
   /** The idle rewind a restart interrupted: due now, or skipped with `cold`. */
   #resumed: { readonly cold: string | undefined } | undefined;
   /** The core sets its second, short timer while its first one fires. */
@@ -363,6 +365,7 @@ export class Chat {
       const reply = this.#lastReply()?.entry.message;
       const model = this.#model;
       if (!reply || !model) return undefined;
+      await this.#askTrust();
       const { maxBackgroundWait: wait } = this.#waitPolicy({
         cwd: this.#mirror.sm.getCwd(),
         model,
@@ -383,12 +386,16 @@ export class Chat {
     });
   }
 
-  /** That reader takes a folder's own file without asking, so ask here. */
+  async #askTrust(): Promise<void> {
+    this.#trusted = await this.#host.isFolderTrusted(this.#mirror.sm.getCwd());
+  }
+
+  /** That reader takes a folder's own file without asking, so it is told here. */
   #waitPolicy(
     options: Parameters<ChatKit["readBackgroundWorkPolicy"]>[0],
   ): ReturnType<ChatKit["readBackgroundWorkPolicy"]> {
     return this.#kit.readBackgroundWorkPolicy(
-      this.#host.isFolderTrusted(options.cwd)
+      this.#trusted
         ? options
         : { ...options, cwd: this.#host.agentDir },
     );
@@ -408,7 +415,7 @@ export class Chat {
           self.#host.notify(self.id, text, level),
       },
       signal: this.#signal,
-      isProjectTrusted: () => this.#host.isFolderTrusted(this.#mirror.sm.getCwd()),
+      isProjectTrusted: () => this.#trusted,
       isIdle: () => !self.#running,
       hasPendingMessages: () => self.#idle.busy,
       getContextUsage: () =>
@@ -420,6 +427,7 @@ export class Chat {
 
   /** Send an event to every handler; the last answer that is one wins. */
   async #emit(type: string, event: Record<string, unknown>): Promise<Result> {
+    await this.#askTrust();
     const ctx = this.#ctx();
     let result: Result;
     for (const handler of this.#handlers.get(type) ?? []) {
