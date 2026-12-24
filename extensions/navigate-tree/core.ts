@@ -30,13 +30,6 @@ import {
   TREE_NAVIGATOR_CONFIG_FILENAME,
 } from "./config.ts";
 import {
-  estimateContextTokens,
-  newestUsageIndex,
-  piEstimateMessageTokens,
-  requestContextTokens,
-  splitContextEstimate,
-} from "./context-tokens.ts";
-import {
   type AnchorTableRow,
   BRANCH_LABEL_PREFIX,
   extractTextContent,
@@ -109,6 +102,13 @@ import {
   buildSummaryRequestText,
   computeFileLists,
 } from "./summary-prompt.ts";
+import {
+  estimateContextTokens,
+  newestUsageIndex,
+  piEstimateMessageTokens,
+  requestContextTokens,
+  splitContextEstimate,
+} from "./token-estimate.ts";
 
 /**
  * Always-on anchor mandate, set as the `tree_navigator` system prompt
@@ -2626,6 +2626,21 @@ function importBackgroundWork(): Promise<BackgroundWorkApi | undefined> {
   return backgroundWorkModule;
 }
 
+/** What a host other than pi asks the running core. */
+export interface NavigateTreeCore {
+  /**
+   * Whether the core will answer this reply at its turn's end, so the run must
+   * not end with it: a summary attempt, a forced-rewind attempt, or an overflow
+   * it can rewind from. pi keeps a run open through `turn_end`'s `continue`;
+   * pi-durable must know before it stores the reply. Reads only.
+   */
+  takesTurn(
+    sm: SessionManager,
+    message: unknown,
+    model: OverflowModel | undefined,
+  ): boolean;
+}
+
 /**
  * The whole behaviour of the extension, on the host it is given: pi (index.ts)
  * or another app that offers the same events and session (piercloud's Pi Roam
@@ -2635,7 +2650,7 @@ export function createNavigateTreeCore(
   pi: ExtensionAPI,
   readEnv: ReadEnv,
   deps: NavigateTreeDeps = {},
-) {
+): NavigateTreeCore {
   const loadBackgroundWork = deps.loadBackgroundWork ?? importBackgroundWork;
   const setTimer =
     deps.setTimer ??
@@ -5623,6 +5638,25 @@ Operations (set \`action\`):
       };
     },
   });
+
+  return {
+    takesTurn(sm, message, model) {
+      const reply = message as { role?: string; stopReason?: string };
+      if (reply?.role !== "assistant" || reply.stopReason === "aborted") {
+        return false;
+      }
+      const sessionId = sm.getSessionId();
+      const over = overflowed(message, model);
+      if (reply.stopReason === "error" && !over) return false;
+      if (forcedRewinds.get(sessionId)?.ended) return false;
+      const pending = pendingRewinds.get(sessionId);
+      if (pending && !pending.committing) {
+        return pending.instructionSent === true || over;
+      }
+      if (forcedActive(sessionId)) return true;
+      return over && rewindCompactionTarget(sm, sessionId, model) !== null;
+    },
+  };
 }
 
 /**

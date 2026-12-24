@@ -72,7 +72,7 @@ export let sessionEntryToContextMessages: PiKit["sessionEntryToContextMessages"]
 export let sessionHost: PiKit["sessionHost"];
 export let Type: PiKit["Type"];
 
-/** Set every binding. Call it before anything of core.ts or context-tokens.ts runs. */
+/** Set every binding. Call it before anything of core.ts or token-estimate.ts runs. */
 export function bindPi(kit: PiKit): void {
   ({
     buildSessionContext,

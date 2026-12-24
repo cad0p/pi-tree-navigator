@@ -45,62 +45,20 @@
  * (#80): no out-of-loop summarization request exists.
  */
 
-import {
-  calculateCost,
-  isContextOverflow,
-  isRecoverableLength,
-} from "@earendil-works/pi-ai";
-import {
-  buildSessionContext,
-  buildSessionProjection,
-  CONFIG_DIR_NAME,
-  calculateContextTokens,
-  collectEntriesForBranchSummary,
-  convertToLlm,
-  type ExtensionAPI,
-  estimateTokens,
-  getAgentDir,
-  prepareBranchEntries,
-  SettingsManager,
-  sessionEntryToContextMessages,
-} from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   coreTestHooks,
   createNavigateTreeCore,
   type NavigateTreeDeps,
   type ReadEnv,
 } from "./core.ts";
-import { bindPi } from "./pi-kit.ts";
-import {
-  patchAgentSessionPrototype,
-  piSessionHost,
-  sessionTestHooks,
-} from "./pi-session.ts";
+import "./pi-bind.ts";
+import { patchAgentSessionPrototype, sessionTestHooks } from "./pi-session.ts";
 import { registerRows } from "./rows.ts";
 
 export * from "./core.ts";
 export { MAX_SESSION_REFS } from "./pi-session.ts";
 export { wrapPlainLine } from "./rows.ts";
-
-bindPi({
-  buildSessionContext,
-  buildSessionProjection,
-  CONFIG_DIR_NAME,
-  calculateContextTokens,
-  calculateCost,
-  collectEntriesForBranchSummary,
-  convertToLlm,
-  createPiSettings: (...args) => SettingsManager.create(...args),
-  estimateTokens,
-  getAgentDir,
-  isContextOverflow,
-  isRecoverableLength,
-  prepareBranchEntries,
-  sessionEntryToContextMessages,
-  sessionHost: piSessionHost,
-  Type,
-});
 
 /** pi's entry point: the factory bound to the live process environment. */
 export default function (pi: ExtensionAPI) {
