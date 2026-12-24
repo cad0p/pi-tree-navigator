@@ -282,7 +282,10 @@ describe("is the cache warm when the timer fires (#181)", () => {
     );
     // Anthropic with thinking on and no compat.forceAdaptiveThinking: pi-ai's
     // isCacheWarmingReplayable refuses, so no refresh is ever sent.
-    assert.equal(isIdleCacheWarm(30, { replayable: false, ttlMs: shortMs }), false);
+    assert.equal(
+      isIdleCacheWarm(30, { replayable: false, ttlMs: shortMs }),
+      false,
+    );
     // A long retention outlives the wait on its own: still a cache read.
     assert.equal(
       isIdleCacheWarm(30, { cacheWarming: "off", ttlMs: 60 * 60_000 }),
@@ -299,7 +302,7 @@ describe("is the cache warm when the timer fires (#181)", () => {
     assert.equal(isIdleCacheWarm(31, { cacheWarming: "idle", ttlMs }), true);
   });
 
-it("pi's own warming stopping for its $0.05 means cold too", () => {
+  it("pi's own warming stopping for its $0.05 means cold too", () => {
     // claude-haiku-4-5 at 84k with thinking OFF: the request is replayable and
     // the mode is idle, but pi's own evaluateCacheWarming gives $0.0061 <
     // $0.05, so pi stops refreshing and the entry dies with the reply.
