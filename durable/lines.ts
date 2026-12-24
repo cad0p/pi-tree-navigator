@@ -6,13 +6,15 @@
  */
 import {
   buildRewindOutcomeRow,
-  buildSummaryRequestRow,
   REWIND_CUSTOM_TYPE,
   REWIND_OUTCOME_CUSTOM_TYPE,
   type RewindOutcomeData,
   SUMMARY_REQUEST_CUSTOM_TYPE,
 } from "../extensions/navigate-tree/core.ts";
-import { extractTextContent } from "../extensions/navigate-tree/helpers.ts";
+import {
+  extractTextContent,
+  formatContextDelta,
+} from "../extensions/navigate-tree/helpers.ts";
 import { IDLE_REWIND_NOTE_TYPE } from "../extensions/navigate-tree/idle-rewind.ts";
 import { REWIND_CACHE_NOTE_TYPE } from "../extensions/navigate-tree/rewind-cache.ts";
 
@@ -36,16 +38,28 @@ export interface LineSource {
   readonly summary?: unknown;
 }
 
-/** The mark where the chat went back to an anchor. */
+/**
+ * The mark where the chat went back to an anchor: the one line a rewind shows.
+ * `done` is the core's message about it, which has the context before and after.
+ */
 export function rewindLine(
   anchor: string | undefined,
   messages: number,
   summary: string,
+  done?: LineSource,
 ): Line {
   const where = anchor ? `"${anchor}"` : "an earlier point";
   const count = `${messages} ${messages === 1 ? "message" : "messages"} summarized`;
+  const { contextBefore, contextAfter, contextWindow } = (done?.details ??
+    {}) as Record<string, unknown>;
+  const context =
+    typeof contextBefore === "number" &&
+    typeof contextAfter === "number" &&
+    typeof contextWindow === "number"
+      ? ` · ${formatContextDelta(contextBefore, contextAfter, contextWindow)}`
+      : "";
   return {
-    text: `Jumped back to ${where} · ${count}`,
+    text: `Jumped back to ${where} · ${count}${context}`,
     level: "info",
     more: summary,
   };
@@ -64,20 +78,19 @@ function firstLine(text: string, level: LineLevel): Line | undefined {
 export function lineOf(entry: LineSource): Line | undefined {
   if (entry.type === "custom_message") {
     if (entry.display !== true) return undefined;
-    const text = extractTextContent(entry.content);
-    const details = (entry.details ?? {}) as Record<string, unknown>;
-    if (entry.customType === SUMMARY_REQUEST_CUSTOM_TYPE) {
-      return {
-        text: buildSummaryRequestRow(
-          details as Parameters<typeof buildSummaryRequestRow>[0],
-        ),
-        level: "info",
-        more: text,
-      };
+    const status = (entry.details as { status?: unknown } | undefined)?.status;
+    const rewind = entry.customType === REWIND_CUSTOM_TYPE;
+    // The mark of the rewind (rewindLine) already says both.
+    if (
+      entry.customType === SUMMARY_REQUEST_CUSTOM_TYPE ||
+      (rewind && status === "done")
+    ) {
+      return undefined;
     }
-    const failed =
-      entry.customType === REWIND_CUSTOM_TYPE && details.status === "failed";
-    return firstLine(text, failed ? "error" : "info");
+    return firstLine(
+      extractTextContent(entry.content),
+      rewind && status === "failed" ? "error" : "info",
+    );
   }
   if (entry.type !== "custom") return undefined;
   const data = (entry.data ?? {}) as Record<string, unknown>;

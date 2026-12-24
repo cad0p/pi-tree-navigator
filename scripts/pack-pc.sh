@@ -22,11 +22,13 @@ cp plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx
 cp durable/*.ts "$stage/durable/"
 rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
 # Some packages inside are CommonJS and ask for node's modules with require().
-banner='import { createRequire } from "node:module"; const require = createRequire(import.meta.url);'
+# A Pi Roam plugin may not read import.meta; nothing here loads a file by it.
+banner='import { createRequire } from "node:module"; const require = createRequire("file:///");'
 for name in pi roam-accounts; do
   rm "$stage/durable/$name.ts"
   node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
     '--external:../extensions/*' "--banner:js=$banner" \
+    '--define:import.meta.url="file:///pi-tree-navigator/pi.js"' \
     --alias:@earendil-works/pi-ai/compat=./scripts/not-bundled.mjs \
     --alias:undici=./scripts/not-bundled.mjs --alias:cross-spawn=./scripts/not-bundled.mjs \
     --log-level=warning --outfile="$stage/durable/$name.js"

@@ -11,7 +11,13 @@
  * call (`hideReply`), and its round is the turn's end.
  */
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, Usage } from "@earendil-works/pi-ai";
+import type {
+  Api,
+  AssistantMessage,
+  Message,
+  Model,
+  Usage,
+} from "@earendil-works/pi-ai";
 import type {
   BranchSummaryEntry,
   ContextUsage,
@@ -169,6 +175,8 @@ export class Chat {
   #account: string | undefined;
   #signal: AbortSignal | undefined;
   #subagent = false;
+  /** The provider name in the replies, by the name the app lists it under. */
+  readonly #kinds = new Map<string, string>();
   /** A person has written in this chat, whoever wrote last. */
   #personWrote = false;
   /** Messages the core sent during a turn, placed after it. */
@@ -305,13 +313,30 @@ export class Chat {
     }
   }
 
-  async #readModel(door: Pick<TaskDoor, "model">): Promise<void> {
+  /**
+   * The chat's model, under the provider name its replies carry. Pi Roam lists
+   * a model under the person's account and stamps the reply with the kind of
+   * provider; the core takes a reply for the model's only when both agree.
+   * `reply` is the one this model has just given.
+   */
+  async #readModel(
+    door: Pick<TaskDoor, "model">,
+    reply?: AssistantMessage,
+  ): Promise<void> {
     const now = await door.model();
     if (!now) return;
+    const { id, provider: listed } = now.model;
+    if (reply?.model === id) this.#kinds.set(listed, reply.provider);
+    const last = this.#lastReply()?.entry.message as
+      | AssistantMessage
+      | undefined;
+    const provider =
+      this.#kinds.get(listed) ??
+      (last?.model === id ? last.provider : undefined) ??
+      now.account;
     const same =
-      this.#account === now.account &&
-      this.#model?.provider === now.model.provider;
-    this.#model = now.model;
+      this.#account === now.account && this.#model?.provider === provider;
+    this.#model = { ...now.model, provider };
     this.#account = now.account;
     if (!same) this.#sendAliases();
   }
@@ -452,6 +477,17 @@ export class Chat {
     );
   }
 
+  /** The core's words, with the person's name for the model's provider. */
+  #named(text: string): string {
+    const model = this.#model;
+    return model && this.#account
+      ? text.replaceAll(
+          `${model.provider}/${model.id}`,
+          `${this.#account}/${model.id}`,
+        )
+      : text;
+  }
+
   /**
    * An app has no terminal to ask about: a subagent's chat has no screen, and
    * the idle rewind (armed on `agent_settled`) needs a person who may come
@@ -471,7 +507,7 @@ export class Chat {
       hasUI,
       ui: {
         notify: (text: string, level: "info" | "warning" | "error" = "info") =>
-          self.#host.notify(self.id, text, level),
+          self.#host.notify(self.id, self.#named(text), level),
       },
       signal: this.#signal,
       isProjectTrusted: () => this.#trusted,
@@ -537,10 +573,10 @@ export class Chat {
   // -- the conversation and its mirror ---------------------------------------
 
   async #sync(door: Pick<TaskDoor, "entries" | "model">): Promise<void> {
-    await this.#readModel(door);
     const { added, compacted } = this.#mirror.replay(
       await door.entries(this.#mirror.last),
     );
+    await this.#readModel(door);
     const fromPerson = added.some((entry) => this.#host.isPersonInput(entry));
     if (fromPerson) this.#personWrote = true;
     if (!this.#started) {
@@ -698,7 +734,7 @@ export class Chat {
     return this.#safely("reading a reply", async () => {
       if (message.role !== "assistant") return;
       this.#signal = door.signal;
-      await this.#readModel(door);
+      await this.#readModel(door, message);
       await this.#emit("message_end", { message });
       if (
         message.stopReason !== "toolUse" &&
