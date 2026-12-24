@@ -9,6 +9,7 @@ import {
 } from "@cad0p/pi-background-work/policy";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type {
+  CacheWarmingMode,
   ContextUsage,
   SessionManager as PiSessionManager,
 } from "@earendil-works/pi-coding-agent";
@@ -74,6 +75,24 @@ function contextUsage(
   return { tokens, contextWindow, percent: (tokens / contextWindow) * 100 };
 }
 
+/**
+ * pi's answer for a configured `cacheWarming` (pi-kit.ts, #179): a manager
+ * holding only that value, so pi's getter validates it and falls back to pi's
+ * own default. A pi below the peer floor has neither, and warmed nothing once
+ * a reply ended — "streaming" states that.
+ */
+function resolveCacheWarmingMode(configured: unknown): string {
+  try {
+    return SettingsManager.inMemory(
+      typeof configured === "string"
+        ? { cacheWarming: configured as CacheWarmingMode }
+        : {},
+    ).getCacheWarmingMode();
+  } catch {
+    return "streaming";
+  }
+}
+
 /** Bind the core to pi, with the person's settings from the host. */
 export function bindCore(options: {
   agentDir: string;
@@ -94,6 +113,7 @@ export function bindCore(options: {
     isContextOverflow,
     isRecoverableLength,
     prepareBranchEntries,
+    resolveCacheWarmingMode,
     sessionEntryToContextMessages,
     sessionHost: {
       liveSettings: settings,

@@ -69,6 +69,7 @@ import {
   isContextOverflow,
   isRecoverableLength,
   prepareBranchEntries,
+  resolveCacheWarmingMode,
   sessionEntryToContextMessages,
   sessionHost,
   Type,
@@ -4819,6 +4820,19 @@ export function createNavigateTreeCore(
     }
   }
 
+  /**
+   * The `cacheWarming` mode pi runs with (#179): the configured value when pi
+   * knows it, else pi's own default for the running pi. Read through pi's
+   * settings manager rather than compared against a mode list and a default
+   * copied here: pi's default was "streaming" before 1.5.1 and is "idle" since,
+   * and pi treats a value outside its own list as unset. Settings pi cannot
+   * read (no `getSettings`, a broken file) still get pi's default, which is
+   * what pi would run.
+   */
+  function effectiveCacheWarmingMode(): string {
+    return resolveCacheWarmingMode(readPiSettings()?.cacheWarming);
+  }
+
   /** pi's cache-miss notices: `notices.cacheMisses`, or the older flag. Default off. */
   function cacheMissNoticesOn(): boolean {
     const settings = readPiSettings();
@@ -4983,15 +4997,10 @@ export function createNavigateTreeCore(
         return;
       }
       if (hasUI && !state.warned) {
-        const settings = readPiSettings();
-        const warning = settings
-          ? buildIdleRewindWarning(
-              minutes,
-              typeof settings.cacheWarming === "string"
-                ? settings.cacheWarming
-                : "streaming",
-            )
-          : undefined;
+        const warning = buildIdleRewindWarning(
+          minutes,
+          effectiveCacheWarmingMode(),
+        );
         if (warning) {
           state.warned = true;
           try {

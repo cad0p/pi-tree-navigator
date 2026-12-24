@@ -50,6 +50,13 @@ export interface PiKit {
   isContextOverflow: typeof PiAi.isContextOverflow;
   isRecoverableLength: typeof PiAi.isRecoverableLength;
   prepareBranchEntries: typeof Pi.prepareBranchEntries;
+  /**
+   * pi's effective `cacheWarming` for a configured value: pi's own settings
+   * manager validates it against pi's own mode list and falls back to pi's own
+   * default, so an absent or unknown value follows the pi that runs — the
+   * default was "streaming" before pi 1.5.1 and is "idle" since.
+   */
+  resolveCacheWarmingMode: (configured: unknown) => string;
   sessionEntryToContextMessages: typeof Pi.sessionEntryToContextMessages;
   sessionHost: SessionHost;
   Type: typeof Typebox.Type;
@@ -68,6 +75,7 @@ export let getAgentDir: PiKit["getAgentDir"];
 export let isContextOverflow: PiKit["isContextOverflow"];
 export let isRecoverableLength: PiKit["isRecoverableLength"];
 export let prepareBranchEntries: PiKit["prepareBranchEntries"];
+export let resolveCacheWarmingMode: PiKit["resolveCacheWarmingMode"];
 export let sessionEntryToContextMessages: PiKit["sessionEntryToContextMessages"];
 export let sessionHost: PiKit["sessionHost"];
 export let Type: PiKit["Type"];
@@ -88,6 +96,7 @@ export function bindPi(kit: PiKit): void {
     isContextOverflow,
     isRecoverableLength,
     prepareBranchEntries,
+    resolveCacheWarmingMode,
     sessionEntryToContextMessages,
     sessionHost,
     Type,

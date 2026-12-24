@@ -7,6 +7,7 @@ import {
 import {
   buildSessionContext,
   buildSessionProjection,
+  type CacheWarmingMode,
   CONFIG_DIR_NAME,
   calculateContextTokens,
   collectEntriesForBranchSummary,
@@ -20,6 +21,24 @@ import {
 import { Type } from "typebox";
 import { bindPi } from "./pi-kit.ts";
 import { piSessionHost } from "./pi-session.ts";
+
+/**
+ * pi's answer for a configured `cacheWarming` (pi-kit.ts, #179): a manager
+ * holding only that value, so pi's getter validates it and falls back to pi's
+ * own default. A pi below the peer floor has neither, and warmed nothing once
+ * a reply ended — "streaming" states that.
+ */
+function resolveCacheWarmingMode(configured: unknown): string {
+  try {
+    return SettingsManager.inMemory(
+      typeof configured === "string"
+        ? { cacheWarming: configured as CacheWarmingMode }
+        : {},
+    ).getCacheWarmingMode();
+  } catch {
+    return "streaming";
+  }
+}
 
 bindPi({
   buildSessionContext,
@@ -35,6 +54,7 @@ bindPi({
   isContextOverflow,
   isRecoverableLength,
   prepareBranchEntries,
+  resolveCacheWarmingMode,
   sessionEntryToContextMessages,
   sessionHost: piSessionHost,
   Type,

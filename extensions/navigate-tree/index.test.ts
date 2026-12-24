@@ -56,6 +56,7 @@ import {
 } from "./context-tokens.ts";
 import { formatPct1, MAX_NAME_LENGTH, TOOL_NAME } from "./helpers.ts";
 import {
+  buildIdleRewindWarning,
   IDLE_REWIND_CONFIRM_DELAY_MS,
   IDLE_REWIND_CUSTOM_TYPE,
   IDLE_REWIND_DONE_TEXT,
@@ -98,6 +99,7 @@ import navigateTreeDefault, {
   SUMMARY_REQUEST_CUSTOM_TYPE,
   wrapPlainLine,
 } from "./index.ts";
+import { resolveCacheWarmingMode } from "./pi-kit.ts";
 import {
   buildRewindCacheMissText,
   REWIND_CACHE_NOTE_TYPE,
@@ -13350,6 +13352,45 @@ describe("idle rewind (#153)", () => {
       assert.deepEqual(h.ctx.notifyCalls, [
         [
           "navigate_tree: the idle rewind fires after maxBackgroundWait (45m), but pi keeps the prompt cache warm for only 30m after the last request, so the rewind may miss it.",
+          "warning",
+        ],
+      ]);
+    });
+
+    it("follows pi's own default when the settings never set cacheWarming (#179)", async () => {
+      // The fault: an absent key was read as "streaming", so every session
+      // without the key carried a warning that pi's default is "idle" (pi
+      // 1.5.1+, pc's pi 1.11.0). The expectation comes from the pi that runs:
+      // pi's default was "streaming" before 1.5.1, and an older pi really does
+      // leave the cache cold, so the warning is true there.
+      for (const configured of [undefined, "sometimes"]) {
+        const h = idleHarness({
+          settings:
+            configured === undefined ? {} : { cacheWarming: configured },
+        });
+        await h.run();
+        const mode = resolveCacheWarmingMode(configured);
+        assert.equal(
+          mode,
+          resolveCacheWarmingMode(undefined),
+          `"${String(configured)}" is not a mode pi knows, so pi's default applies`,
+        );
+        assert.deepEqual(
+          h.ctx.notifyCalls,
+          mode === "idle"
+            ? []
+            : [[buildIdleRewindWarning(30, mode), "warning"]],
+          `pi runs "${mode}"`,
+        );
+      }
+    });
+
+    it('warns when cacheWarming is "off": pi keeps no cache to miss', async () => {
+      const h = idleHarness({ settings: { cacheWarming: "off" } });
+      await h.run();
+      assert.deepEqual(h.ctx.notifyCalls, [
+        [
+          'navigate_tree: the idle rewind fires after maxBackgroundWait (30m), but pi\'s cacheWarming is "off", not "idle": the prompt cache expires a few minutes after the last reply, so the rewind may miss it.',
           "warning",
         ],
       ]);
