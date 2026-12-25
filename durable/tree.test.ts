@@ -170,21 +170,22 @@ async function linesOf(root: Conversation) {
 describe("a script's calls", () => {
   it("reads why a call was refused, and lists an anchor by what the person typed", async () => {
     const heard: string[] = [];
+    const calls: Record<string, string>[] = [
+      { action: "anchor", name: "here" },
+      { action: "list" },
+      {
+        action: "rewind",
+        rewindTo: "here",
+        newLabel: "there",
+        summaryFocus: "what the user asked, what is done, what is left",
+      },
+    ];
     const tool = {
       name: "script",
       description: "Calls navigate_tree as a code mode script does.",
       parameters: { type: "object", properties: {} },
       execute: async (_args: unknown, api: ToolExecutionApi) => {
-        for (const args of [
-          { action: "anchor", name: "here" },
-          { action: "list" },
-          {
-            action: "rewind",
-            rewindTo: "here",
-            newLabel: "there",
-            summaryFocus: "what the user asked, what is done, what is left",
-          },
-        ]) {
+        for (const args of calls) {
           const result = await api.executeTool("navigate_tree", args, context);
           const errors = result.diagnostics.filter(
             ({ severity }) => severity === "error",
