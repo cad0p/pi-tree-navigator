@@ -3,9 +3,18 @@
 	display: flex;
 	flex-direction: column;
 	gap: var(--semantic-dimension-space-gap-small);
+	/* The side area is at least as high as its pane, never a set height: 0px
+	   lets the rows scroll in what is left, instead of the whole pane. */
+	flex: 1 1 0px;
 	min-inline-size: 0;
 	min-block-size: 0;
-	block-size: 100%;
+}
+
+/* On a phone the area gives a side view no room of its own. */
+@media (width < 48rem) {
+	.pane {
+		padding: var(--semantic-dimension-space-padding-small);
+	}
 }
 
 .bar {
@@ -15,9 +24,16 @@
 	gap: var(--semantic-dimension-space-gap-small);
 }
 
-.search {
+.bar > .search {
 	flex: 1;
 	min-inline-size: 0;
+}
+
+/* As wide as its word: the search has the rest. */
+.bar > .filter {
+	flex: none;
+	inline-size: auto;
+	max-inline-size: 50%;
 }
 
 .rows {

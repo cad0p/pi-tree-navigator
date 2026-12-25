@@ -339,9 +339,13 @@ The same rules run in two apps on pi's Durable engine: [Pi Roam](https://pi.dev)
 - `durable/chat.ts` turns Durable's hooks into the pi events the core listens to. A reply the core answers in the same run is stored as a tool round with one hidden `navigate_tree` call, because Durable goes on after a tool round and never after a final answer.
 - Settings are the pi CLI's files (`tree-navigator.json`, `background-work.json`, `settings.json`) in the app's pi folder. A chat folder's own `.pi` files count only when the folder is trusted; neither app asks that yet, so they are not read.
 
+In Pi Roam a person can go back too: a side pane shows the chat's tree with the rows, the filters and the search of the CLI's `/tree`. It opens with double Escape (`doubleEscapeAction`), from the command menu and with the + beside the tabs. Picking a row asks whether to summarize the branch that is left (`branchSummary.skipPrompt`), and a message you wrote comes back into the message box. `durable/tree.ts` makes the rows and `pane.tsx` draws them; the move is one `tree.move` entry in the chat. bb has no such pane.
+
 What differs from the CLI:
 
-- The collapsed turns stay on screen above the summary: a Durable chat has no branches.
+- What a rewind or a person leaves behind stays on screen, above a line that says so.
+- The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no folding, no label times, and no token count on a compaction. `doubleEscapeAction: "fork"` does nothing.
+- A message that arrives while the summary of a branch is written cancels the move; the CLI queues the message.
 - The idle rewind runs in every chat a person has written in, with or without an open page. It never runs in a subagent's chat or in one only agents wrote in.
 - The idle rewind's timer survives a restart. If the prompt cache expired meanwhile, there is one line instead of a rewind.
 - A rewind to an anchor older than a compaction or a `/clear` misses the cache once.

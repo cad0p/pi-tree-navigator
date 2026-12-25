@@ -934,7 +934,12 @@ export class Chat {
     filter: TreeFilter,
     search: string,
   ): Promise<
-    TreeView & { /** Picking `here` moves nothing. */ stay: boolean }
+    TreeView & {
+      /** Picking `here` moves nothing. */
+      stay: boolean;
+      /** The chat stands at `here` itself, not somewhere after it. */
+      exact: boolean;
+    }
   > {
     return this.#locked(async () => {
       await this.#refresh();
@@ -943,7 +948,8 @@ export class Chat {
       const entry = view.here === null ? undefined : sm.getEntry(view.here);
       const stay =
         entry !== undefined && sameplace(sm, pick(entry, this.#said).target);
-      return { ...view, stay };
+      const exact = view.here !== null && sameplace(sm, view.here);
+      return { ...view, stay, exact };
     });
   }
 
@@ -1043,7 +1049,9 @@ export class Chat {
       if (options.summarize && !summary) {
         await door.findModel();
         await this.#readModel(door);
-        const model = this.#model;
+        // Pi Roam sends only under the name it lists a model by; #model has
+        // the kind of provider, which it counts the usage under.
+        const model = (await door.model())?.model;
         if (!model) return { kind: "failed", error: "No model available" };
         const made = await this.#kit.summarizeBranch(sm, leaf, target, {
           model,
@@ -1056,7 +1064,9 @@ export class Chat {
           return { kind: "failed", error: made.error };
         }
         summary = made;
-        if (made?.usage) await door.recordUsage(model, made.usage);
+        if (made?.usage) {
+          await door.recordUsage(this.#model ?? model, made.usage);
+        }
       }
       const back = leaf !== null && sm.getBranch(leaf).some((e) => e.id === id);
       const { last } = this.#mirror;

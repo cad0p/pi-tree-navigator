@@ -75,7 +75,7 @@ function Jump({ entry }: EntryRendererProps<never>) {
   if (line.more === undefined) {
     return (
       <Marker.Root placement="center">
-        <Marker.Label>
+        <Marker.Label className={styles.mark}>
           <HistoryIcon />
           {line.text}
         </Marker.Label>
@@ -86,6 +86,7 @@ function Jump({ entry }: EntryRendererProps<never>) {
     <>
       <Marker.Root placement="center">
         <Marker.Label
+          className={styles.mark}
           render={
             <button
               type="button"

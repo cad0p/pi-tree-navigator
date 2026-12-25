@@ -174,7 +174,7 @@ describe("a person in the tree", () => {
     assert.deepEqual(await asks(opened, "more"), [...pairs(1, 10), "more"]);
     assert.equal(
       (await linesOf(root)).at(-1),
-      'Went to "a10" on another branch · 2 messages left out',
+      'Went to another branch, at "a10" · 2 messages left out',
     );
 
     // Both branches are there after a restart, and the chat goes on in its own.

@@ -43,6 +43,7 @@ import { TreeRemote } from "./remote.ts";
 /** What the worker's `tree` answers. */
 type TreeAnswer = TreeView & {
   readonly stay: boolean;
+  readonly exact: boolean;
   readonly filter: TreeFilter;
   readonly skipPrompt: boolean;
 };
@@ -168,6 +169,9 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
   const done = (words: string, text?: string) => {
     setPicked(undefined);
     setSelected(null);
+    // The new place may not be among the rows found.
+    setSearch("");
+    setAsked("");
     setSaid(words);
     if (text) giveBack(session, conversation, text);
     toChat();
@@ -233,7 +237,12 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
         <Rows
           at={at}
           height={narrow ? ROW.phone : ROW.desktop}
-          here={answer.here}
+          // Among a few rows picked out, the nearest is not where the chat is.
+          here={
+            answer.exact || (!asked && answer.filter !== "labeled-only")
+              ? answer.here
+              : null
+          }
           onPick={choose}
           rows={rows}
         />
@@ -411,7 +420,11 @@ function FilterPicker({
       open={popup.open}
       value={value}
     >
-      <Dropdown.Trigger aria-label={t("filter")} data-tree-filter={value}>
+      <Dropdown.Trigger
+        aria-label={t("filter")}
+        className={styles.filter}
+        data-tree-filter={value}
+      >
         <Dropdown.Value />
         <Dropdown.Icon />
       </Dropdown.Trigger>
@@ -470,14 +483,19 @@ function Foot(props: FootProps) {
     const stop = summarize ? new AbortController() : undefined;
     setSummarizing(stop);
     setNote(undefined);
-    const result = await moving.run((ctx) =>
-      mover.goTo(
-        { ...at, summarize, ...(instructions ? { instructions } : {}) },
-        stop ? withAbortSignal(stop.signal, ctx) : ctx,
-      ),
-    );
+    const result = await moving.run(async (ctx) => {
+      try {
+        return await mover.goTo(
+          { ...at, summarize, ...(instructions ? { instructions } : {}) },
+          stop ? withAbortSignal(stop.signal, ctx) : ctx,
+        );
+      } catch (error) {
+        // Cancelled here: no failure to show.
+        if (stop?.signal.aborted) return { kind: "cancelled" };
+        throw error;
+      }
+    });
     setSummarizing(undefined);
-    if (stop?.signal.aborted) return setNote(t("cancelled"));
     if (result.kind !== "done") return;
     // Cast: `goTo` answers a MoveAnswer, `unknown` on the wire.
     const answer = result.value as MoveAnswer;

@@ -409,13 +409,13 @@ export function moveLine(
   const short =
     text.length > LINE_MAX ? `${text.slice(0, LINE_MAX).trimEnd()}…` : text;
   const sent = pick(entry, options.said).target !== entry.id;
-  const where = `${sent ? "before " : ""}"${short}"`;
+  const where = `"${short}"`;
   const count = `${options.left} ${options.left === 1 ? "message" : "messages"}`;
   return {
     text: [
       options.back
-        ? `Went back to ${where}`
-        : `Went to ${where} on another branch`,
+        ? `Went back to ${sent ? "before " : ""}${where}`
+        : `Went to another branch, ${sent ? "before" : "at"} ${where}`,
       ...(options.left > 0
         ? [`${count} ${options.summary ? "summarized" : "left out"}`]
         : []),
