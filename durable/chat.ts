@@ -174,6 +174,8 @@ export class Chat {
   /** The person's name for the model's provider. */
   #account: string | undefined;
   #signal: AbortSignal | undefined;
+  /** A person's move that is under way; a run that starts ends its summary. */
+  #moving: AbortController | undefined;
   #subagent = false;
   /** The provider name in the replies, by the name the app lists it under. */
   readonly #kinds = new Map<string, string>();
@@ -660,6 +662,8 @@ export class Chat {
     door: TaskDoor,
     tools: readonly string[],
   ): Promise<Message[] | undefined> {
+    // Outside the queue: the summary of a move holds it.
+    this.#moving?.abort();
     return this.#safely("preparing a request", async () => {
       this.#signal = door.signal;
       await this.#sync(door);
@@ -998,7 +1002,15 @@ export class Chat {
       if (Date.now() > until) return { kind: "refused", why: "working" };
       await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
     }
-    return this.#locked(() => this.#move(id, options));
+    return this.#locked(async () => {
+      const moving = new AbortController();
+      this.#moving = moving;
+      try {
+        return await this.#move(id, options, moving.signal);
+      } finally {
+        this.#moving = undefined;
+      }
+    });
   }
 
   /** A run is under way, or one waits to start. */
@@ -1017,6 +1029,8 @@ export class Chat {
       instructions?: string;
       signal: AbortSignal;
     },
+    /** Aborted when a run starts. */
+    started: AbortSignal,
   ): Promise<MoveAnswer> {
     const door = await this.#host.chat(this.id);
     if (!door) return { kind: "refused", why: "working" };
@@ -1056,9 +1070,10 @@ export class Chat {
         const made = await this.#kit.summarizeBranch(sm, leaf, target, {
           model,
           stream: door.stream,
-          signal: options.signal,
+          signal: AbortSignal.any([options.signal, started]),
           instructions: options.instructions,
         });
+        if (started.aborted) return { kind: "refused", why: "new-message" };
         if (made && "aborted" in made) return { kind: "cancelled" };
         if (made && "error" in made) {
           return { kind: "failed", error: made.error };
@@ -1068,6 +1083,8 @@ export class Chat {
           await door.recordUsage(this.#model ?? model, made.usage);
         }
       }
+      // Its summary has what this leaves. One that ended meanwhile is read first.
+      if (await door.stopCompaction()) continue;
       const back = leaf !== null && sm.getBranch(leaf).some((e) => e.id === id);
       const { last } = this.#mirror;
       let written = false;

@@ -216,6 +216,19 @@ export function createTreeHost(
             )
           );
         },
+        async stopCompaction() {
+          const { tasks } = await harness.inspect(context);
+          const live = tasks.filter(
+            ({ record }) =>
+              record.conversationId === chat.id &&
+              record.kind === "pi.compaction",
+          );
+          for (const { record } of live) {
+            await harness.abortTask(record.id, context);
+            await harness.waitForTask(record.id, context);
+          }
+          return live.length > 0;
+        },
         async wakeAt(due) {
           const { tasks } = await harness.inspect(context);
           // One per chat: a live one asks the chat again when it wakes.

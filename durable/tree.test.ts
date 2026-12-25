@@ -43,10 +43,13 @@ function kept(storage: Storage): Storage {
   });
 }
 
-async function open(storage: Storage = new MemoryStorage()) {
+async function open(
+  storage: Storage = new MemoryStorage(),
+  compaction: Record<string, unknown> = { enabled: false },
+) {
   const agentDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
-  const settings = () => ({ compaction: { enabled: false } });
+  const settings = () => ({ compaction });
   const faux = fauxProvider({
     models: [{ id: "m", contextWindow: 200_000, maxTokens: 1_000 }],
   });
@@ -344,6 +347,81 @@ describe("a person in the tree", () => {
     );
     await go(opened.chat, "a3");
     assert.deepEqual(await asks(opened, "more"), [...pairs(1, 3), "more"]);
+  });
+
+  it("stays there after a restart when the way back leads over a name", async () => {
+    const storage = kept(new MemoryStorage());
+    const opened = await open(storage);
+    const { chat } = opened;
+    await talk(opened, 1, 2);
+    await chat.setLabel(await rowOf(chat, "a2"), "good");
+    await talk(opened, 3, 4);
+    assert.deepEqual(await go(chat, "q3"), { kind: "moved", text: "q3" });
+    await opened.close();
+    const again = await open(storage);
+    assert.deepEqual(await asks(again, "new"), [...pairs(1, 2), "new"]);
+  });
+
+  it("stops a compaction in the background, which has what it leaves", async () => {
+    const opened = await open(undefined, {
+      enabled: true,
+      reserveTokens: 1_000,
+      keepRecentTokens: 1,
+      backgroundTokens: 198_990,
+    });
+    const { root, chat, script, requests } = opened;
+    let compacting = 0;
+    // The compaction and the reply ask in any order.
+    const either: FauxResponseStep = async (ctx, options) => {
+      if (words(ctx.messages.at(-1) as Message) === "q3") {
+        return fauxAssistantMessage("a3");
+      }
+      compacting++;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3_000);
+        options?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      return fauxAssistantMessage("COMPACTED");
+    };
+    script(fauxAssistantMessage("a1"));
+    await say(root, "q1");
+    script(either, either, either, either);
+    await say(root, "q3");
+    while (compacting === 0) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(await go(chat, "q3"), { kind: "moved", text: "q3" });
+    await new Promise((resolve) => setTimeout(resolve, 3_200));
+    const own = said((await root.context(context)).messages as Message[]);
+    assert.deepEqual(own, ["q1", "a1"]);
+    assert.ok(requests.length > 0);
+  });
+
+  it("answers a message that comes during the summary at once", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    let late: Promise<unknown> | undefined;
+    script(async (_ctx, options) => {
+      late = say(root, "late");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 10_000);
+        options?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      return fauxAssistantMessage("a summary");
+    }, fauxAssistantMessage("to late"));
+    const from = Date.now();
+    assert.deepEqual(await go(chat, "q2", true), {
+      kind: "refused",
+      why: "new-message",
+    });
+    await late;
+    assert.ok(Date.now() - from < 5_000);
+    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 3), "late"]);
   });
 
   it("stays where it is when a message comes during the summary", async () => {

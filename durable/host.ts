@@ -47,6 +47,8 @@ export interface ChatDoor {
   ): Promise<unknown>;
   /** A live run, or input waiting for one. */
   busy(): Promise<boolean>;
+  /** Stop a compaction in the background; false when there is none. */
+  stopCompaction(): Promise<boolean>;
   /** Wake the chat's idle timer at `due` also after a restart (chat.ts, `wake`). */
   wakeAt(due: number): Promise<void>;
   model(): Promise<ChatModel | undefined>;

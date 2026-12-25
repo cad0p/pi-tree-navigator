@@ -525,14 +525,15 @@ export class Mirror {
       ...to.summary,
       type: "branch_summary" as const,
       id: crypto.randomUUID().slice(0, 8),
-      parentId: target,
+      parentId: this.stableId(target),
       timestamp,
       fromId: fromId ?? "root",
     };
     const pi = json({
       type: "move",
       id: crypto.randomUUID().slice(0, 8),
-      targetId: target,
+      // The message after a naming has the label as its parent.
+      targetId: this.stableId(target),
       fromId,
       timestamp,
       summary,
