@@ -290,6 +290,18 @@ export function createTree(
       return {
         output: [{ type: "text", text: change.text }],
         isError: change.isError,
+        // A script gets a refused call's error line, never its output.
+        ...(change.isError && call.parent
+          ? {
+              diagnostics: [
+                {
+                  severity: "error" as const,
+                  code: "tool_error",
+                  message: change.text,
+                },
+              ],
+            }
+          : {}),
       };
     },
   };
