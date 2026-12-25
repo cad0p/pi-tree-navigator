@@ -424,6 +424,48 @@ describe("a person in the tree", () => {
     assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 3), "late"]);
   });
 
+  it("leaves a compaction alone that a new message waits for", async () => {
+    const opened = await open(undefined, {
+      enabled: true,
+      reserveTokens: 199_000,
+      keepRecentTokens: 1,
+      backgroundTokens: 0,
+    });
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    const long = `late ${"x".repeat(8_000)}`;
+    let late: Promise<unknown> | undefined;
+    let compacting = false;
+    let aborted = false;
+    script(
+      // The summary of the move ends while the message's own compaction runs.
+      async () => {
+        late = say(root, long);
+        while (!compacting) await new Promise((r) => setTimeout(r, 10));
+        return fauxAssistantMessage("a summary");
+      },
+      async (_ctx, options) => {
+        compacting = true;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        aborted = options?.signal?.aborted ?? false;
+        return fauxAssistantMessage("COMPACTED");
+      },
+      fauxAssistantMessage("to late"),
+    );
+    assert.deepEqual(await go(chat, "q2", true), {
+      kind: "refused",
+      why: "new-message",
+    });
+    await late;
+    assert.equal(aborted, false);
+    const request = said(opened.requests.at(-1));
+    assert.match(request[0] ?? "", /COMPACTED/);
+    assert.equal(request.at(-1), long);
+    const own = said((await root.context(context)).messages as Message[]);
+    assert.equal(own.at(-1), "to late");
+    assert.deepEqual(await linesOf(root), []);
+  });
+
   it("stays where it is when a message comes during the summary", async () => {
     const opened = await open();
     const { root, chat, script } = opened;
