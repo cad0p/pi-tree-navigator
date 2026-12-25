@@ -11,6 +11,8 @@ import {
   createRegistry,
   Harness,
   type Storage,
+  type ToolExecutionApi,
+  type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import {
@@ -21,6 +23,7 @@ import {
 } from "../node_modules/@earendil-works/pi-ai/dist/providers/faux.js";
 import type { Chat } from "./chat.ts";
 import { createTree } from "./extension.ts";
+import type { HarnessHost } from "./harness.ts";
 import type { Line } from "./lines.ts";
 import { bindCore } from "./pi.ts";
 
@@ -46,6 +49,7 @@ function kept(storage: Storage): Storage {
 async function open(
   storage: Storage = new MemoryStorage(),
   compaction: Record<string, unknown> = { enabled: false },
+  more: { said?: HarnessHost["said"]; tool?: ToolRegistration } = {},
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
@@ -76,11 +80,13 @@ async function open(
       readEnv: () => undefined,
       notify: () => {},
       log: (text) => logs.push(text),
+      said: more.said,
     },
     bindCore({ agentDir, settings }),
   );
   const registry = createRegistry();
   registry.install(tree.extension);
+  if (more.tool) registry.install({ name: "script", tools: [more.tool] });
   harness = await Harness.open(
     storage,
     { models, registry, settings: settings() },
@@ -160,6 +166,55 @@ async function linesOf(root: Conversation) {
     ({ data }) => (data as { line?: Line } | undefined)?.line?.text ?? [],
   );
 }
+
+describe("a script's calls", () => {
+  it("reads why a call was refused, and lists an anchor by what the person typed", async () => {
+    const heard: string[] = [];
+    const calls: Record<string, string>[] = [
+      { action: "anchor", name: "here" },
+      { action: "list" },
+      {
+        action: "rewind",
+        rewindTo: "here",
+        newLabel: "there",
+        summaryFocus: "what the user asked, what is done, what is left",
+      },
+    ];
+    const tool = {
+      name: "script",
+      description: "Calls navigate_tree as a code mode script does.",
+      parameters: { type: "object", properties: {} },
+      execute: async (_args: unknown, api: ToolExecutionApi) => {
+        for (const args of calls) {
+          const result = await api.executeTool("navigate_tree", args, context);
+          const errors = result.diagnostics.filter(
+            ({ severity }) => severity === "error",
+          );
+          heard.push(
+            result.isError
+              ? errors.map(({ message }) => message).join("\n")
+              : JSON.stringify(result.structuredOutput),
+          );
+        }
+        return { output: "done" };
+      },
+    } as unknown as ToolRegistration;
+    const { root, script, logs } = await open(undefined, undefined, {
+      said: () => "what I typed",
+      tool,
+    });
+    script(
+      fauxAssistantMessage(fauxToolCall("script", {}), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("done"),
+    );
+    await say(root, "<sender>what I typed</sender>");
+    assert.match(heard[1] ?? "", /after: “what I typed”/);
+    assert.match(heard[2] ?? "", /rewind must be the only tool call/);
+    assert.deepEqual(logs, []);
+  });
+});
 
 describe("a person in the tree", () => {
   it("goes back to before a message, and to the branch it left", async () => {

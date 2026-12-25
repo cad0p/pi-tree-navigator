@@ -1140,7 +1140,7 @@ function formatActiveAnchors(
   byId: Map<string, SessionEntry>,
   limit: number,
   modelId?: string,
-  opts: { afterMaxLength?: number } = {},
+  opts: { afterMaxLength?: number; said?: NavigateTreeDeps["said"] } = {},
 ): { names: string[]; text: string } {
   const names: string[] = [];
   const rows: AnchorTableRow[] = [];
@@ -1153,7 +1153,7 @@ function formatActiveAnchors(
     const after =
       opts.afterMaxLength === undefined
         ? null
-        : findLabelHint(sm, id, opts.afterMaxLength);
+        : findLabelHint(sm, id, opts.afterMaxLength, opts.said);
     rows.push({
       pct: formatPct1(
         estimateAtEntry(
@@ -1266,6 +1266,7 @@ function findLabelHint(
   sm: Pick<SessionManager, "getEntry">,
   fromId: string,
   maxLen: number,
+  said?: NavigateTreeDeps["said"],
 ): string | null {
   let cur: string | null | undefined = fromId;
   let depth = 0;
@@ -1280,7 +1281,9 @@ function findLabelHint(
     } else if (e.type === "message") {
       const role = e.message.role;
       if (role === "user" || role === "assistant") {
-        text = extractTextContent(e.message.content);
+        text =
+          (role === "user" ? said?.(e) : undefined) ??
+          extractTextContent(e.message.content);
       }
     } else if (e.type === "custom_message") {
       text = extractTextContent(e.content);
@@ -2640,6 +2643,8 @@ export interface NavigateTreeDeps {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
   now?: () => number;
+  /** The words of a person's message, where the host keeps more than those in it. */
+  said?: (entry: SessionEntry) => string | undefined;
 }
 
 /**
@@ -5398,7 +5403,7 @@ Operations (set \`action\`):
           byId,
           maxAnchorsFor(sm) - 1,
           modelId,
-          { afterMaxLength: LIST_HINT_MAX_LENGTH },
+          { afterMaxLength: LIST_HINT_MAX_LENGTH, said: deps.said },
         );
         const count = anchors.names.length;
 
@@ -5469,7 +5474,12 @@ Operations (set \`action\`):
         // small, and a throw must propagate before the label write (the
         // atomic-anchor contract).
         const tokensHere = estimateActiveBranchTokens(sm);
-        const labelHint = findLabelHint(sm, leafId, ANCHOR_HINT_MAX_LENGTH);
+        const labelHint = findLabelHint(
+          sm,
+          leafId,
+          ANCHOR_HINT_MAX_LENGTH,
+          deps.said,
+        );
         const positionLine = `${formatPct1(tokensHere, cw)}${cw > 0 ? ` of ${formatWindow(cw)}` : ""}`;
         const hintLine = labelHint ? ` (after: “${labelHint}”)` : "";
         pi.setLabel(leafId, fullLabel);

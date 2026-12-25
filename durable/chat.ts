@@ -215,6 +215,7 @@ export class Chat {
         }),
         sessionIdentityForms: (sm) => [sm.getSessionId()],
       }),
+      said: (entry) => this.#said(entry),
       setTimer: (fn, ms) => this.#setTimer(fn, ms),
       clearTimer: (handle) => {
         if ((handle as { clear(): void } | undefined)?.clear) {
