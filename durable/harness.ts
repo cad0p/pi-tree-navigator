@@ -221,6 +221,7 @@ export function createTreeHost(
           const live = tasks.filter(
             ({ record }) =>
               record.conversationId === chat.id &&
+              record.background &&
               record.kind === "pi.compaction",
           );
           for (const { record } of live) {

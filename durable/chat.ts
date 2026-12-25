@@ -1083,6 +1083,10 @@ export class Chat {
           await door.recordUsage(this.#model ?? model, made.usage);
         }
       }
+      // A run that has started may wait for a compaction of its own.
+      if (started.aborted || (await door.busy())) {
+        return { kind: "refused", why: summary ? "new-message" : "working" };
+      }
       // Its summary has what this leaves. One that ended meanwhile is read first.
       if (await door.stopCompaction()) continue;
       const back = leaf !== null && sm.getBranch(leaf).some((e) => e.id === id);
