@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import type {
   Agent,
   ConversationId,
@@ -14,6 +14,7 @@ import type {
   EntryId,
   EntryRecord,
   Harness,
+  HookApi,
   SubmissionDraft,
   Task,
   Tx,
@@ -33,11 +34,18 @@ export interface HarnessHost
   readonly context: Context;
   /** The person's name of a model provider, where the app stores another. */
   accountOf?(provider: string): string | undefined;
+  /** pi-durable's recordUsage(), where the app can reach the package. */
+  recordUsage?(
+    tx: Tx,
+    conversation: ConversationId,
+    model: Model<Api>,
+    usage: Usage,
+  ): Promise<void>;
 }
 
-type Models = {
-  getModel(provider: string, id: string): Model<Api> | undefined;
-};
+/** pi-durable hands these to its tasks only. */
+type Models = Pick<HookApi["models"], "getModel" | "streamSimple">;
+type ModelsOf = Pick<HookApi["models"], "getModel">;
 
 /** The kinds a person's message has when it names no author. */
 const PERSON_KINDS = new Set(["pi.user", "pc.memberframe.input", "pc.steer"]);
@@ -71,7 +79,7 @@ export function readSettings(agentDir: string): Record<string, unknown> {
 /** The model an agent runs on. */
 export function modelOf(
   host: Pick<HarnessHost, "accountOf">,
-  models: Models,
+  models: ModelsOf,
   agent: Pick<Agent, "model">,
 ): ChatModel | undefined {
   const ref = agent.model;
@@ -128,10 +136,16 @@ export type IdleWake = Task<
   object
 >;
 
+/** The stored half of the task that only leaves the models at hand. */
+export const FIND_MODELS_KIND = "tree.find-models";
+export type FindModels = Task<null, { phase: string }, unknown, object>;
+
 export function createTreeHost(
   app: HarnessHost,
   models: () => Models | undefined,
   idleWake: IdleWake,
+  /** A task that ends at once, and leaves what `models` gives. */
+  findModels: FindModels,
 ): TreeHost {
   const { context } = app;
   return {
@@ -139,6 +153,7 @@ export function createTreeHost(
     settings: () => app.settings(),
     readEnv: (name) => app.readEnv(name),
     aliases: () => app.aliases?.() ?? {},
+    said: (input, content) => app.said?.(input, content),
     isPersonInput,
     isFolderTrusted,
     notify: (id, text, level) => app.notify(id, text, level),
@@ -154,6 +169,40 @@ export function createTreeHost(
             chat.entries(query, limit, cursor, context),
           ),
         commit: (change) => chat.commit((tx) => change(writerOf(tx)), context),
+        commitAfter: (last, change) =>
+          chat.commit(async (tx) => {
+            const newest = await tx.latestEntryId(chat.id);
+            if (newest !== undefined && (newest as unknown as number) > last) {
+              return false;
+            }
+            await change(writerOf(tx));
+            return true;
+          }, context),
+        async findModel() {
+          if (models()) return;
+          const task = await chat.commit(
+            (tx) =>
+              tx.createTask(findModels, null, {
+                ownership: { kind: "conversation" },
+                conversationId: chat.id,
+                background: true,
+              }),
+            context,
+          );
+          // It also starts the tasks of a harness nobody has asked anything yet.
+          await harness.waitForTask(task, context);
+        },
+        stream: (model, request, options) => {
+          const known = models();
+          if (!known) throw new Error("no model is at hand");
+          return known.streamSimple(model, request, options);
+        },
+        async recordUsage(model, usage) {
+          await chat.commit(
+            (tx) => app.recordUsage?.(tx, chat.id, model, usage),
+            context,
+          );
+        },
         submit: (draft) => chat.submit(draft as SubmissionDraft, context),
         async busy() {
           const { tasks, submissions } = await harness.inspect(context);
@@ -166,6 +215,20 @@ export function createTreeHost(
               (s) => s.conversationId === chat.id && s.status === "queued",
             )
           );
+        },
+        async stopCompaction() {
+          const { tasks } = await harness.inspect(context);
+          const live = tasks.filter(
+            ({ record }) =>
+              record.conversationId === chat.id &&
+              record.background &&
+              record.kind === "pi.compaction",
+          );
+          for (const { record } of live) {
+            await harness.abortTask(record.id, context);
+            await harness.waitForTask(record.id, context);
+          }
+          return live.length > 0;
         },
         async wakeAt(due) {
           const { tasks } = await harness.inspect(context);
@@ -204,6 +267,7 @@ export function createTreeHost(
         ({ record }) =>
           record.background &&
           record.kind !== IDLE_WAKE_KIND &&
+          record.kind !== FIND_MODELS_KIND &&
           (record.conversationId as unknown) === id,
       ).length;
     },

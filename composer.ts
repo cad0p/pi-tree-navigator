@@ -1,0 +1,91 @@
+/**
+ * The chat's input field, for the tree pane: a message picked in the tree goes
+ * back into it, as in pi's terminal. Pi Roam gives the field only to parts of
+ * the composer, so a part that draws nothing hands it over here.
+ */
+import type { SessionId } from "@earendil-works/pi-roam/v1";
+import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
+import { useEffect } from "react";
+
+type Field = Pick<ComposerButtonProps, "insert" | "focus">;
+
+const fields = new Map<string, Field>();
+/** A text for a field the page doesn't show yet, as on a phone. */
+const waiting = new Map<string, string>();
+
+const keyOf = (session: SessionId, conversation: ConversationKey) =>
+  `${session}/${conversation}`;
+
+/** Draws nothing: the row under the composer stays hidden. */
+export function FieldPart({ where, insert, focus }: ComposerButtonProps) {
+  const { session, conversation } = where;
+  const key =
+    session === undefined || conversation === undefined
+      ? undefined
+      : keyOf(session, conversation);
+  useEffect(() => {
+    if (key === undefined) return;
+    const field = { insert, focus };
+    fields.set(key, field);
+    const text = waiting.get(key);
+    if (text !== undefined) {
+      waiting.delete(key);
+      put(field, text);
+    }
+    return () => {
+      if (fields.get(key) === field) fields.delete(key);
+    };
+  }, [key, insert, focus]);
+  return null;
+}
+
+/** The element a person types a message in, around `target`; none elsewhere. */
+export function fieldAround(target: EventTarget | null): HTMLElement | null {
+  return target instanceof Element
+    ? target.closest<HTMLElement>("[data-composer-field]")
+    : null;
+}
+
+/** Whether nothing is written in a composer's field. */
+export function isEmpty(field: HTMLElement): boolean {
+  const area = field.querySelector("textarea");
+  if (area) return area.value.trim() === "";
+  const box = field.querySelector("[contenteditable]");
+  // A chip (a mention, a picture) counts as written.
+  return (
+    !box ||
+    (box.textContent?.trim() === "" &&
+      box.querySelector("[contenteditable=false], img") === null)
+  );
+}
+
+function put(field: Field, text: string): void {
+  const shown = document.querySelectorAll<HTMLElement>("[data-composer-field]");
+  let element: HTMLElement | null | undefined = shown[0];
+  if (shown.length !== 1) {
+    // Several chats side by side: the one that takes the focus is ours.
+    field.focus();
+    element = fieldAround(document.activeElement);
+  }
+  if (element && isEmpty(element)) field.insert(text);
+}
+
+/** Put `text` in the chat's field, unless something is written there. */
+export function giveBack(
+  session: SessionId,
+  conversation: ConversationKey,
+  text: string,
+): void {
+  const key = keyOf(session, conversation);
+  const field = fields.get(key);
+  if (field) put(field, text);
+  else waiting.set(key, text);
+}
+
+export function focusField(
+  session: SessionId,
+  conversation: ConversationKey,
+): void {
+  fields.get(keyOf(session, conversation))?.focus();
+}

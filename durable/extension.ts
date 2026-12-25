@@ -10,6 +10,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type {
   AnyTask,
   CommitOptions,
+  ConversationId,
   Extension,
   GenerationHooks,
   HookApi,
@@ -26,6 +27,8 @@ import { Chat, type ChatKit, type TaskDoor } from "./chat.ts";
 import {
   allEntries,
   createTreeHost,
+  FIND_MODELS_KIND,
+  type FindModels,
   type HarnessHost,
   IDLE_WAKE_KIND,
   type IdleWake,
@@ -86,7 +89,24 @@ type Runtime = HookApi & {
   ): Promise<T>;
 };
 
+/** The extension, and its chats for a person who looks at the tree. */
+export interface Tree {
+  readonly extension: Extension;
+  /** The chat, or undefined when the harness has no such conversation. */
+  open(id: number): Promise<Chat | undefined>;
+}
+
 export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
+  return createTree(app, kit).extension;
+}
+
+export function createTree(
+  app: HarnessHost & {
+    /** A chat's tree has other rows now, or will have at the next look. */
+    changed?(id: number): void;
+  },
+  kit: ChatKit,
+): Tree {
   let models: HookApi["models"] | undefined;
   /** Sleeps until the idle rewind is due. The sleep is stored, so it survives a restart. */
   const idleWake = {
@@ -117,7 +137,27 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
       abort: endAborted,
     },
   } as unknown as IdleWake;
-  const host = createTreeHost(app, () => models, idleWake);
+  const findModels = {
+    definition: {
+      name: FIND_MODELS_KIND,
+      version: 1,
+      initial: () => ({ phase: "find" }),
+      phases: {
+        find: (_task: unknown, runtime: Runtime, context: Context) => {
+          models = runtime.models;
+          return runtime.commit(
+            () => ({
+              status: "terminal",
+              outcome: { status: "completed", result: null },
+            }),
+            context,
+          );
+        },
+      },
+      abort: endAborted,
+    },
+  } as unknown as FindModels;
+  const host = createTreeHost(app, () => models, idleWake, findModels);
   const chats = new Map<number, Chat>();
 
   const forget = () => {
@@ -201,6 +241,7 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
         door,
         [...agent.tools, ...agent.callable].map(({ name }) => name),
       );
+      app.changed?.(chat.id);
       return messages && { messages };
     },
     async beforeProviderRequest({ payload }, api, context) {
@@ -229,6 +270,7 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
         unanswered === "reset" ||
         (end.kind === "answered" && end.cut === "aborted");
       await chat?.runEnded(aborted, unanswered !== undefined && !aborted);
+      app.changed?.(api.conversationId as unknown as number);
     },
   };
 
@@ -252,7 +294,7 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
     },
   };
 
-  return {
+  const extension: Extension = {
     name: EXTENSION_NAME,
     tools: [tool],
     sections: [
@@ -270,6 +312,18 @@ export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
       { task: "pi.generation", handlers: generation },
       { task: "pi.tool", handlers: calls },
     ],
-    tasks: [END_RUN, idleWake],
+    tasks: [END_RUN, idleWake, findModels],
+  };
+  return {
+    extension,
+    async open(id) {
+      const harness = app.harness();
+      const chat = await harness?.conversation(
+        id as ConversationId,
+        app.context,
+      );
+      if (!harness || !chat) return undefined;
+      return chatOf(id, (await chat.agent(app.context)).cwd);
+    },
   };
 }

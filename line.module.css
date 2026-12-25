@@ -14,6 +14,13 @@
 	display: none;
 }
 
+/* On a phone the end says how much was left out: a second line, not "…". */
+.mark {
+	white-space: normal;
+	text-align: center;
+	text-wrap: balance;
+}
+
 .jump {
 	margin: 0;
 	padding: 0;

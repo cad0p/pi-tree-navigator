@@ -26,6 +26,7 @@ import {
 } from "../node_modules/@earendil-works/pi-ai/dist/utils/overflow.js";
 import {
   collectEntriesForBranchSummary,
+  generateBranchSummary,
   prepareBranchEntries,
 } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/branch-summarization.js";
 import {
@@ -123,6 +124,34 @@ export function bindCore(options: {
     orderToolResults: (messages) => orderToolResults(messages),
     contextUsage,
     promptCacheLifetime,
+    async summarizeBranch(
+      sm,
+      from,
+      to,
+      { model, stream, signal, instructions },
+    ) {
+      const { entries } = collectEntriesForBranchSummary(sm, from, to);
+      if (entries.length === 0) return undefined;
+      const own = settings();
+      const result = await generateBranchSummary(entries, {
+        model,
+        signal,
+        customInstructions: instructions,
+        reserveTokens: own.getBranchSummarySettings().reserveTokens,
+        streamFn: stream,
+        retry: own.getRetrySettings(),
+      });
+      if (result.aborted) return { aborted: true };
+      if (result.error) return { error: result.error };
+      return {
+        summary: result.summary ?? "",
+        details: {
+          readFiles: result.readFiles ?? [],
+          modifiedFiles: result.modifiedFiles ?? [],
+        },
+        usage: result.usage,
+      };
+    },
     readBackgroundWorkPolicy: (policy) =>
       readBackgroundWorkPolicy({ ...policy, agentDir: options.agentDir }),
   };
