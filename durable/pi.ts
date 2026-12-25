@@ -14,6 +14,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { bindPi } from "../extensions/navigate-tree/pi-kit.ts";
+import {
+  evaluateCacheWarming,
+  getPromptCacheTtlMs,
+  isCacheWarmingReplayable,
+} from "../node_modules/@earendil-works/pi-ai/dist/cache-warming.js";
 import { calculateCost } from "../node_modules/@earendil-works/pi-ai/dist/models.js";
 import {
   isContextOverflow,
@@ -91,7 +96,10 @@ export function bindCore(options: {
     convertToLlm,
     createPiSettings: settings,
     estimateTokens,
+    evaluateCacheWarming,
     getAgentDir: () => options.agentDir,
+    getPromptCacheTtlMs,
+    isCacheWarmingReplayable,
     isContextOverflow,
     isRecoverableLength,
     prepareBranchEntries,

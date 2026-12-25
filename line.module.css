@@ -10,6 +10,10 @@
 	cursor: pointer;
 }
 
+[data-row-key]:has(.none) {
+	display: none;
+}
+
 .jump {
 	margin: 0;
 	padding: 0;
@@ -25,7 +29,14 @@
 	color: var(--semantic-color-text-primary);
 }
 
+/* The page's own font, as Pi Roam sets it for its answers. */
 .more {
+	--semantic-typography-prose-primary-font-family: var(
+		--semantic-typography-ui-primary-font-family
+	);
+	--semantic-typography-prose-secondary-font-family: var(
+		--semantic-typography-ui-secondary-font-family
+	);
 	white-space: normal;
 	padding-block: 6px;
 }

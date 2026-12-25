@@ -483,7 +483,7 @@ export class Mirror {
       this.#ownWrites.add(id);
       if (draft.kind === KINDS.start) {
         this.#foreign.set("d" + id, draft.model ?? []);
-      } else if (draft.model) {
+      } else if (draft.model?.length) {
         this.#bind(entry.id, id);
       }
       this.#noteNative({
@@ -541,7 +541,8 @@ export class Mirror {
       ...starts,
       {
         kind: KINDS.move,
-        ...(summary ? { model: this.#render(summary) } : {}),
+        // Pi Roam's page stops updating on an entry with edits and no model.
+        model: summary ? this.#render(summary) : [],
         ...(edits.length > 0 ? { edits } : {}),
         data: json({ pi, line: to.line(left) }),
       },
@@ -668,7 +669,11 @@ export class Mirror {
           target === undefined
             ? undefined
             : [this.#editOf(target, entry, batch, omitted)];
-        return [{ kind: KINDS.edit, edits, data: json({ pi: entry }) }];
+        // Pi Roam copies an entry with edits as {...entry, model}, and its page
+        // stops updating on a missing one.
+        return [
+          { kind: KINDS.edit, model: [], edits, data: json({ pi: entry }) },
+        ];
       }
       case "branch_summary":
         return this.#rewindDrafts(entry, batch, ids, omitted);
