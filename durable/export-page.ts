@@ -11,7 +11,7 @@ import { exportFromFile } from "../node_modules/@earendil-works/pi-coding-agent/
 /** pi's page reads its session as base64 of {header, entries, leafId}. */
 export const EXPORT_HOLE = "{{SESSION}}";
 
-async function makePage(): Promise<string> {
+async function makePage(themeName: string): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "pi-export-page-"));
   try {
     const session = join(dir, "session.jsonl");
@@ -20,8 +20,7 @@ async function makePage(): Promise<string> {
       session,
       `${JSON.stringify({ type: "session", version: 3, id: "hole", timestamp: new Date(0).toISOString(), cwd: "/" })}\n`,
     );
-    // pi's own theme when a person has set none.
-    await exportFromFile(session, { outputPath: page, themeName: "dark" });
+    await exportFromFile(session, { outputPath: page, themeName });
     const html = readFileSync(page, "utf8");
     const parts = html.split(/(?<=<script id="session-data"[^>]*>)[^<]*/);
     if (parts.length !== 2) throw new Error("pi's export page has changed");
@@ -31,4 +30,8 @@ async function makePage(): Promise<string> {
   }
 }
 
-export const EXPORT_PAGE: string = await makePage();
+/** The page in pi's two themes. */
+export const EXPORT_PAGES = {
+  dark: await makePage("dark"),
+  light: await makePage("light"),
+};

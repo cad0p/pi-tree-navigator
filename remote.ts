@@ -3,12 +3,14 @@ import {
   bool,
   int,
   method,
+  nul,
   obj,
   oneOf,
   opt,
   Session,
   SessionId,
   str,
+  union,
   unknown,
 } from "@earendil-works/pi-roam/v1";
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
@@ -50,10 +52,15 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
     /** The full text of an entry; null when it has none. */
     text: method(obj(At), unknown()),
     /** pi's export page, {html, hole}: the session goes where `hole` stands. */
-    exportPage: method(obj({}), unknown()),
-    /** The session for that page, from entry `from` on (`ExportPiece`). */
+    exportPage: method(obj({ theme: oneOf("dark", "light") }), unknown()),
+    /** A piece of the chat for a download (`ExportAsk`, `ExportPiece`). */
     exported: method(
-      obj({ conversation: ConversationKey, from: int({ min: 0 }) }),
+      obj({
+        conversation: ConversationKey,
+        jsonl: bool(),
+        from: int({ min: 0 }),
+        leaf: opt(union([str({ max: 100 }), nul()])),
+      }),
       unknown(),
     ),
     /** Go to an entry (`MoveAnswer`), stopping a running answer first. */

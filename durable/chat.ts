@@ -70,6 +70,10 @@ import {
 export interface ChatKit extends MirrorKit {
   orderToolResults(messages: Message[]): Message[];
   contextUsage(sm: SessionManager, model: Model<Api>): ContextUsage | undefined;
+  /** pi's session file of a branch. */
+  serializeBranch(
+    sm: Pick<SessionManager, "getSessionId" | "getCwd" | "getBranch">,
+  ): string;
   readBackgroundWorkPolicy: BackgroundWorkApi["readBackgroundWorkPolicy"];
   /** Minutes the provider keeps the model's prompt cache; undefined: unknown. */
   promptCacheLifetime(model: Model<Api>): number | undefined;
@@ -107,9 +111,18 @@ export type MoveAnswer =
     }
   | { readonly kind: "failed"; readonly error: string };
 
+export interface ExportAsk {
+  readonly jsonl: boolean;
+  /** Where to go on: the last piece's `next`, else 0. */
+  readonly from: number;
+  /** The first piece's `leaf`. */
+  readonly leaf?: string | null;
+}
+
 export interface ExportPiece {
-  /** The file's name. */
+  /** The file's name, without its ending. */
   readonly name: string;
+  readonly leaf: string | null;
   readonly text: string;
   readonly next?: number;
 }
@@ -982,20 +995,39 @@ export class Chat {
   }
 
   /**
-   * What pi's export page reads, {header, leafId, entries} as JSON, in pieces:
-   * `from` is the entry to go on with, and the last piece names no next one.
+   * The chat for a download, in pieces: `jsonl` is pi's session file of the
+   * branch the chat stands on, else what pi's export page reads, {header,
+   * leafId, entries} as JSON. The first piece names the leaf; the others ask
+   * for the same one, so a chat that goes on meanwhile changes nothing.
    */
-  exported(from: number): Promise<ExportPiece> {
+  exported(ask: ExportAsk): Promise<ExportPiece> {
     return this.#locked(async () => {
       await this.#refresh();
       const { sm } = this.#mirror;
+      const { from, jsonl } = ask;
+      const leaf = ask.leaf === undefined ? sm.getLeafId() : ask.leaf;
       const entries = sm.getEntries();
       // The mirror's own header has the time of the replay.
       const timestamp = entries[0]?.timestamp ?? new Date().toISOString();
       const header = { ...sm.getHeader(), timestamp };
+      // pi's own name for the file.
+      const name = `pi-session-${timestamp.replace(/[:.]/g, "-")}_${header.id}`;
+      if (jsonl) {
+        const text = this.#kit.serializeBranch({
+          getSessionId: () => sm.getSessionId(),
+          getCwd: () => sm.getCwd(),
+          getBranch: () =>
+            leaf === null
+              ? []
+              : sm.getBranch(leaf).map((entry) => this.#asTyped(entry)),
+        });
+        const next = from + PIECE_MAX;
+        const piece = { name, leaf, text: text.slice(from, next) };
+        return next < text.length ? { ...piece, next } : piece;
+      }
       let text =
         from === 0
-          ? `{"header":${JSON.stringify(header)},"leafId":${JSON.stringify(sm.getLeafId())},"entries":[`
+          ? `{"header":${JSON.stringify(header)},"leafId":${JSON.stringify(leaf)},"entries":[`
           : "";
       let next = from;
       while (next < entries.length && text.length < PIECE_MAX) {
@@ -1003,11 +1035,9 @@ export class Chat {
         text += (next === 0 ? "" : ",") + JSON.stringify(entry);
         next++;
       }
-      // pi's own name for the file.
-      const name = `pi-session-${timestamp.replace(/[:.]/g, "-")}_${header.id}.html`;
       return next < entries.length
-        ? { name, text, next }
-        : { name, text: `${text}]}` };
+        ? { name, leaf, text, next }
+        : { name, leaf, text: `${text}]}` };
     });
   }
 

@@ -345,7 +345,7 @@ The command menu's "Download chat and system prompt" is the CLI's `/export`: pi'
 
 What differs from the CLI:
 
-- The exported page is always in pi's dark theme, has a name of its own, and shows the calls of other tools than pi's as plain text.
+- The exported page has the look (light or dark) the person has on in Pi Roam, and shows the calls of other tools than pi's as plain text.
 - What a rewind or a person leaves behind stays on screen, above a line that says so.
 - The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no token count on a compaction. `doubleEscapeAction: "fork"` does nothing.
 - A message sent while the summary of a branch is written waits, as in the CLI, and is sent from the new place. When the summary fails or is cancelled it stays queued; here the next message, or an agent in the background that ends, takes it along, where the CLI keeps it until the next move or compaction.
