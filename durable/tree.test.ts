@@ -117,13 +117,12 @@ async function say(root: Conversation, content: string) {
 
 /** The messages that wait for the chat. */
 async function waiting(root: Conversation) {
-  const { items } = await root.commit(
-    (tx) => tx.doc(InboxDoc, root.id).then((inbox) => structuredClone(inbox)),
-    context,
-  );
-  return items.map((item) =>
-    item.mode === "write" ? "a write" : item.content,
-  );
+  return await root.commit(async (tx) => {
+    const { items } = await tx.doc(InboxDoc, root.id);
+    return items.map((item) =>
+      item.mode === "write" ? "a write" : String(item.content),
+    );
+  }, context);
 }
 
 async function until(done: () => Promise<boolean>) {
@@ -503,7 +502,7 @@ describe("a person in the tree", () => {
     const { root, chat, script } = opened;
     await talk(opened, 1, 3);
     script(async () => {
-      void say(root, "late");
+      void say(root, "late").catch(() => {});
       await until(async () => (await waiting(root)).length === 1);
       return fauxAssistantMessage("", {
         stopReason: "error",
@@ -542,7 +541,7 @@ describe("a person in the tree", () => {
     const { root, chat, script } = opened;
     await talk(opened, 1, 3);
     script(async () => {
-      void say(root, "late");
+      void say(root, "late").catch(() => {});
       await until(async () => (await waiting(root)).length === 1);
       return fauxAssistantMessage("", { stopReason: "error" });
     });
