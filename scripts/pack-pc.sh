@@ -4,8 +4,9 @@
 #
 # Everything goes out as source but three files: durable/pi.ts and
 # durable/roam-accounts.ts are bundled with what they import, because neither
-# app has pi's packages, and durable/export-page.ts goes out as the page it makes. extensions/ stays outside the bundles: the core and
-# pi-kit.ts must exist once.
+# app has pi's packages, and durable/export-page.ts goes out as the page it
+# makes. extensions/ stays outside the bundles: the core and pi-kit.ts must
+# exist once.
 #
 # Reproducible: sorted names, fixed owner, mode and mtime, gzip without a name.
 #
