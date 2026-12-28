@@ -177,7 +177,10 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     if (close) next.add(id);
     else next.delete(id);
     setFolded(next);
-    if (!picked) setSelected(id);
+    if (picked) return;
+    setSelected(id);
+    // The keys go on from here after a press, too.
+    if (!narrow) input.current?.focus();
   };
 
   const choose = (row: TreeRow | undefined) => {
