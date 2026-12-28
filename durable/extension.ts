@@ -27,14 +27,13 @@ import { Chat, type ChatKit, type TaskDoor } from "./chat.ts";
 import {
   allEntries,
   createTreeHost,
-  FIND_MODELS_KIND,
-  type FindModels,
   type HarnessHost,
   IDLE_WAKE_KIND,
   type IdleWake,
   modelOf,
-  writerOf,
 } from "./harness.ts";
+import { createMoveTask, freeChat, type RunDocs } from "./move-task.ts";
+import { writerOf } from "./writer.ts";
 
 export const EXTENSION_NAME = "pi-tree-navigator";
 /** A chat nobody used for this long is dropped, and replayed when needed. */
@@ -104,6 +103,8 @@ export function createTree(
   app: HarnessHost & {
     /** A chat's tree has other rows now, or will have at the next look. */
     changed?(id: number): void;
+    /** pi-durable's documents, in an app where a person moves in the tree. */
+    readonly docs?: RunDocs;
   },
   kit: ChatKit,
 ): Tree {
@@ -137,27 +138,27 @@ export function createTree(
       abort: endAborted,
     },
   } as unknown as IdleWake;
-  const findModels = {
-    definition: {
-      name: FIND_MODELS_KIND,
-      version: 1,
-      initial: () => ({ phase: "find" }),
-      phases: {
-        find: (_task: unknown, runtime: Runtime, context: Context) => {
-          models = runtime.models;
-          return runtime.commit(
-            () => ({
-              status: "terminal",
-              outcome: { status: "completed", result: null },
-            }),
-            context,
-          );
-        },
+  const { docs } = app;
+  const moves = docs && {
+    docs,
+    task: createMoveTask({
+      docs,
+      models: (now) => {
+        models = now;
       },
-      abort: endAborted,
-    },
-  } as unknown as FindModels;
-  const host = createTreeHost(app, () => models, idleWake, findModels);
+      move: (id, cwd, order, hold) => {
+        app.changed?.(id);
+        return chatOf(id, cwd).summarizeAndGo(order, hold);
+      },
+      ended: (id, answer) => {
+        if (answer.kind === "failed") {
+          app.notify(id, `Summarizing failed: ${answer.error}`, "error");
+        }
+        app.changed?.(id);
+      },
+    }),
+  };
+  const host = createTreeHost(app, () => models, idleWake, moves);
   const chats = new Map<number, Chat>();
 
   const forget = () => {
@@ -324,7 +325,7 @@ export function createTree(
       { task: "pi.generation", handlers: generation },
       { task: "pi.tool", handlers: calls },
     ],
-    tasks: [END_RUN, idleWake, findModels],
+    tasks: [END_RUN, idleWake, ...(moves ? [moves.task] : [])],
   };
   return {
     extension,
@@ -335,6 +336,7 @@ export function createTree(
         app.context,
       );
       if (!harness || !chat) return undefined;
+      if (docs) await freeChat(harness, docs, chat.id, app.context);
       return chatOf(id, (await chat.agent(app.context)).cwd);
     },
   };

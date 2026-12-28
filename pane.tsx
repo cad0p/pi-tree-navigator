@@ -11,7 +11,7 @@ import {
   Text,
   TextArea,
 } from "@earendil-works/elanor-react";
-import { type SessionId, withAbortSignal } from "@earendil-works/pi-roam/v1";
+import type { Context, SessionId } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   type Access,
@@ -29,6 +29,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useRef,
   useState,
@@ -46,6 +47,8 @@ type TreeAnswer = TreeView & {
   readonly exact: boolean;
   readonly filter: TreeFilter;
   readonly skipPrompt: boolean;
+  /** The entry a move goes to whose summary is being written. */
+  readonly moving: string | null;
 };
 
 type Reader = Access<typeof TreeRemote, "read">;
@@ -156,6 +159,17 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
   // As in pi: the last row, when the one it stands at is not among them.
   const at = found < 0 ? Math.max(0, rows.length - 1) : found;
 
+  const moving = answer?.moving ?? undefined;
+  // A move goes on without the page that asked for it: any page shows it.
+  const asking =
+    moving === undefined || picked?.id === moving
+      ? picked
+      : (rows.find((row) => row.id === moving) ?? {
+          id: moving,
+          text: "",
+          label: undefined,
+        });
+
   const choose = (row: TreeRow | undefined) => {
     if (!row) return;
     setSelected(row.id);
@@ -247,19 +261,20 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
           rows={rows}
         />
       )}
-      {picked && answer ? (
+      {asking && answer ? (
         <Foot
-          already={answer.stay && picked.id === answer.here}
+          already={answer.stay && asking.id === answer.here}
           conversation={conversation}
-          key={picked.id}
+          key={asking.id}
           mover={mover}
+          moving={moving === asking.id}
           onBack={() => {
             setPicked(undefined);
             if (!narrow) input.current?.focus();
           }}
           onDone={done}
           reader={reader}
-          row={picked}
+          row={asking}
           skipPrompt={answer.skipPrompt}
         />
       ) : rows.length > 0 ? (
@@ -447,10 +462,12 @@ function FilterPicker({
 }
 
 interface FootProps {
-  readonly row: TreeRow;
+  readonly row: Pick<TreeRow, "id" | "text" | "label">;
   readonly conversation: ConversationKey;
   readonly reader: Reader;
   readonly mover: Mover | undefined;
+  /** A move to it is under way, whoever asked for it. */
+  readonly moving: boolean;
   /** The chat stands there: nothing to ask. */
   readonly already: boolean;
   readonly skipPrompt: boolean;
@@ -467,8 +484,9 @@ function Foot(props: FootProps) {
   const [step, setStep] = useState<Step>("ask");
   const [words, setWords] = useState("");
   const [note, setNote] = useState<string>();
-  const [summarizing, setSummarizing] = useState<AbortController>();
+  const [summarizing, setSummarizing] = useState(false);
   const moving = useAction(mover);
+  const stopping = useAction(mover);
   const small = useAction(reader);
   const first = useRef<HTMLButtonElement>(null);
   const at = { conversation, id: row.id };
@@ -478,27 +496,20 @@ function Foot(props: FootProps) {
     if (step === "ask") first.current?.focus();
   }, [step]);
 
-  const go = async (summarize: boolean, instructions?: string) => {
-    if (!mover) return;
-    const stop = summarize ? new AbortController() : undefined;
-    setSummarizing(stop);
+  const wait = async (
+    summary: boolean,
+    call: (ctx: Context) => Promise<unknown>,
+  ) => {
+    setSummarizing(summary);
     setNote(undefined);
-    const result = await moving.run(async (ctx) => {
-      try {
-        return await mover.goTo(
-          { ...at, summarize, ...(instructions ? { instructions } : {}) },
-          stop ? withAbortSignal(stop.signal, ctx) : ctx,
-        );
-      } catch (error) {
-        // Cancelled here: no failure to show.
-        if (stop?.signal.aborted) return { kind: "cancelled" };
-        throw error;
-      }
-    });
-    setSummarizing(undefined);
+    const result = await moving.run(call);
+    if (result.kind === "busy") return;
+    setSummarizing(false);
     if (result.kind !== "done") return;
-    // Cast: `goTo` answers a MoveAnswer, `unknown` on the wire.
-    const answer = result.value as MoveAnswer;
+    // Cast: both calls answer a MoveAnswer, `unknown` on the wire.
+    const answer = result.value as MoveAnswer | null;
+    // It had ended before this page asked.
+    if (!answer) return props.onBack();
     switch (answer.kind) {
       case "moved":
         return props.onDone(t("moved"), answer.text);
@@ -509,17 +520,28 @@ function Foot(props: FootProps) {
       case "failed":
         return setNote(t("failed", answer.error));
       case "refused":
-        return setNote(
-          t(
-            answer.why === "working"
-              ? "working"
-              : answer.why === "gone"
-                ? "gone"
-                : "newMessage",
-          ),
-        );
+        return setNote(t(answer.why === "moving" ? "underWay" : answer.why));
     }
   };
+  const go = async (summarize: boolean, instructions?: string) => {
+    if (!mover) return;
+    await wait(summarize, (ctx) =>
+      mover.goTo(
+        { ...at, summarize, ...(instructions ? { instructions } : {}) },
+        ctx,
+      ),
+    );
+  };
+  // Asked for on another page, or before this one was loaded again.
+  const join = useEffectEvent(() => {
+    // The page that asked has its answer coming.
+    if (mover && !moving.pending) {
+      void wait(true, (ctx) => mover.moveEnd({ conversation }, ctx));
+    }
+  });
+  useEffect(() => {
+    if (props.moving) join();
+  }, [props.moving]);
   const copy = async () => {
     const result = await small.run(async (ctx) => {
       const text = await reader.text(at, ctx);
@@ -536,8 +558,9 @@ function Foot(props: FootProps) {
     if (result.kind === "done") props.onBack();
   };
   const back = () => {
-    if (summarizing) summarizing.abort();
-    else if (step === "ask") props.onBack();
+    if (summarizing) {
+      void stopping.run((ctx) => mover?.cancelMove({ conversation }, ctx));
+    } else if (step === "ask") props.onBack();
     else setStep("ask");
   };
 
@@ -661,6 +684,7 @@ function Foot(props: FootProps) {
         </Text>
       ) : null}
       {moving.error ? <ErrorLine text={moving.error} /> : null}
+      {stopping.error ? <ErrorLine text={stopping.error} /> : null}
       {small.error ? <ErrorLine text={small.error} /> : null}
     </section>
   );
