@@ -15,7 +15,9 @@ import type { Context, SessionId } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   type Access,
+  ChevronRightIcon,
   ErrorLine,
+  ExpandMoreIcon,
   NotAvailable,
   useAction,
   useHeld,
@@ -31,12 +33,14 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { focusField, giveBack } from "./composer.ts";
 import type { MoveAnswer } from "./durable/chat.ts";
 import type { TreeFilter, TreeRow, TreeView } from "./durable/tree.ts";
+import { foldRows, type Shown } from "./folds.ts";
 import { messages } from "./messages.ts";
 import styles from "./pane.module.css";
 import { TreeRemote } from "./remote.ts";
@@ -66,6 +70,7 @@ const FILTERS = [
 const ROW = { desktop: 28, phone: 44 };
 /** Rows drawn above and below the ones in sight. */
 const SPARE = 10;
+const NONE: ReadonlySet<string> = new Set();
 /** The wait after a key in the search. */
 const SEARCH_MS = 150;
 /** Lines deeper than this would leave no room for the text. */
@@ -112,20 +117,22 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
   const narrow = useNarrowViewport();
   const tabs = useSessionTabs();
   const [filter, setFilter] = useState<TreeFilter>();
-  const [search, setSearch] = useState("");
+  const [typed, setSearch] = useState("");
   const [asked, setAsked] = useState("");
   const [answer, setAnswer] = useState<TreeAnswer>();
   const [selected, setSelected] = useState<string | null>(null);
   /** The row the questions at the foot are about. */
   const [picked, setPicked] = useState<FootProps["row"]>();
   const [said, setSaid] = useState<string>();
+  /** The rows folded, by id. */
+  const [folded, setFolded] = useState(NONE);
   const input = useRef<HTMLInputElement>(null);
   const reading = useAction(reader);
 
   useEffect(() => {
-    const timer = setTimeout(() => setAsked(search), SEARCH_MS);
+    const timer = setTimeout(() => setAsked(typed), SEARCH_MS);
     return () => clearTimeout(timer);
-  }, [search]);
+  }, [typed]);
 
   useEffect(() => {
     let current = true;
@@ -154,17 +161,38 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     if (!narrow) input.current?.focus();
   }, [narrow]);
 
-  const rows = answer?.rows ?? [];
-  const found = rows.findIndex((row) => row.id === (selected ?? answer?.here));
+  const rows = answer?.rows;
+  const folds = useMemo(() => foldRows(rows ?? [], folded), [rows, folded]);
+  const { shown } = folds;
+  const found = folds.indexOf(selected ?? answer?.here ?? "");
   // As in pi: the last row, when the one it stands at is not among them.
-  const at = found < 0 ? Math.max(0, rows.length - 1) : found;
+  const at = found < 0 ? Math.max(0, shown.length - 1) : found;
+  const here = answer?.here ? shown[folds.indexOf(answer.here)] : undefined;
+  const time = useNamed();
+
+  // As in pi, other rows come unfolded.
+  const search = (words: string) => {
+    setSearch(words);
+    setFolded(NONE);
+  };
+  const fold = (id: string, close: boolean) => {
+    const next = new Set(folded);
+    if (close) next.add(id);
+    else next.delete(id);
+    setFolded(next);
+    // The foot is about its own row, and keeps the keys.
+    if (picked) return;
+    setSelected(id);
+    // The keys go on from here after a press, too.
+    if (!narrow) input.current?.focus();
+  };
 
   const moving = answer?.moving ?? undefined;
   // A move goes on without the page that asked for it: any page shows it.
   const asking =
     moving === undefined || picked?.id === moving
       ? picked
-      : (rows.find((row) => row.id === moving) ?? {
+      : (rows?.find((row) => row.id === moving) ?? {
           id: moving,
           text: "",
           label: undefined,
@@ -184,7 +212,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     setPicked(undefined);
     setSelected(null);
     // The new place may not be among the rows found.
-    setSearch("");
+    search("");
     setAsked("");
     setSaid(words);
     if (text) giveBack(session, conversation, text);
@@ -198,17 +226,25 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
       (event.target as Element).getAttribute("role") === "tree";
     if (!own || event.nativeEvent.isComposing) return;
     const page = 10;
+    const select = (to: number) => setSelected(shown[to]?.row.id ?? null);
     const to = {
       // pi's list goes round at its ends.
-      ArrowUp: at === 0 ? rows.length - 1 : at - 1,
-      ArrowDown: at === rows.length - 1 ? 0 : at + 1,
+      ArrowUp: at === 0 ? shown.length - 1 : at - 1,
+      ArrowDown: at === shown.length - 1 ? 0 : at + 1,
       PageUp: Math.max(0, at - page),
-      PageDown: Math.min(rows.length - 1, at + page),
+      PageDown: Math.min(shown.length - 1, at + page),
     }[event.key];
-    if (to !== undefined) setSelected(rows[to]?.id ?? null);
-    else if (event.key === "Enter") choose(rows[at]);
+    const now = shown[at];
+    if (to !== undefined) select(to);
+    else if ((event.ctrlKey || event.altKey) && event.key === "ArrowLeft") {
+      if (now?.fold === "open") fold(now.row.id, true);
+      else select(folds.segmentStart(at));
+    } else if ((event.ctrlKey || event.altKey) && event.key === "ArrowRight") {
+      if (now?.fold === "folded") fold(now.row.id, false);
+      else select(folds.segmentEnd(at));
+    } else if (event.key === "Enter") choose(now?.row);
     else if (event.key === "Escape") {
-      if (search) setSearch("");
+      if (typed) search("");
       else toChat();
     } else return;
     event.preventDefault();
@@ -222,14 +258,17 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
           aria-controls="pc-tree"
           aria-label={t("search")}
           density="compact"
-          onValueChange={setSearch}
+          onValueChange={search}
           placeholder={t("search")}
           ref={input}
           rootClassName={styles.search}
-          value={search}
+          value={typed}
         />
         <FilterPicker
-          onPick={setFilter}
+          onPick={(next) => {
+            setFilter(next);
+            setFolded(NONE);
+          }}
           value={answer?.filter ?? filter ?? "default"}
         />
       </div>
@@ -239,7 +278,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
         ) : (
           <Text className={styles.note}>{t("loading")}</Text>
         )
-      ) : rows.length === 0 ? (
+      ) : shown.length === 0 ? (
         <EmptyState.Root>
           <EmptyState.Body>
             <EmptyState.Copy>
@@ -254,11 +293,16 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
           // Among a few rows picked out, the nearest is not where the chat is.
           here={
             answer.exact || (!asked && answer.filter !== "labeled-only")
-              ? answer.here
-              : null
+              ? here
+              : undefined
           }
+          inside={here?.row.id !== answer.here}
+          onFold={fold}
           onPick={choose}
-          rows={rows}
+          rows={shown}
+          time={time}
+          // Picked out by name, a row says when it got it.
+          times={answer.filter === "labeled-only"}
         />
       )}
       {asking && answer ? (
@@ -272,35 +316,69 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
             setPicked(undefined);
             if (!narrow) input.current?.focus();
           }}
+          named={time(asking)}
           onDone={done}
           onJoin={() => setPicked(asking)}
           reader={reader}
           row={asking}
           skipPrompt={answer.skipPrompt}
         />
-      ) : rows.length > 0 ? (
+      ) : shown.length > 0 ? (
         <div className={styles.status} role="status">
-          <span>{said}</span>
-          <span>{t("count", at + 1, rows.length)}</span>
+          <span>{said ?? time(shown[at]?.row)}</span>
+          <span>{t("count", at + 1, shown.length)}</span>
         </div>
       ) : null}
     </div>
   );
 }
 
+type When = (row: Pick<TreeRow, "namedAt"> | undefined) => string | undefined;
+
+/** Says when a row got its name: the time alone today, as pi does, else the day too. */
+function useNamed(): When {
+  const { t, locale } = useMessages(messages);
+  return (row) => {
+    if (row?.namedAt === undefined) return undefined;
+    const at = new Date(row.namedAt);
+    const now = new Date();
+    const time = at.toLocaleTimeString(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    if (at.toDateString() === now.toDateString()) return t("named", time);
+    const day = at.toLocaleDateString(locale, {
+      day: "numeric",
+      month: "short",
+      ...(at.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+    });
+    return t("named", `${day}, ${time}`);
+  };
+}
+
 /** Only the rows in sight, at their places in a list of the full height. */
 function Rows({
   rows,
   here,
+  inside,
   at,
   height,
+  time,
+  times,
   onPick,
+  onFold,
 }: {
-  readonly rows: readonly TreeRow[];
-  readonly here: string | null;
+  readonly rows: readonly Shown[];
+  /** The row the chat stands at, or the folded one over it. */
+  readonly here: Shown | undefined;
+  readonly inside: boolean;
   readonly at: number;
   readonly height: number;
+  readonly time: When;
+  /** Each row shows when it got its name. */
+  readonly times: boolean;
   readonly onPick: (row: TreeRow) => void;
+  readonly onFold: (id: string, close: boolean) => void;
 }) {
   const { t } = useMessages(messages);
   const box = useRef<HTMLDivElement>(null);
@@ -339,9 +417,17 @@ function Rows({
     rows.length,
     Math.ceil((view.top + view.size) / height) + SPARE,
   );
+  // One root folds with the keys only, as in pi: that is the whole chat.
+  const roots = rows.filter(({ row }) => row.above === null).length;
+  const cell = ({ row, fold }: Shown) =>
+    row.lines === "" && fold && (roots > 1 || fold === "folded")
+      ? " "
+      : row.lines;
   return (
     <div
-      aria-activedescendant={rows[at] ? `pc-tree-${rows[at].id}` : undefined}
+      aria-activedescendant={
+        rows[at] ? `pc-tree-${rows[at].row.id}` : undefined
+      }
       aria-label={t("title")}
       className={styles.rows}
       id="pc-tree"
@@ -360,10 +446,11 @@ function Rows({
         role="presentation"
         style={{ blockSize: rows.length * height }}
       >
-        {rows.slice(from, to).map((row, i) => (
+        {rows.slice(from, to).map(({ row, fold, hides }, i) => (
           // biome-ignore lint/a11y/useKeyWithClickEvents: the pane takes the keys.
           <div
-            aria-current={row.id === here ? "true" : undefined}
+            aria-current={row === here?.row && !inside ? "true" : undefined}
+            aria-expanded={fold ? fold === "open" : undefined}
             aria-level={row.lines.length + 1}
             aria-posinset={from + i + 1}
             aria-selected={from + i === at}
@@ -380,15 +467,47 @@ function Rows({
             tabIndex={-1}
             title={row.text}
           >
-            <Lines lines={row.lines} />
+            <Lines lines={cell({ row, fold, hides })}>
+              {fold ? (
+                <button
+                  aria-label={t(fold === "open" ? "fold" : "unfold")}
+                  className={styles.fold}
+                  data-tree-fold={fold}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onFold(row.id, fold === "open");
+                  }}
+                  // A press leaves the keys where they are.
+                  onMouseDown={(event) => event.preventDefault()}
+                  tabIndex={-1}
+                  title={t(fold === "open" ? "fold" : "unfold")}
+                  type="button"
+                >
+                  {fold === "open" ? <ExpandMoreIcon /> : <ChevronRightIcon />}
+                </button>
+              ) : null}
+            </Lines>
             <span aria-hidden className={styles.dot} />
             {row.label ? (
-              <span className={styles.label}>[{row.label}]</span>
+              <span
+                className={styles.label}
+                title={[row.label, time(row)].filter(Boolean).join("\n")}
+              >
+                [{row.label}]
+              </span>
             ) : null}
             <Lead kind={row.kind} />
             <span className={styles.text}>{row.text}</span>
-            {row.id === here ? (
-              <span className={styles.here}>{t("here")}</span>
+            {hides > 0 ? (
+              <span className={styles.hides}>{t("hides", hides)}</span>
+            ) : null}
+            {times && row.namedAt !== undefined ? (
+              <span className={styles.hides}>{time(row)}</span>
+            ) : null}
+            {row === here?.row ? (
+              <span className={styles.here}>
+                {t(inside ? "within" : "here")}
+              </span>
             ) : null}
           </div>
         ))}
@@ -405,12 +524,33 @@ function Lead({ kind }: { readonly kind: TreeRow["kind"] }) {
   return <span className={styles.lead}>{t(word)}</span>;
 }
 
-/** The branch lines left of a row; of a very deep one, the nearest ones. */
-function Lines({ lines }: { readonly lines: string }) {
-  const shown = [...lines].slice(-MAX_LINES);
-  return shown.map((line, i) => (
-    <span aria-hidden className={styles.line} data-line={line} key={i} />
-  ));
+/**
+ * The branch lines left of a row; of a very deep one, the nearest ones. The
+ * last one, at the row itself, holds what folds it.
+ */
+function Lines({
+  lines,
+  children,
+}: {
+  readonly lines: string;
+  readonly children: ReactNode;
+}) {
+  // Two at a time: the lines stand at every other place, and stay in line so.
+  const cut = 2 * Math.ceil(Math.max(0, lines.length - MAX_LINES) / 2);
+  const shown = [...lines].slice(cut);
+  return shown.map((line, i) => {
+    const mark = i === shown.length - 1 ? children : null;
+    return (
+      <span
+        aria-hidden={mark ? undefined : true}
+        className={styles.line}
+        data-line={line}
+        key={i}
+      >
+        {mark}
+      </span>
+    );
+  });
 }
 
 function FilterPicker({
@@ -463,7 +603,9 @@ function FilterPicker({
 }
 
 interface FootProps {
-  readonly row: Pick<TreeRow, "id" | "text" | "label">;
+  readonly row: Pick<TreeRow, "id" | "text" | "label" | "namedAt">;
+  /** When it got its name, in words. */
+  readonly named: string | undefined;
   readonly conversation: ConversationKey;
   readonly reader: Reader;
   readonly mover: Mover | undefined;
@@ -597,6 +739,7 @@ function Foot(props: FootProps) {
       }}
     >
       <p className={styles.picked}>{row.text}</p>
+      {props.named ? <Text className={styles.note}>{props.named}</Text> : null}
       {moving.pending ? (
         <div className={styles.choices}>
           <Text className={styles.note} role="status">

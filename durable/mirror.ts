@@ -196,6 +196,8 @@ export class Mirror {
   readonly #heads: { id: number; head: number }[] = [];
   /** The model messages of another writer's compaction, by its pi entry id. */
   readonly #foreign = new Map<string, readonly Message[]>();
+  /** When each named entry got its name, in milliseconds. */
+  readonly #named = new Map<string, number>();
   #out: PiEntry[] = [];
   #replaying = false;
   #touched = false;
@@ -208,6 +210,7 @@ export class Mirror {
     raw._appendEntry = (entry) => {
       append.call(this.sm, entry);
       if (!this.#replaying) {
+        if (entry.type === "label") this.#name(entry.targetId, entry.timestamp);
         this.#out.push(entry);
         this.#mark(entry.type);
       }
@@ -312,9 +315,25 @@ export class Mirror {
     (this.sm as unknown as RawManager)._appendEntry(full);
   }
 
-  /** Through pi, which indexes labels there. Nothing addresses a label's own id. */
-  #label(targetId: string, label: string | undefined): void {
-    if (this.sm.getEntry(targetId)) this.sm.appendLabelChange(targetId, label);
+  /**
+   * Through pi, which indexes labels there. Nothing addresses a label's own id.
+   * pi gives it the time of the replay, so the stored one is kept beside it.
+   */
+  #label(targetId: string, label: string | undefined, at?: unknown): void {
+    if (!this.sm.getEntry(targetId)) return;
+    this.sm.appendLabelChange(targetId, label);
+    this.#name(targetId, at);
+  }
+
+  #name(targetId: string, at: unknown): void {
+    const time = typeof at === "string" ? Date.parse(at) : Number.NaN;
+    if (Number.isNaN(time)) this.#named.delete(targetId);
+    else this.#named.set(targetId, time);
+  }
+
+  /** When the entry got its name; undefined when that is not stored. */
+  namedAt(piId: string): number | undefined {
+    return this.#named.get(piId);
   }
 
   #timestamp(messages: readonly Message[] | undefined): string {
@@ -405,6 +424,7 @@ export class Mirror {
           this.#label(
             pi.targetId,
             typeof pi.label === "string" ? pi.label : undefined,
+            pi.timestamp,
           );
         }
         return;

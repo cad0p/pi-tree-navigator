@@ -32,6 +32,10 @@ export interface TreeRow {
   readonly kind: RowKind;
   readonly text: string;
   readonly label?: string;
+  /** When the row got its name, in milliseconds; missing when nobody knows. */
+  readonly namedAt?: number;
+  /** The nearest shown row this one comes after; null for a first one. */
+  readonly above: string | null;
   /** On the branch the agent sees. */
   readonly on: boolean;
 }
@@ -238,6 +242,7 @@ export function treeView(
   filter: TreeFilter,
   search: string,
   said: Said,
+  namedAt: (id: string) => number | undefined = () => undefined,
 ): TreeView {
   const leaf = sm.getLeafId();
   // getBranch() without an id reads from the leaf, and an empty leaf has none.
@@ -295,6 +300,7 @@ export function treeView(
   const rows: TreeRow[] = [];
   interface Place {
     node: SessionTreeNode;
+    above: string | null;
     level: number;
     branched: boolean;
     last: boolean;
@@ -304,6 +310,7 @@ export function treeView(
   const place: Place[] = roots
     .map((node, i) => ({
       node,
+      above: null,
       level: many ? 1 : 0,
       branched: many,
       last: i === roots.length - 1,
@@ -312,18 +319,21 @@ export function treeView(
     }))
     .reverse();
   for (let next = place.pop(); next; next = place.pop()) {
-    const { node, level, branched, last, root, guides } = next;
+    const { node, above, level, branched, last, root, guides } = next;
     const shown = many ? Math.max(0, level - 1) : level;
     const connector = branched && !root;
     const lines = Array.from({ length: shown }, () => " ");
     for (const { at, on } of guides) if (on && at < shown) lines[at] = "│";
     if (connector && shown > 0) lines[shown - 1] = last ? "└" : "├";
     const { entry, label } = node;
+    const named = label === undefined ? undefined : namedAt(entry.id);
     rows.push({
       id: entry.id,
       lines: lines.join(""),
       ...describe(entry, said, calls),
       ...(label === undefined ? {} : { label }),
+      ...(named === undefined ? {} : { namedAt: named }),
+      above,
       on: active.has(entry.id),
     });
     const children = under.get(entry.id) ?? [];
@@ -335,6 +345,7 @@ export function treeView(
     for (let i = children.length - 1; i >= 0; i--) {
       place.push({
         node: children[i] as SessionTreeNode,
+        above: entry.id,
         level: childLevel,
         branched: splits,
         last: i === children.length - 1,

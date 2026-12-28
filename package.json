@@ -37,8 +37,8 @@
     ]
   },
   "scripts": {
-    "lint": "biome check extensions/ durable/ plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx pane.tsx web.tsx worker.ts",
-    "lint:fix": "biome check --write extensions/ durable/ plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx pane.tsx web.tsx worker.ts",
+    "lint": "biome check extensions/ durable/ plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx folds.ts pane.tsx web.tsx worker.ts",
+    "lint:fix": "biome check --write extensions/ durable/ plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx folds.ts pane.tsx web.tsx worker.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.roam.json",
     "pack:pc": "scripts/pack-pc.sh",
     "prepack": "scripts/pack-pc.sh --folder dist/pc/navigatetree",
