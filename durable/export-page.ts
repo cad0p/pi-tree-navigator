@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportFromFile } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/export-html/index.js";
+import { getResolvedThemeColors } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js";
 
 /** pi's page reads its session as base64 of {header, entries, leafId}. */
 export const EXPORT_HOLE = "{{SESSION}}";
@@ -29,6 +30,12 @@ async function makePage(themeName: string): Promise<string> {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+/** The colours of pi's two themes, for export-tools.ts: a host has no theme files. */
+export const EXPORT_COLORS = {
+  dark: getResolvedThemeColors("dark"),
+  light: getResolvedThemeColors("light"),
+};
 
 /** The page in pi's two themes. */
 export const EXPORT_PAGES = {

@@ -113,19 +113,47 @@ export type MoveAnswer =
 
 export interface ExportAsk {
   readonly jsonl: boolean;
-  /** Where to go on: the last piece's `next`, else 0. */
-  readonly from: number;
-  /** The first piece's `leaf`. */
-  readonly leaf?: string | null;
+  /** The last piece's `next`; none asks for the first piece. */
+  readonly from?: ExportPlace | undefined;
+}
+
+/** Where a piece starts, in the chat as the first piece found it. */
+export interface ExportPlace {
+  readonly leaf: string | null;
+  /** How many entries there were. */
+  readonly end: number;
+  readonly entry: number;
+  /** Characters into that entry, or into the .jsonl. */
+  readonly at: number;
 }
 
 export interface ExportPiece {
   /** The file's name, without its ending. */
   readonly name: string;
-  readonly leaf: string | null;
   readonly text: string;
-  readonly next?: number;
+  /** What `draw` made of the calls in this piece, as JSON members. */
+  readonly tools?: string;
+  readonly next?: ExportPlace;
 }
+
+interface ToolCallPart {
+  readonly type: string;
+  readonly id: string;
+  readonly name: string;
+  readonly arguments: unknown;
+}
+
+interface ToolResultPart {
+  readonly content: unknown;
+  readonly details?: unknown;
+  readonly isError: boolean;
+}
+
+/** A tool call as HTML, under the names pi's export page reads. */
+export type DrawCall = (
+  call: ToolCallPart,
+  result: ToolResultPart | undefined,
+) => object | undefined;
 
 /** Reads and one commit of the task a hook or a tool runs in. */
 export interface TaskDoor {
@@ -172,6 +200,29 @@ const STOP_WAIT_MS = 5_000;
 const STOP_POLL_MS = 50;
 /** Characters of an export in one answer: the page's link takes no endless one. */
 const PIECE_MAX = 1_000_000;
+/** At most `max` characters from `at` on, never half of a pair (an emoji). */
+function cut(text: string, at: number, max: number): string {
+  const end = at + max;
+  const half = end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1] ?? "");
+  return text.slice(at, half ? end - 1 : end);
+}
+
+/** The tool calls of an entry as `draw` makes them, each a JSON member. */
+function drawCalls(
+  entry: SessionEntry,
+  results: ReadonlyMap<string, ToolResultPart>,
+  draw: DrawCall,
+): string[] {
+  if (entry.type !== "message" || entry.message.role !== "assistant") return [];
+  return entry.message.content.flatMap((part) => {
+    if (part.type !== "toolCall") return [];
+    const drawn = draw(part, results.get(part.id));
+    return drawn === undefined
+      ? []
+      : `${JSON.stringify(part.id)}:${JSON.stringify(drawn)}`;
+  });
+}
+
 /** How often a move starts over when another entry of ours came first. */
 const MOVE_TRIES = 3;
 /** An idle rewind this much too late finds the prompt cache gone. */
@@ -997,23 +1048,26 @@ export class Chat {
   /**
    * The chat for a download, in pieces: `jsonl` is pi's session file of the
    * branch the chat stands on, else what pi's export page reads, {header,
-   * leafId, entries} as JSON. The first piece names the leaf; the others ask
-   * for the same one, so a chat that goes on meanwhile changes nothing.
+   * leafId, entries} as JSON without its last brace: the browser adds the
+   * `tools` of all pieces. The next pieces ask for the chat the first one
+   * found, so one that goes on meanwhile changes nothing.
    */
-  exported(ask: ExportAsk): Promise<ExportPiece> {
+  exported(ask: ExportAsk, draw: DrawCall): Promise<ExportPiece> {
     return this.#locked(async () => {
       await this.#refresh();
       const { sm } = this.#mirror;
-      const { from, jsonl } = ask;
-      const leaf = ask.leaf === undefined ? sm.getLeafId() : ask.leaf;
-      const entries = sm.getEntries();
+      const all = sm.getEntries();
+      const start = { leaf: sm.getLeafId(), end: all.length, entry: 0, at: 0 };
+      const from = ask.from ?? start;
+      const { leaf } = from;
+      const entries = all.slice(0, from.end);
       // The mirror's own header has the time of the replay.
       const timestamp = entries[0]?.timestamp ?? new Date().toISOString();
       const header = { ...sm.getHeader(), timestamp };
       // pi's own name for the file.
       const name = `pi-session-${timestamp.replace(/[:.]/g, "-")}_${header.id}`;
-      if (jsonl) {
-        const text = this.#kit.serializeBranch({
+      if (ask.jsonl) {
+        const whole = this.#kit.serializeBranch({
           getSessionId: () => sm.getSessionId(),
           getCwd: () => sm.getCwd(),
           getBranch: () =>
@@ -1021,23 +1075,40 @@ export class Chat {
               ? []
               : sm.getBranch(leaf).map((entry) => this.#asTyped(entry)),
         });
-        const next = from + PIECE_MAX;
-        const piece = { name, leaf, text: text.slice(from, next) };
-        return next < text.length ? { ...piece, next } : piece;
+        const text = cut(whole, from.at, PIECE_MAX);
+        const at = from.at + text.length;
+        return at < whole.length
+          ? { name, text, next: { ...from, at } }
+          : { name, text };
       }
       let text =
-        from === 0
+        ask.from === undefined
           ? `{"header":${JSON.stringify(header)},"leafId":${JSON.stringify(leaf)},"entries":[`
           : "";
-      let next = from;
-      while (next < entries.length && text.length < PIECE_MAX) {
-        const entry = this.#asTyped(entries[next] as SessionEntry);
-        text += (next === 0 ? "" : ",") + JSON.stringify(entry);
-        next++;
+      const results = new Map<string, ToolResultPart>();
+      for (const entry of entries) {
+        if (entry.type === "message" && entry.message.role === "toolResult")
+          results.set(entry.message.toolCallId, entry.message);
       }
-      return next < entries.length
-        ? { name, leaf, text, next }
-        : { name, leaf, text: `${text}]}` };
+      let tools = "";
+      let { entry: index, at } = from;
+      while (index < entries.length && text.length + tools.length < PIECE_MAX) {
+        const entry = this.#asTyped(entries[index] as SessionEntry);
+        const whole = (index === 0 ? "" : ",") + JSON.stringify(entry);
+        if (at === 0) {
+          for (const drawn of drawCalls(entry, results, draw))
+            tools += (tools && ",") + drawn;
+        }
+        const part = cut(whole, at, PIECE_MAX);
+        text += part;
+        at += part.length;
+        if (at < whole.length) break;
+        index++;
+        at = 0;
+      }
+      return index < entries.length
+        ? { name, text, tools, next: { ...from, entry: index, at } }
+        : { name, text: `${text}]`, tools };
     });
   }
 

@@ -31,7 +31,12 @@ import {
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { stopConversation } from "@earendil-works/pi-roam/v1/worker/sessions";
 import type { Chat } from "./durable/chat.ts";
-import { EXPORT_HOLE, EXPORT_PAGES } from "./durable/export-page.ts";
+import {
+  EXPORT_COLORS,
+  EXPORT_HOLE,
+  EXPORT_PAGES,
+} from "./durable/export-page.ts";
+import { toolDrawer } from "./durable/export-tools.ts";
 import { createTree, type Tree } from "./durable/extension.ts";
 import { readSettings } from "./durable/harness.ts";
 import { aliasesOf } from "./durable/index.ts";
@@ -185,8 +190,11 @@ export default defineFacet((host) => {
           html: EXPORT_PAGES[theme],
           hole: EXPORT_HOLE,
         }),
-        exported: async ({ conversation, ...ask }, ctx) =>
-          (await chatOf(conversation, ctx)).exported(ask),
+        exported: async ({ conversation, theme, ...ask }, ctx) =>
+          (await chatOf(conversation, ctx)).exported(
+            ask,
+            toolDrawer(EXPORT_COLORS[theme]),
+          ),
         goTo: async ({ conversation, id, summarize, instructions }, ctx) => {
           const chat = await chatOf(conversation, ctx);
           // A move that is under way is no answer to stop.

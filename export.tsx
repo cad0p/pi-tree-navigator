@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { usePaneShown } from "@earendil-works/pi-roam/v1/web/layout";
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
-import type { ExportPiece } from "./durable/chat.ts";
+import type { ExportPiece, ExportPlace } from "./durable/chat.ts";
 import { messages } from "./messages.ts";
 import { navigateTreePlugin } from "./plugin.ts";
 import { TreeRemote } from "./remote.ts";
@@ -61,31 +61,33 @@ function ExportCommand({
       const jsonl = typed.endsWith(".jsonl");
       return run(async (ctx) => {
         const texts: string[] = [];
-        let next: number | undefined = 0;
-        let leaf: string | null | undefined;
+        const tools: string[] = [];
+        const theme = themeNow();
+        let from: ExportPlace | undefined;
         let own = "";
-        while (next !== undefined) {
-          const ask = { conversation, jsonl, from: next };
+        do {
+          const ask = { conversation, jsonl, theme };
           // Casts: both answers are `unknown` on the wire.
           const piece = (await reader.exported(
-            leaf === undefined ? ask : { ...ask, leaf },
+            from ? { ...ask, from } : ask,
             ctx,
           )) as ExportPiece;
           texts.push(piece.text);
+          if (piece.tools) tools.push(piece.tools);
           own = piece.name;
-          leaf = piece.leaf;
-          next = piece.next;
-        }
+          from = piece.next;
+        } while (from);
         if (jsonl) {
           download(new Blob(texts, { type: "application/x-ndjson" }), typed);
           return;
         }
-        const { html, hole } = (await reader.exportPage(
-          { theme: themeNow() },
-          ctx,
-        )) as { html: string; hole: string };
+        const { html, hole } = (await reader.exportPage({ theme }, ctx)) as {
+          html: string;
+          hole: string;
+        };
         const [before = "", after = ""] = html.split(hole);
-        const page = [before, await base64(new Blob(texts)), after];
+        const chat = [...texts, ',"renderedTools":{', tools.join(","), "}}"];
+        const page = [before, await base64(new Blob(chat)), after];
         const name = typed || own;
         download(
           new Blob(page, { type: "text/html" }),
@@ -98,10 +100,12 @@ function ExportCommand({
   return null;
 }
 
-/** The last part of a typed path, without the quotes the CLI takes around one. */
+/** The file's name in the words typed: the path as the CLI reads it, a quoted one or up to the first space, and of that the last part. */
 function fileNameOf(words: string): string {
-  const path = words.trim().replace(/^(["'])(.*)\1$/, "$2");
-  return path.split(/[\\/]/).pop()?.trim() ?? "";
+  const typed = words.trimStart();
+  const [, , quoted] = /^(["'])(.*?)\1/s.exec(typed) ?? [];
+  const path = quoted ?? (/^["']/.test(typed) ? "" : typed.split(/\s/)[0]);
+  return path?.split(/[\\/]/).pop() ?? "";
 }
 
 /** The look the person has on in Pi Roam: chosen there, else the system's. */

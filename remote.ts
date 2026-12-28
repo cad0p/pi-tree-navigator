@@ -58,8 +58,15 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
       obj({
         conversation: ConversationKey,
         jsonl: bool(),
-        from: int({ min: 0 }),
-        leaf: opt(union([str({ max: 100 }), nul()])),
+        theme: oneOf("dark", "light"),
+        from: opt(
+          obj({
+            leaf: union([str({ max: 100 }), nul()]),
+            end: int({ min: 0 }),
+            entry: int({ min: 0 }),
+            at: int({ min: 0 }),
+          }),
+        ),
       }),
       unknown(),
     ),

@@ -2,11 +2,11 @@
 # Build the archive that Pi Roam and bb load on a piercloud:
 # pi-tree-navigator-<version>-pc.tar.gz and its .sha256.
 #
-# Everything goes out as source but three files: durable/pi.ts and
-# durable/roam-accounts.ts are bundled with what they import, because neither
-# app has pi's packages, and durable/export-page.ts goes out as the page it
-# makes. extensions/ stays outside the bundles: the core and pi-kit.ts must
-# exist once.
+# Everything goes out as source but four files: durable/pi.ts,
+# durable/roam-accounts.ts and durable/export-tools.ts are bundled with what
+# they import, because neither app has pi's packages, and
+# durable/export-page.ts goes out as the page it makes. extensions/ stays
+# outside the bundles: the core and pi-kit.ts must exist once.
 #
 # Reproducible: sorted names, fixed owner, mode and mtime, gzip without a name.
 #
@@ -29,8 +29,8 @@ cp durable/*.ts "$stage/durable/"
 rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
 # Some packages inside are CommonJS and ask for node's modules with require().
 # A Pi Roam plugin may not read import.meta; nothing here loads a file by it.
-banner='import { createRequire } from "node:module"; const require = createRequire("file:///");'
-for name in pi roam-accounts; do
+banner='import { createRequire as requireOf } from "node:module"; const require = requireOf("file:///");'
+for name in pi roam-accounts export-tools; do
   rm "$stage/durable/$name.ts"
   node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
     '--external:../extensions/*' "--banner:js=$banner" \
