@@ -511,7 +511,9 @@ function Lines({
   readonly lines: string;
   readonly children: ReactNode;
 }) {
-  const shown = [...lines].slice(-MAX_LINES);
+  // Two at a time: the lines stand at every other place, and stay in line so.
+  const cut = 2 * Math.ceil(Math.max(0, lines.length - MAX_LINES) / 2);
+  const shown = [...lines].slice(cut);
   return shown.map((line, i) => (
     <span aria-hidden className={styles.line} data-line={line} key={i}>
       {i === shown.length - 1 ? children : null}
