@@ -68,6 +68,8 @@ export interface ChatDoor {
   moveEnd(task: number): Promise<MoveAnswer>;
   /** Stop the summary of `task`; the chat stays where it is. */
   cancelMove(task: number): Promise<void>;
+  /** Send what still waits after a summary that failed: the chat has moved. */
+  sendWaiting(): Promise<void>;
   /** Wake the chat's idle timer at `due` also after a restart (chat.ts, `wake`). */
   wakeAt(due: number): Promise<void>;
   model(): Promise<ChatModel | undefined>;

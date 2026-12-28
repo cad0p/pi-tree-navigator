@@ -11,6 +11,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type {
   AnyTask,
+  Conversation,
   ConversationId,
   Harness,
   HookApi,
@@ -65,6 +66,20 @@ async function letGo(
 ): Promise<void> {
   const live = await tx.doc(docs.live, chat);
   if (live.run?.taskId === task) delete live.run;
+}
+
+/** Send what waits in the inbox of a chat that has just moved. */
+export async function sendWaiting(
+  tx: Tx,
+  docs: RunDocs,
+  chat: Pick<Conversation, "id" | "admit">,
+): Promise<void> {
+  // A run takes it along.
+  if ((await tx.doc(docs.live, chat.id)).run) return;
+  const { items } = await tx.doc(docs.inbox, chat.id);
+  if (items.some(({ mode }) => mode !== "write")) {
+    await chat.admit(tx, { type: "continue" });
+  }
 }
 
 export function createMoveTask(options: {
@@ -150,12 +165,10 @@ export function createMoveTask(options: {
         const end = (send: boolean) =>
           runtime.commit(async (tx) => {
             await letGo(tx, docs, chat, runtime.taskId);
-            const { items } = await tx.doc(docs.inbox, chat);
             // As in pi's CLI, what waits is sent only when the chat has moved.
-            // Otherwise it stays in the inbox: the next input takes it along.
-            if (send && items.some(({ mode }) => mode !== "write")) {
-              await handle?.admit(tx, { type: "continue" });
-            }
+            // Otherwise it stays in the inbox: the next move sends it, or the
+            // next input takes it along.
+            if (send && handle) await sendWaiting(tx, docs, handle);
             return {
               status: "terminal",
               outcome: { status: "completed", result: answer },

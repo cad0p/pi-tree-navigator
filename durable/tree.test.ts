@@ -536,6 +536,23 @@ describe("a person in the tree", () => {
     ]);
   });
 
+  it("sends what still waits after a failed summary with the next move", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async () => {
+      void say(root, "late");
+      await until(async () => (await waiting(root)).length === 1);
+      return fauxAssistantMessage("", { stopReason: "error" });
+    });
+    assert.equal((await go(chat, "q2", true)).kind, "failed");
+    script(fauxAssistantMessage("from there"));
+    assert.equal((await go(chat, "q2", false)).kind, "moved");
+    await until(async () => (await waiting(root)).length === 0);
+    await until(async () => !(await chat.working()));
+    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 1), "late"]);
+  });
+
   it("goes on after a restart, with the message", async () => {
     const storage = kept(new MemoryStorage());
     const first = await open(storage);

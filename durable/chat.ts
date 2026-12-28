@@ -1179,7 +1179,10 @@ export class Chat {
         .catch((error: unknown) => {
           if (written || (error as Error).message !== LATE) throw error;
         });
-      if (written) return moved;
+      if (!written) continue;
+      // With a summary its task does that, when it lets the chat go.
+      if (!hold) await door.sendWaiting();
+      return moved;
     }
     return { kind: "refused", why: "working" };
   }

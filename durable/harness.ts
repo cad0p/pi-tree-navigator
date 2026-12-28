@@ -27,6 +27,7 @@ import {
   MOVE_KIND,
   type MoveTask,
   type RunDocs,
+  sendWaiting,
   startMove,
 } from "./move-task.ts";
 import { writerOf } from "./writer.ts";
@@ -264,6 +265,10 @@ export function createTreeHost(
         async cancelMove(task) {
           await harness.abortTask(task as unknown as TaskId, context);
           await harness.waitForTask(task as unknown as TaskId, context);
+        },
+        async sendWaiting() {
+          if (!moves) return;
+          await chat.commit((tx) => sendWaiting(tx, moves.docs, chat), context);
         },
         async wakeAt(due) {
           const { tasks } = await harness.inspect(context);
