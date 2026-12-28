@@ -100,6 +100,13 @@ export type MoveAnswer =
     }
   | { readonly kind: "failed"; readonly error: string };
 
+export interface ExportPiece {
+  /** The file's name. */
+  readonly name: string;
+  readonly text: string;
+  readonly next?: number;
+}
+
 /** Reads and one commit of the task a hook or a tool runs in. */
 export interface TaskDoor {
   entries(after: number): Promise<readonly NativeEntry[]>;
@@ -143,6 +150,8 @@ const EXCLUDED = new Set(["aborted", "error", "deferred"]);
 /** How long a move waits for a stopped run to end. */
 const STOP_WAIT_MS = 5_000;
 const STOP_POLL_MS = 50;
+/** Characters of an export in one answer: the page's link takes no endless one. */
+const PIECE_MAX = 1_000_000;
 /** How often a move starts over when another entry of ours came first. */
 const MOVE_TRIES = 3;
 /** An idle rewind this much too late finds the prompt cache gone. */
@@ -966,6 +975,53 @@ export class Chat {
       const entry = this.#mirror.sm.getEntry(id);
       return entry && copyText(entry, this.#said);
     });
+  }
+
+  /**
+   * What pi's export page reads, {header, leafId, entries} as JSON, in pieces:
+   * `from` is the entry to go on with, and the last piece names no next one.
+   */
+  exported(from: number): Promise<ExportPiece> {
+    return this.#locked(async () => {
+      await this.#refresh();
+      const { sm } = this.#mirror;
+      const entries = sm.getEntries();
+      // The mirror's own header has the time of the replay.
+      const timestamp = entries[0]?.timestamp ?? new Date().toISOString();
+      const header = { ...sm.getHeader(), timestamp };
+      let text =
+        from === 0
+          ? `{"header":${JSON.stringify(header)},"leafId":${JSON.stringify(sm.getLeafId())},"entries":[`
+          : "";
+      let next = from;
+      while (next < entries.length && text.length < PIECE_MAX) {
+        const entry = this.#asTyped(entries[next] as SessionEntry);
+        text += (next === 0 ? "" : ",") + JSON.stringify(entry);
+        next++;
+      }
+      // pi's own name for the file.
+      const name = `pi-session-${timestamp.replace(/[:.]/g, "-")}_${header.id}.html`;
+      return next < entries.length
+        ? { name, text, next }
+        : { name, text: `${text}]}` };
+    });
+  }
+
+  /** A person's message as they typed it, without what the app stores around it. */
+  #asTyped(entry: SessionEntry): SessionEntry {
+    const text = this.#said(entry);
+    if (text === undefined || entry.type !== "message") return entry;
+    const { content } = entry.message as { content?: unknown };
+    const others = Array.isArray(content)
+      ? content.filter((part) => part?.type !== "text")
+      : [];
+    return {
+      ...entry,
+      message: {
+        ...entry.message,
+        content: [{ type: "text", text }, ...others],
+      },
+    } as SessionEntry;
   }
 
   /** Name an entry, or take its name away. */

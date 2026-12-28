@@ -49,6 +49,13 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
     ),
     /** The full text of an entry; null when it has none. */
     text: method(obj(At), unknown()),
+    /** pi's export page, {html, hole}: the session goes where `hole` stands. */
+    exportPage: method(obj({}), unknown()),
+    /** The session for that page, from entry `from` on (`ExportPiece`). */
+    exported: method(
+      obj({ conversation: ConversationKey, from: int({ min: 0 }) }),
+      unknown(),
+    ),
     /** Go to an entry (`MoveAnswer`), stopping a running answer first. */
     goTo: method(
       obj({
@@ -64,7 +71,16 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
   // The names of the session's own rights: who reads the chat sees its tree,
   // and who may stop the agent may take the chat back.
   ticks: {
-    read: { gives: ["changes", "doubleEscape", "tree", "text"] },
+    read: {
+      gives: [
+        "changes",
+        "doubleEscape",
+        "tree",
+        "text",
+        "exportPage",
+        "exported",
+      ],
+    },
     stop: { gives: ["goTo", "setLabel"] },
   },
 });
