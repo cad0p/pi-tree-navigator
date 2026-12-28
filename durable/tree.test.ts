@@ -10,6 +10,8 @@ import {
   type Conversation,
   createRegistry,
   Harness,
+  InboxDoc,
+  LiveDoc,
   type Storage,
   type ToolExecutionApi,
   type ToolRegistration,
@@ -53,7 +55,8 @@ async function open(
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
-  const settings = () => ({ compaction });
+  // As Pi Roam sets it: what waits goes together.
+  const settings = () => ({ compaction, followUpMode: "all" as const });
   const faux = fauxProvider({
     models: [{ id: "m", contextWindow: 200_000, maxTokens: 1_000 }],
   });
@@ -81,6 +84,7 @@ async function open(
       notify: () => {},
       log: (text) => logs.push(text),
       said: more.said,
+      docs: { live: LiveDoc, inbox: InboxDoc },
     },
     bindCore({ agentDir, settings }),
   );
@@ -109,6 +113,24 @@ async function open(
 async function say(root: Conversation, content: string) {
   const submission = await root.submit({ type: "input", content }, context);
   return await submission.wait(context);
+}
+
+/** The messages that wait for the chat. */
+async function waiting(root: Conversation) {
+  return await root.commit(async (tx) => {
+    const { items } = await tx.doc(InboxDoc, root.id);
+    return items.map((item) =>
+      item.mode === "write" ? "a write" : String(item.content),
+    );
+  }, context);
+}
+
+async function until(done: () => Promise<boolean>) {
+  for (let i = 0; i < 300; i++) {
+    if (await done()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail("it never came");
 }
 
 const words = ({ content }: Message) =>
@@ -453,90 +475,153 @@ describe("a person in the tree", () => {
     assert.ok(requests.length > 0);
   });
 
-  it("answers a message that comes during the summary at once", async () => {
-    const opened = await open();
-    const { root, chat, script } = opened;
-    await talk(opened, 1, 3);
-    let late: Promise<unknown> | undefined;
-    script(async (_ctx, options) => {
-      late = say(root, "late");
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 10_000);
-        options?.signal?.addEventListener("abort", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-      return fauxAssistantMessage("a summary");
-    }, fauxAssistantMessage("to late"));
-    const from = Date.now();
-    assert.deepEqual(await go(chat, "q2", true), {
-      kind: "refused",
-      why: "new-message",
-    });
-    await late;
-    assert.ok(Date.now() - from < 5_000);
-    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 3), "late"]);
-  });
-
-  it("leaves a compaction alone that a new message waits for", async () => {
-    const opened = await open(undefined, {
-      enabled: true,
-      reserveTokens: 199_000,
-      keepRecentTokens: 1,
-      backgroundTokens: 0,
-    });
-    const { root, chat, script } = opened;
-    await talk(opened, 1, 3);
-    const long = `late ${"x".repeat(8_000)}`;
-    let late: Promise<unknown> | undefined;
-    let compacting = false;
-    let aborted = false;
-    script(
-      // The summary of the move ends while the message's own compaction runs.
-      async () => {
-        late = say(root, long);
-        while (!compacting) await new Promise((r) => setTimeout(r, 10));
-        return fauxAssistantMessage("a summary");
-      },
-      async (_ctx, options) => {
-        compacting = true;
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        aborted = options?.signal?.aborted ?? false;
-        return fauxAssistantMessage("COMPACTED");
-      },
-      fauxAssistantMessage("to late"),
-    );
-    assert.deepEqual(await go(chat, "q2", true), {
-      kind: "refused",
-      why: "new-message",
-    });
-    await late;
-    assert.equal(aborted, false);
-    const request = said(opened.requests.at(-1));
-    assert.match(request[0] ?? "", /COMPACTED/);
-    assert.equal(request.at(-1), long);
-    const own = said((await root.context(context)).messages as Message[]);
-    assert.equal(own.at(-1), "to late");
-    assert.deepEqual(await linesOf(root), []);
-  });
-
-  it("stays where it is when a message comes during the summary", async () => {
+  it("keeps a message that comes during the summary, and answers it from there", async () => {
     const opened = await open();
     const { root, chat, script } = opened;
     await talk(opened, 1, 3);
     let late: Promise<unknown> | undefined;
     script(async () => {
       late = say(root, "late");
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await until(async () => (await waiting(root)).length === 1);
+      // A page may look at the tree meanwhile.
+      assert.equal((await chat.tree("no-tools", "")).rows.length > 0, true);
       return fauxAssistantMessage("a summary");
     }, fauxAssistantMessage("to late"));
-    assert.deepEqual(await go(chat, "q2", true), {
-      kind: "refused",
-      why: "new-message",
-    });
+    assert.deepEqual(await go(chat, "q2", true), { kind: "moved", text: "q2" });
     await late;
-    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 3), "late"]);
-    assert.deepEqual(await linesOf(root), []);
+    const request = said(opened.requests.at(-1));
+    assert.deepEqual(request.slice(0, 2), ["q1", "a1"]);
+    assert.match(request[2] ?? "", /a summary/);
+    assert.deepEqual(request.slice(3), ["late"]);
+    assert.deepEqual(await waiting(root), []);
+    assert.deepEqual(opened.logs, []);
+  });
+
+  it("keeps the message waiting when the summary fails or is cancelled", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async () => {
+      void say(root, "late").catch(() => {});
+      await until(async () => (await waiting(root)).length === 1);
+      return fauxAssistantMessage("", {
+        stopReason: "error",
+        errorMessage: "no credit",
+      });
+    });
+    const failed = await go(chat, "q2", true);
+    assert.equal(failed.kind, "failed");
+    assert.match((failed as { error: string }).error, /no credit/);
+    assert.deepEqual(await waiting(root), ["late"]);
+
+    // Again, with the message still there.
+    script(async (_ctx, options) => {
+      void chat.cancelMove();
+      await new Promise<void>((resolve) =>
+        options?.signal?.addEventListener("abort", () => resolve()),
+      );
+      return fauxAssistantMessage("too late");
+    });
+    assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
+    assert.deepEqual(await waiting(root), ["late"]);
+    assert.equal(await chat.working(), false);
+    assert.equal(opened.requests.length, 5);
+
+    script(fauxAssistantMessage("to both"));
+    await say(root, "next");
+    assert.deepEqual(said(opened.requests.at(-1)), [
+      ...pairs(1, 3),
+      "late",
+      "next",
+    ]);
+  });
+
+  it("sends what still waits after a failed summary with the next move", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async () => {
+      void say(root, "late").catch(() => {});
+      await until(async () => (await waiting(root)).length === 1);
+      return fauxAssistantMessage("", { stopReason: "error" });
+    });
+    assert.equal((await go(chat, "q2", true)).kind, "failed");
+    script(fauxAssistantMessage("from there"));
+    assert.equal((await go(chat, "q2", false)).kind, "moved");
+    await until(async () => (await waiting(root)).length === 0);
+    await until(async () => !(await chat.working()));
+    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 1), "late"]);
+  });
+
+  it("starts no run for what an agent sent before the move", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async () => {
+      void root.submit(
+        { type: "input", content: "report", onAbort: "keep" },
+        context,
+      );
+      await until(async () => (await waiting(root)).length === 1);
+      return fauxAssistantMessage("", { stopReason: "error" });
+    });
+    assert.equal((await go(chat, "q2", true)).kind, "failed");
+    assert.equal((await go(chat, "q2")).kind, "moved");
+    assert.deepEqual(await waiting(root), ["report"]);
+    assert.equal(await chat.working(), false);
+    assert.deepEqual(await asks(opened, "q4"), [
+      ...pairs(1, 1),
+      "report",
+      "q4",
+    ]);
+  });
+
+  it("goes on after a restart, with the message", async () => {
+    const storage = kept(new MemoryStorage());
+    const first = await open(storage);
+    await talk(first, 1, 3);
+    let asked = false;
+    first.script(async (_ctx, options) => {
+      void say(first.root, "late").catch(() => {});
+      await until(async () => (await waiting(first.root)).length === 1);
+      asked = true;
+      await new Promise<void>((resolve) =>
+        options?.signal?.addEventListener("abort", () => resolve()),
+      );
+      return fauxAssistantMessage("cut off");
+    });
+    void go(first.chat, "q2", true).catch(() => {});
+    await until(async () => asked);
+    await first.close();
+
+    const again = await open(storage);
+    again.script(
+      fauxAssistantMessage("a summary"),
+      fauxAssistantMessage("to late"),
+    );
+    assert.equal((await again.chat.moving()) !== undefined, true);
+    assert.deepEqual(await again.chat.moveEnd(signal), {
+      kind: "moved",
+      text: "q2",
+    });
+    await again.root.waitForIdle(context);
+    const request = said(again.requests.at(-1));
+    assert.match(request[2] ?? "", /a summary/);
+    assert.deepEqual(request.slice(3), ["late"]);
+  });
+
+  it("frees the chat when the person stops it", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async (_ctx, options) => {
+      void root.abort(context);
+      await new Promise<void>((resolve) =>
+        options?.signal?.addEventListener("abort", () => resolve()),
+      );
+      return fauxAssistantMessage("too late");
+    });
+    assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
+    assert.deepEqual(await asks(opened, "on"), [...pairs(1, 3), "on"]);
   });
 });

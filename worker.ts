@@ -19,6 +19,8 @@ import {
 } from "@earendil-works/pi-roam/v1/harness";
 import {
   admitBySessionAccess,
+  InboxDoc,
+  LiveDoc,
   recordUsage,
   WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
@@ -104,6 +106,7 @@ export default defineFacet((host) => {
         },
         log,
         said,
+        docs: { live: LiveDoc, inbox: InboxDoc },
         recordUsage: (tx, id, model, usage) =>
           recordUsage(tx, id, "models", `${model.provider}/${model.id}`, usage),
         changed: () => {
@@ -112,7 +115,12 @@ export default defineFacet((host) => {
       },
       bindCore({ agentDir, settings }),
     );
-    const { extension } = tree;
+    const { extension, heal } = tree;
+    until(session, (now) => now !== undefined, context)
+      .then(heal)
+      .catch((error: unknown) =>
+        log(`navigate_tree: looking for a held chat failed: ${String(error)}`),
+      );
     self.contribute(HarnessPlugins, [
       {
         ...extension,
@@ -167,6 +175,7 @@ export default defineFacet((host) => {
           return {
             ...(await chat.tree(used, search)),
             filter: used,
+            moving: (await chat.moving())?.id ?? null,
             skipPrompt: skipPrompt === true,
           };
         },
@@ -177,7 +186,8 @@ export default defineFacet((host) => {
           (await chatOf(conversation, ctx)).exported(from),
         goTo: async ({ conversation, id, summarize, instructions }, ctx) => {
           const chat = await chatOf(conversation, ctx);
-          if (await chat.working()) {
+          // A move that is under way is no answer to stop.
+          if (!(await chat.moving()) && (await chat.working())) {
             await stopConversation(await opened(ctx), conversation, ctx);
           }
           const answer = await chat.goTo(id, {
@@ -187,6 +197,14 @@ export default defineFacet((host) => {
           });
           for (const each of watchers) each();
           return answer;
+        },
+        moveEnd: async ({ conversation }, ctx) =>
+          (await (
+            await chatOf(conversation, ctx)
+          ).moveEnd(ctx.abortSignal ?? new AbortController().signal)) ?? null,
+        cancelMove: async ({ conversation }, ctx) => {
+          await (await chatOf(conversation, ctx)).cancelMove();
+          return true;
         },
         setLabel: async ({ conversation, id, label }, ctx) => {
           const done = await (await chatOf(conversation, ctx)).setLabel(

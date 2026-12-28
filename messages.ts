@@ -37,8 +37,8 @@ export const messages = navigateTreePlugin.messages({
     summarizing: "Summarizing branch…",
     moving: "Going there…",
     working: "The agent is still working. Try again when it has stopped.",
-    newMessage:
-      "A new message came in while the summary was written, so the chat stays where it is.",
+    underWay:
+      "Wait for the current compaction or tree navigation to finish before navigating the session tree.",
     gone: "This entry is no longer in the chat.",
     failed: (why: string) => `Summarizing failed: ${why}`,
     copy: "Copy",

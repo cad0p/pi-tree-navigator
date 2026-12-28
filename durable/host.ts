@@ -2,12 +2,20 @@
 
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, Model, Usage } from "@earendil-works/pi-ai";
+import type { MoveAnswer } from "./chat.ts";
 import type { NativeDraft, NativeEntry, StoredInput } from "./mirror.ts";
 
 /** A chat's model, and the provider name the person's settings know it by. */
 export interface ChatModel {
   readonly model: Model<Api>;
   readonly account: string;
+}
+
+/** A move with a summary, as the person asked for it. */
+export interface MoveOrder {
+  /** The entry picked. */
+  readonly id: string;
+  readonly instructions?: string;
 }
 
 /** One commit's writes, as pi-durable's Tx offers them. */
@@ -28,8 +36,6 @@ export interface ChatDoor {
     last: number,
     change: (tx: EntryWriter) => Promise<void>,
   ): Promise<boolean>;
-  /** Have the chat's model at hand when no run has started in this process. */
-  findModel(): Promise<void>;
   /** A model request outside a run, through the app's accounts. */
   readonly stream: StreamFn;
   /** Count what such a request cost with the chat's own. */
@@ -47,8 +53,23 @@ export interface ChatDoor {
   ): Promise<unknown>;
   /** A live run, or input waiting for one. */
   busy(): Promise<boolean>;
+  /** A live run. Input also waits without one, after a summary that failed. */
+  running(): Promise<boolean>;
   /** Stop a compaction in the background; false when there is none. */
   stopCompaction(): Promise<boolean>;
+  /** The move whose summary is being written. */
+  moving(): Promise<(MoveOrder & { readonly task: number }) | undefined>;
+  /**
+   * Start a move with a summary as a task of the chat (move-task.ts), and
+   * answer its id; undefined when a run came first.
+   */
+  startMove(order: MoveOrder): Promise<number | undefined>;
+  /** How the move of `task` ended. */
+  moveEnd(task: number): Promise<MoveAnswer>;
+  /** Stop the summary of `task`; the chat stays where it is. */
+  cancelMove(task: number): Promise<void>;
+  /** Send what still waits after a summary that failed: the chat has moved. */
+  sendWaiting(): Promise<void>;
   /** Wake the chat's idle timer at `due` also after a restart (chat.ts, `wake`). */
   wakeAt(due: number): Promise<void>;
   model(): Promise<ChatModel | undefined>;
