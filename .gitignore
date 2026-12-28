@@ -6,3 +6,4 @@ bun.lock
 
 # pnpm lockfile IS committed for reproducibility.
 dist-pc/
+dist/
