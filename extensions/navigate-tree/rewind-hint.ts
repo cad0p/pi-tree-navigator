@@ -17,10 +17,12 @@ export const REWIND_HINT_CUSTOM_TYPE = "navigate-tree-rewind-hint";
 
 /**
  * The ask shared by the context hint and the idle message (#153): persist
- * first, then rewind as far back as is useful.
+ * first, then rewind as far back as is useful. It names the solo-call rule:
+ * "persist, then rewind" alone led models to put the write and the rewind in
+ * one codemode script, which the core refuses.
  */
 export const PERSIST_THEN_REWIND =
-  "Persist what matters to files now, then rewind to the oldest appropriate anchor.";
+  "Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).";
 
 /**
  * One-shot crossing tracker. `observe` returns true exactly on a fresh

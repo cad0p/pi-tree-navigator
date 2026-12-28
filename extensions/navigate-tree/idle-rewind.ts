@@ -58,7 +58,7 @@ export function formatIdleMinutes(minutes: number): string {
  * with the context left behind, so the ask is the lowest-context anchor.
  */
 export const IDLE_REWIND_PERSIST_THEN_REWIND =
-  "Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.";
+  "Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.";
 
 /**
  * The idle message (#153). States why now (the next turn is the user's, on a

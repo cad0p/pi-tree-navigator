@@ -40,11 +40,11 @@ describe("idle-rewind copy (#153)", () => {
   it("the context hint's ask, unchanged by #173", () => {
     assert.equal(
       PERSIST_THEN_REWIND,
-      "Persist what matters to files now, then rewind to the oldest appropriate anchor.",
+      "Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).",
     );
     assert.equal(
       buildRewindHintText(95.2, 1_000_000, "TABLE"),
-      "[navigate_tree hint] Context is at 95.2% of 1.0M. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nTABLE",
+      "[navigate_tree hint] Context is at 95.2% of 1.0M. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).\nTABLE",
     );
   });
 
@@ -59,12 +59,12 @@ describe("idle-rewind copy (#153)", () => {
   it("the idle message asks for a low-context anchor, not the hint's ask (#173)", () => {
     assert.equal(
       IDLE_REWIND_PERSIST_THEN_REWIND,
-      "Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.",
+      "Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.",
     );
     const text = buildIdleRewindText(30, "TABLE");
     assert.equal(
       text,
-      "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.\nTABLE",
+      "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.\nTABLE",
     );
     // The two asks are distinct: the hint keeps "the oldest appropriate anchor".
     assert.ok(!text.includes(PERSIST_THEN_REWIND));
