@@ -8,8 +8,13 @@
 # pi-kit.ts must exist once.
 #
 # Reproducible: sorted names, fixed owner, mode and mtime, gzip without a name.
+#
+#   pack-pc.sh [outdir] [version]            the archive
+#   pack-pc.sh --folder <folder> [version]   the same files as a folder: npm packs it with the package
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+folder=""
+if [[ "${1:-}" == --folder ]]; then folder=${2:?--folder needs a folder}; shift; fi
 out=${1:-$root/dist-pc}
 version=${2:-$(node -p "require('$root/package.json').version")}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || { echo "pack-pc: '$version' is not a version" >&2; exit 2; }
@@ -51,6 +56,12 @@ const { name, description, license } = read(root + "/package.json");
 write("package.json", { name, version, type: "module", description, license, peerDependencies: { "@earendil-works/pi-roam": "^1.11.0" } });
 ' "$stage" "$version" "$root"
 node scripts/check-archive-imports.mjs "$stage"
+if [[ -n "$folder" ]]; then
+  rm -rf "${root:?}/$folder"
+  mkdir -p "$root/$folder"
+  cp -R "$stage/." "$root/$folder/"
+  exit 0
+fi
 mkdir -p "$out"
 name="pi-tree-navigator-$version-pc.tar.gz"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' --mode='u=rwX,go=rX' -C "$stage" -cf - . | gzip -9 -n > "$out/$name"
