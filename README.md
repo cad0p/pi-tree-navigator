@@ -344,8 +344,8 @@ In Pi Roam a person can go back too: a side pane shows the chat's tree with the 
 What differs from the CLI:
 
 - What a rewind or a person leaves behind stays on screen, above a line that says so.
-- The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no folding, no label times, and no token count on a compaction. `doubleEscapeAction: "fork"` does nothing.
-- A message that arrives while the summary of a branch is written cancels the move; the CLI queues the message.
+- The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no token count on a compaction. `doubleEscapeAction: "fork"` does nothing.
+- A message sent while the summary of a branch is written waits, as in the CLI, and is sent from the new place. When the summary fails or is cancelled it stays queued; here the next message, or an agent in the background that ends, takes it along, where the CLI keeps it until the next move or compaction.
 - The idle rewind runs in every chat a person has written in, with or without an open page. It never runs in a subagent's chat or in one only agents wrote in.
 - The idle rewind's timer survives a restart. If the prompt cache expired meanwhile, there is one line instead of a rewind.
 - A rewind to an anchor older than a compaction or a `/clear` misses the cache once.

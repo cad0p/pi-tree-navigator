@@ -58,6 +58,10 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
       }),
       unknown(),
     ),
+    /** How the move with a summary that is under way ends; null without one. */
+    moveEnd: method(obj({ conversation: ConversationKey }), unknown()),
+    /** Stop that summary: the chat stays where it is. */
+    cancelMove: method(obj({ conversation: ConversationKey }), bool()),
     /** Name an entry; an empty name takes it away. */
     setLabel: method(obj({ ...At, label: str({ max: 200 }) }), bool()),
   },
@@ -65,6 +69,6 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
   // and who may stop the agent may take the chat back.
   ticks: {
     read: { gives: ["changes", "doubleEscape", "tree", "text"] },
-    stop: { gives: ["goTo", "setLabel"] },
+    stop: { gives: ["goTo", "moveEnd", "cancelMove", "setLabel"] },
   },
 });

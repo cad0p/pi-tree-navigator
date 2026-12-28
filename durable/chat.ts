@@ -37,7 +37,13 @@ import {
   IDLE_REWIND_CUSTOM_TYPE,
   IDLE_REWIND_NOTE_TYPE,
 } from "../extensions/navigate-tree/idle-rewind.ts";
-import type { ChatDoor, ChatModel, EntryWriter, TreeHost } from "./host.ts";
+import type {
+  ChatDoor,
+  ChatModel,
+  EntryWriter,
+  MoveOrder,
+  TreeHost,
+} from "./host.ts";
 import {
   dataOf,
   hideReply,
@@ -48,6 +54,7 @@ import {
   type NativeEntry,
   TURN_CALL_PREFIX,
 } from "./mirror.ts";
+import type { MoveHold } from "./move-task.ts";
 import {
   copyText,
   moveLine,
@@ -95,8 +102,8 @@ export type MoveAnswer =
   | { readonly kind: "cancelled" }
   | {
       readonly kind: "refused";
-      /** The agent works; a message came in between; no such entry. */
-      readonly why: "working" | "new-message" | "gone";
+      /** The agent works; another move is under way; no such entry. */
+      readonly why: "working" | "moving" | "gone";
     }
   | { readonly kind: "failed"; readonly error: string };
 
@@ -174,8 +181,6 @@ export class Chat {
   /** The person's name for the model's provider. */
   #account: string | undefined;
   #signal: AbortSignal | undefined;
-  /** A person's move that is under way; a run that starts ends its summary. */
-  #moving: AbortController | undefined;
   #subagent = false;
   /** The provider name in the replies, by the name the app lists it under. */
   readonly #kinds = new Map<string, string>();
@@ -612,7 +617,8 @@ export class Chat {
   async #saveOutside(): Promise<void> {
     if (!this.#mirror.dirty) return;
     const door = await this.#host.chat(this.id);
-    if (door && !(await door.busy())) await this.#save(door);
+    if (!door || ((await door.running()) && !(await door.moving()))) return;
+    await this.#save(door);
   }
 
   /** The newest reply on the branch. */
@@ -663,8 +669,6 @@ export class Chat {
     door: TaskDoor,
     tools: readonly string[],
   ): Promise<Message[] | undefined> {
-    // Outside the queue: the summary of a move holds it.
-    this.#moving?.abort();
     return this.#safely("preparing a request", async () => {
       this.#signal = door.signal;
       await this.#sync(door);
@@ -990,108 +994,163 @@ export class Chat {
   /**
    * Go to another point of the tree, as pi's /tree does: the agent reads only
    * what is up to it. The caller has stopped a run; this waits for its end.
+   * With a summary the move is a task that goes on without the caller.
    */
   async goTo(
     id: string,
     options: {
       summarize: boolean;
       instructions?: string;
+      /** Ends the wait, not the move. */
       signal: AbortSignal;
     },
   ): Promise<MoveAnswer> {
+    const { summarize, instructions, signal } = options;
+    if (await this.moving()) return { kind: "refused", why: "moving" };
     const until = Date.now() + STOP_WAIT_MS;
     // Outside the queue: the run's last hooks need it.
     while (await this.working()) {
       if (Date.now() > until) return { kind: "refused", why: "working" };
       await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
     }
-    return this.#locked(async () => {
-      const moving = new AbortController();
-      this.#moving = moving;
-      try {
-        return await this.#move(id, options, moving.signal);
-      } finally {
-        this.#moving = undefined;
-      }
+    const door = await this.#host.chat(this.id);
+    if (!door) return { kind: "refused", why: "working" };
+    if (!summarize) return await this.#locked(() => this.#go(door, id));
+    const place = await this.#locked(() => this.#placeOf(door, id));
+    if ("kind" in place) return place;
+    // Its summary has what this leaves.
+    await door.stopCompaction();
+    const task = await door.startMove({ id, instructions });
+    return task === undefined
+      ? { kind: "refused", why: "working" }
+      : await this.#moveEnd(task, signal);
+  }
+
+  /** The move whose summary is being written, for any page that looks. */
+  async moving(): Promise<{ id: string; task: number } | undefined> {
+    return await (await this.#host.chat(this.id))?.moving();
+  }
+
+  /** How that move ends, for a page opened meanwhile; undefined without one. */
+  async moveEnd(signal: AbortSignal): Promise<MoveAnswer | undefined> {
+    const under = await this.moving();
+    return under && (await this.#moveEnd(under.task, signal));
+  }
+
+  /** Stop the summary that is being written: the chat stays where it is. */
+  async cancelMove(): Promise<void> {
+    const door = await this.#host.chat(this.id);
+    const under = await door?.moving();
+    if (under) await door?.cancelMove(under.task);
+  }
+
+  async #moveEnd(task: number, signal: AbortSignal): Promise<MoveAnswer> {
+    const door = await this.#host.chat(this.id);
+    if (!door) throw new Error("the chat is closing");
+    signal.throwIfAborted();
+    return await new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+      door.moveEnd(task).then(resolve, reject);
     });
   }
 
   /** A run is under way, or one waits to start. */
   async working(): Promise<boolean> {
-    return this.#running || (await this.#busy());
+    if (this.#running) return true;
+    return (await (await this.#host.chat(this.id))?.running()) ?? false;
   }
 
-  async #busy(): Promise<boolean> {
-    return (await (await this.#host.chat(this.id))?.busy()) ?? false;
-  }
-
-  async #move(
+  /** The place `id` means, or the answer when there is nowhere to go. */
+  async #placeOf(
+    door: ChatDoor,
     id: string,
-    options: {
-      summarize: boolean;
-      instructions?: string;
-      signal: AbortSignal;
-    },
-    /** Aborted when a run starts. */
-    started: AbortSignal,
-  ): Promise<MoveAnswer> {
-    const door = await this.#host.chat(this.id);
-    if (!door) return { kind: "refused", why: "working" };
-    const { sm } = this.#mirror;
-    let summary:
-      | Exclude<BranchSummary, { aborted: true } | { error: string }>
-      | undefined;
-    let seen: number | undefined;
-    for (let attempt = 0; attempt < MOVE_TRIES; attempt++) {
-      if (this.#running || (await door.busy())) {
-        // A message sent while the summary was written has started a run.
-        return { kind: "refused", why: summary ? "new-message" : "working" };
-      }
+  ): Promise<
+    | MoveAnswer
+    | { entry: SessionEntry; target: string | null; answer: { text?: string } }
+  > {
+    await this.#sync(door);
+    if (this.#mirror.dirty) {
+      await this.#save(door);
       await this.#sync(door);
-      if (this.#mirror.dirty) {
-        await this.#save(door);
-        await this.#sync(door);
-      }
-      const reply = this.#newestMessage();
-      if (seen !== undefined && reply !== seen) {
-        return { kind: "refused", why: "new-message" };
-      }
-      seen = reply;
-      const entry = sm.getEntry(id);
-      if (!entry) return { kind: "refused", why: "gone" };
-      const { target, text } = pick(entry, this.#said);
-      const answer = text === undefined ? {} : { text };
-      if (sameplace(sm, target)) return { kind: "already", ...answer };
-      const leaf = sm.getLeafId();
-      if (options.summarize && !summary) {
-        await door.findModel();
-        await this.#readModel(door);
-        // Pi Roam sends only under the name it lists a model by; #model has
-        // the kind of provider, which it counts the usage under.
-        const model = (await door.model())?.model;
-        if (!model) return { kind: "failed", error: "No model available" };
-        const made = await this.#kit.summarizeBranch(sm, leaf, target, {
-          model,
-          stream: door.stream,
-          signal: AbortSignal.any([options.signal, started]),
-          instructions: options.instructions,
-        });
-        if (started.aborted) return { kind: "refused", why: "new-message" };
-        if (made && "aborted" in made) return { kind: "cancelled" };
-        if (made && "error" in made) {
-          return { kind: "failed", error: made.error };
-        }
-        summary = made;
-        if (made?.usage) {
-          await door.recordUsage(this.#model ?? model, made.usage);
-        }
-      }
-      // A run that has started may wait for a compaction of its own.
-      if (started.aborted || (await door.busy())) {
-        return { kind: "refused", why: summary ? "new-message" : "working" };
-      }
+    }
+    const { sm } = this.#mirror;
+    const entry = sm.getEntry(id);
+    if (!entry) return { kind: "refused", why: "gone" };
+    const { target, text } = pick(entry, this.#said);
+    const answer = text === undefined ? {} : { text };
+    if (sameplace(sm, target)) return { kind: "already", ...answer };
+    return { entry, target, answer };
+  }
+
+  /** A move with a summary, in the task that holds the chat (move-task.ts). */
+  async summarizeAndGo(order: MoveOrder, hold: MoveHold): Promise<MoveAnswer> {
+    const door = await this.#opened();
+    const from = await this.#locked(async () => {
+      const place = await this.#placeOf(door, order.id);
+      if ("kind" in place) return place;
+      await this.#readModel(door);
+      return { ...place, leaf: this.#mirror.sm.getLeafId() };
+    });
+    if ("kind" in from) return from;
+    // Pi Roam sends only under the name it lists a model by; #model has
+    // the kind of provider, which it counts the usage under.
+    const model = (await door.model())?.model;
+    if (!model) return { kind: "failed", error: "No model available" };
+    // Outside the queue: a page may read the tree meanwhile.
+    const made = await this.#kit.summarizeBranch(
+      this.#mirror.sm,
+      from.leaf,
+      from.target,
+      {
+        model,
+        stream: door.stream,
+        signal: hold.signal,
+        instructions: order.instructions,
+      },
+    );
+    if (made && "aborted" in made) return { kind: "cancelled" };
+    if (made && "error" in made) return { kind: "failed", error: made.error };
+    if (made?.usage) await door.recordUsage(this.#model ?? model, made.usage);
+    return await this.#locked(() =>
+      this.#go(door, order.id, { hold, summary: made }),
+    );
+  }
+
+  /** The chat's door; after a restart the harness may still be opening. */
+  async #opened(): Promise<ChatDoor> {
+    const until = Date.now() + STOP_WAIT_MS;
+    for (;;) {
+      const door = await this.#host.chat(this.id);
+      if (door) return door;
+      if (Date.now() > until) throw new Error("the chat did not open");
+      await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
+    }
+  }
+
+  /** Write the move. */
+  async #go(
+    door: ChatDoor,
+    id: string,
+    summarized?: {
+      hold: MoveHold;
+      summary:
+        | Exclude<BranchSummary, { aborted: true } | { error: string }>
+        | undefined;
+    },
+  ): Promise<MoveAnswer> {
+    const { hold, summary } = summarized ?? {};
+    const { sm } = this.#mirror;
+    for (let attempt = 0; attempt < MOVE_TRIES; attempt++) {
+      if (!hold && (this.#running || (await door.running()))) break;
+      const place = await this.#placeOf(door, id);
+      if ("kind" in place) return place;
       // Its summary has what this leaves. One that ended meanwhile is read first.
       if (await door.stopCompaction()) continue;
+      const { entry, target } = place;
+      const moved: MoveAnswer = { kind: "moved", ...place.answer };
+      const leaf = sm.getLeafId();
       const back = leaf !== null && sm.getBranch(leaf).some((e) => e.id === id);
       const { last } = this.#mirror;
       let written = false;
@@ -1109,30 +1168,25 @@ export class Chat {
               }),
           },
           async (change) => {
-            written = await door.commitAfter(last, (tx) =>
+            const write = (tx: EntryWriter) =>
               change(
                 async (draft) => (await tx.appendEntry(this.id, draft)).id,
-              ),
-            );
+              );
+            written = hold
+              ? await hold.commitAfter(last, write, moved)
+              : await door.commitAfter(last, write);
             if (!written) throw new Error(LATE);
           },
         )
         .catch((error: unknown) => {
           if (written || (error as Error).message !== LATE) throw error;
         });
-      if (written) return { kind: "moved", ...answer };
+      if (!written) continue;
+      // With a summary its task does that, when it lets the chat go.
+      if (!hold) await door.sendWaiting();
+      return moved;
     }
-    return { kind: "refused", why: "new-message" };
-  }
-
-  /** The newest message of another writer, on any branch. */
-  #newestMessage(): number {
-    let newest = 0;
-    for (const entry of this.#mirror.sm.getEntries()) {
-      if (entry.type !== "message" || !/^d\d/.test(entry.id)) continue;
-      newest = Math.max(newest, Number.parseInt(entry.id.slice(1), 10));
-    }
-    return newest;
+    return { kind: "refused", why: "working" };
   }
 
   /** The tool as the core registers it, for the app's tool list. */
