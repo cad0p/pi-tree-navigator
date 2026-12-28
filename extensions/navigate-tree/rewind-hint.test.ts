@@ -85,7 +85,7 @@ describe("buildRewindHintText", () => {
         100_000,
         "Active anchors (root → leaf, % of 100k):\n  20.9%  start",
       ),
-      "[navigate_tree hint] Context is at 98.6% of 100k. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nActive anchors (root → leaf, % of 100k):\n  20.9%  start",
+      "[navigate_tree hint] Context is at 98.6% of 100k. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).\nActive anchors (root → leaf, % of 100k):\n  20.9%  start",
     );
   });
 
@@ -96,7 +96,7 @@ describe("buildRewindHintText", () => {
         1_000_000,
         "Active anchors (root → leaf, % of 1.0M):\n   4.1%  start\n  12.0%  context-gathered",
       ),
-      "[navigate_tree hint] Context is at 95.2% of 1.0M. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nActive anchors (root → leaf, % of 1.0M):\n   4.1%  start\n  12.0%  context-gathered",
+      "[navigate_tree hint] Context is at 95.2% of 1.0M. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).\nActive anchors (root → leaf, % of 1.0M):\n   4.1%  start\n  12.0%  context-gathered",
     );
   });
 

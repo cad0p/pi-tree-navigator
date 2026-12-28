@@ -6999,7 +6999,7 @@ describe("rewind hint: session_start config wiring (#44)", () => {
       // Byte-exact pin: the anchors are named, so no `list` call is needed.
       assert.equal(
         pi.sendMessageCalls[0][0].content,
-        "[navigate_tree hint] Context is at 90.0% of 1.0M. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nActive anchors (root → leaf, % of 1.0M):\n   0.0%  start",
+        "[navigate_tree hint] Context is at 90.0% of 1.0M. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).\nActive anchors (root → leaf, % of 1.0M):\n   0.0%  start",
       );
     } finally {
       cleanupConfigFixture(fixture);
@@ -7332,7 +7332,7 @@ describe("rewind hint: turn_end handler (#44)", () => {
       assert.equal(pi.sendMessageCalls.length, 1);
       assert.equal(
         (pi.sendMessageCalls[0][0] as { content: string }).content,
-        "[navigate_tree hint] Context is at 105.0% of 1.0M. Persist what matters to files now, then rewind to the oldest appropriate anchor.\nActive anchors (root → leaf, % of 1.0M):\n   0.0%  start",
+        "[navigate_tree hint] Context is at 105.0% of 1.0M. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).\nActive anchors (root → leaf, % of 1.0M):\n   0.0%  start",
       );
     } finally {
       cleanupConfigFixture(fixture);
@@ -13044,7 +13044,7 @@ describe("idle rewind (#153)", () => {
     assert.equal(details.economics.fire, true);
     assert.ok(
       message.content.startsWith(
-        "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.\nActive anchors (root → leaf, % of 1.0M):\n",
+        "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.\nActive anchors (root → leaf, % of 1.0M):\n",
       ),
       message.content,
     );

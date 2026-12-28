@@ -122,7 +122,7 @@ Enable it with `rewindHintReserveTokens` (see [Configuration](#configuration-tre
 When the crossing has at least one `anchor:` label on the active branch, the agent receives a persisted custom message naming every active anchor with its cumulative context percentage — so the model knows a rewind target exists (including the automatic `start`) without a `list` call. The message prints the percentage only, not a tokens-left count: a model reads "N tokens left" as "I am running out of tokens" and stalls instead of rewinding (#114). Mid-run this steers the running loop (one reaction turn in the same run); when the agent is idle it only appends and waits for the user's next prompt, so a rewind the hint asks for while idle stays user-confirmed (the [idle rewind](#idle-rewind) is the one feature that starts a turn while idle):
 
 ```text
-[navigate_tree hint] Context is at 95.2% of 1.0M. Persist what matters to files now, then rewind to the oldest appropriate anchor.
+[navigate_tree hint] Context is at 95.2% of 1.0M. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).
 Active anchors (root → leaf, % of 1.0M):
    4.1%  start
   12.0%  context-gathered
@@ -248,7 +248,7 @@ Any failed check skips the stretch. It fires at most once per idle stretch: the 
 **The message** (`navigate-tree-idle-rewind`, shown in the chat, starts a turn):
 
 ```text
-[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now, then rewind to a low-context anchor to save cost on the cache miss when the user resumes this thread.
+[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.
 Active anchors (root → leaf, % of 1.0M):
    4.1%  start
   12.0%  context-gathered
