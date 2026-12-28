@@ -106,8 +106,12 @@
 	color: var(--semantic-color-text-negative);
 }
 
+/* A long name gives way to what stands at the row's end. */
 .label {
-	flex: none;
+	flex: 0 1 auto;
+	min-inline-size: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	color: var(--semantic-color-text-primary);
 	font-weight: var(--semantic-font-weight-ui-selected);
 }
@@ -125,6 +129,53 @@
 	border-radius: var(--semantic-dimension-radius-small);
 	background: var(--semantic-color-background-fill-secondary-information);
 	color: var(--semantic-color-text-primary);
+}
+
+/* What a fold hides, and when a row got its name. */
+.hides {
+	flex: none;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-tertiary);
+}
+
+/* On the branch line, where pi has its ⊟ and ⊞. The press area is wider than
+   the mark, over the lines and not over the text. */
+.fold {
+	position: absolute;
+	z-index: 1;
+	inset-block: 0;
+	inset-inline: -8px -4px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0;
+	border: 0;
+	background: none;
+	cursor: pointer;
+}
+
+.fold > svg {
+	inline-size: 16px;
+	block-size: 16px;
+	border-radius: var(--semantic-dimension-radius-small);
+	background: var(--semantic-color-background-canvas);
+	color: var(--semantic-color-text-secondary);
+}
+
+.fold[data-tree-fold="folded"] > svg {
+	color: var(--semantic-color-text-link);
+}
+
+@media (hover: hover) {
+	.fold:hover > svg {
+		color: var(--semantic-color-text-primary);
+	}
+}
+
+@media (width < 48rem) {
+	.fold {
+		inset-inline: -18px -12px;
+	}
 }
 
 /* One level of the branch lines: │, ├, └ or nothing. */

@@ -949,7 +949,9 @@ export class Chat {
     return this.#locked(async () => {
       await this.#refresh();
       const { sm } = this.#mirror;
-      const view = treeView(sm, filter, search, this.#said);
+      const view = treeView(sm, filter, search, this.#said, (id) =>
+        this.#mirror.namedAt(id),
+      );
       const entry = view.here === null ? undefined : sm.getEntry(view.here);
       const stay =
         entry !== undefined && sameplace(sm, pick(entry, this.#said).target);
