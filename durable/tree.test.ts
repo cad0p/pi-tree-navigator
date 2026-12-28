@@ -55,7 +55,8 @@ async function open(
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
-  const settings = () => ({ compaction });
+  // As Pi Roam sets it: what waits goes together.
+  const settings = () => ({ compaction, followUpMode: "all" as const });
   const faux = fauxProvider({
     models: [{ id: "m", contextWindow: 200_000, maxTokens: 1_000 }],
   });
@@ -551,6 +552,29 @@ describe("a person in the tree", () => {
     await until(async () => (await waiting(root)).length === 0);
     await until(async () => !(await chat.working()));
     assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 1), "late"]);
+  });
+
+  it("starts no run for what an agent sent before the move", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async () => {
+      void root.submit(
+        { type: "input", content: "report", onAbort: "keep" },
+        context,
+      );
+      await until(async () => (await waiting(root)).length === 1);
+      return fauxAssistantMessage("", { stopReason: "error" });
+    });
+    assert.equal((await go(chat, "q2", true)).kind, "failed");
+    assert.equal((await go(chat, "q2")).kind, "moved");
+    assert.deepEqual(await waiting(root), ["report"]);
+    assert.equal(await chat.working(), false);
+    assert.deepEqual(await asks(opened, "q4"), [
+      ...pairs(1, 1),
+      "report",
+      "q4",
+    ]);
   });
 
   it("goes on after a restart, with the message", async () => {

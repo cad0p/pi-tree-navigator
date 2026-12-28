@@ -114,7 +114,12 @@ export default defineFacet((host) => {
       },
       bindCore({ agentDir, settings }),
     );
-    const { extension } = tree;
+    const { extension, heal } = tree;
+    until(session, (now) => now !== undefined, context)
+      .then(heal)
+      .catch((error: unknown) =>
+        log(`navigate_tree: looking for a held chat failed: ${String(error)}`),
+      );
     self.contribute(HarnessPlugins, [
       {
         ...extension,

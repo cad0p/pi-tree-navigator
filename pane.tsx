@@ -117,7 +117,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
   const [answer, setAnswer] = useState<TreeAnswer>();
   const [selected, setSelected] = useState<string | null>(null);
   /** The row the questions at the foot are about. */
-  const [picked, setPicked] = useState<TreeRow>();
+  const [picked, setPicked] = useState<FootProps["row"]>();
   const [said, setSaid] = useState<string>();
   const input = useRef<HTMLInputElement>(null);
   const reading = useAction(reader);
@@ -273,6 +273,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
             if (!narrow) input.current?.focus();
           }}
           onDone={done}
+          onJoin={() => setPicked(asking)}
           reader={reader}
           row={asking}
           skipPrompt={answer.skipPrompt}
@@ -473,6 +474,8 @@ interface FootProps {
   readonly skipPrompt: boolean;
   readonly onBack: () => void;
   readonly onDone: (words: string, text?: string) => void;
+  /** It shows a move another page asked for, and keeps its end on screen. */
+  readonly onJoin: () => void;
 }
 
 type Step = "ask" | "instructions" | "name";
@@ -536,6 +539,7 @@ function Foot(props: FootProps) {
   const join = useEffectEvent(() => {
     // The page that asked has its answer coming.
     if (mover && !moving.pending) {
+      props.onJoin();
       void wait(true, (ctx) => mover.moveEnd({ conversation }, ctx));
     }
   });

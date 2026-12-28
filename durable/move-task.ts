@@ -36,12 +36,21 @@ export interface RunDocs {
   readonly inbox: typeof InboxDoc;
 }
 
-type Input = { readonly id: string; readonly instructions: string | null };
+type Input = {
+  readonly id: string;
+  readonly instructions: string | null;
+  /** What already waited when the move began. */
+  readonly queued: readonly number[];
+};
 type State =
   | { phase: "summarize" }
   | { phase: "release"; readonly answer: MoveAnswer };
 export type MoveTask = Task<Input, State, MoveAnswer, object>;
 type Runtime = TaskRuntime<Input, State, MoveAnswer, object>;
+type Running = {
+  readonly input: Input;
+  readonly state: { readonly checkpoint: State };
+};
 
 /** What the chat needs of the task it summarizes in. */
 export interface MoveHold {
@@ -68,18 +77,31 @@ async function letGo(
   if (live.run?.taskId === task) delete live.run;
 }
 
-/** Send what waits in the inbox of a chat that has just moved. */
+/**
+ * Send what waits in the inbox of a chat that has just moved. What an agent
+ * sent before the move (`queued`; without it, all of it) starts no run of its
+ * own: the person may be writing at the new place. It goes with the next input.
+ */
 export async function sendWaiting(
   tx: Tx,
   docs: RunDocs,
   chat: Pick<Conversation, "id" | "admit">,
+  queued?: readonly number[],
 ): Promise<void> {
+  const live = await tx.doc(docs.live, chat.id);
   // A run takes it along.
-  if ((await tx.doc(docs.live, chat.id)).run) return;
+  if (live.run) return;
+  // The next run would begin where the failed one did, on the branch left.
+  delete live.runFailure;
   const { items } = await tx.doc(docs.inbox, chat.id);
-  if (items.some(({ mode }) => mode !== "write")) {
-    await chat.admit(tx, { type: "continue" });
-  }
+  const send = items.some(
+    (item) =>
+      item.mode !== "write" &&
+      // Pi Roam keeps over a stop what an agent sent, not what a person did.
+      (item.onAbort !== "keep" ||
+        (queued && !queued.includes(item.id as unknown as number))),
+  );
+  if (send) await chat.admit(tx, { type: "continue" });
 }
 
 export function createMoveTask(options: {
@@ -97,6 +119,37 @@ export function createMoveTask(options: {
   ended(chat: number, answer: MoveAnswer): void;
 }): MoveTask & AnyTask {
   const { docs } = options;
+  const finish = async (
+    { input, state }: Running,
+    runtime: Runtime,
+    context: Context,
+  ) => {
+    const { answer } = state.checkpoint as State & { phase: "release" };
+    const chat = runtime.conversationId;
+    const moved = answer.kind === "moved" || answer.kind === "already";
+    const handle = await runtime.conversation(chat, context);
+    const end = (send: boolean) =>
+      runtime.commit(async (tx) => {
+        await letGo(tx, docs, chat, runtime.taskId);
+        // As in pi's CLI, what waits is sent only when the chat has moved.
+        // Otherwise it stays in the inbox: the next move sends it, or the
+        // next input takes it along.
+        if (send && handle) await sendWaiting(tx, docs, handle, input.queued);
+        return {
+          status: "terminal",
+          outcome: { status: "completed", result: answer },
+        };
+      }, context);
+    try {
+      await end(moved);
+    } catch (error) {
+      runtime.signal.throwIfAborted();
+      if (!moved) throw error;
+      // The chat must come free whatever keeps the message from going.
+      await end(false);
+    }
+    options.ended(chat as unknown as number, answer);
+  };
   const definition = {
     name: MOVE_KIND,
     version: 1,
@@ -151,41 +204,13 @@ export function createMoveTask(options: {
         runtime.signal.throwIfAborted();
         await runtime.commit(() => release(answer), context);
       },
-      async release(
-        task: { readonly state: { readonly checkpoint: State } },
-        runtime: Runtime,
-        context: Context,
-      ) {
-        const { answer } = task.state.checkpoint as State & {
-          phase: "release";
-        };
-        const chat = runtime.conversationId;
-        const moved = answer.kind === "moved" || answer.kind === "already";
-        const handle = await runtime.conversation(chat, context);
-        const end = (send: boolean) =>
-          runtime.commit(async (tx) => {
-            await letGo(tx, docs, chat, runtime.taskId);
-            // As in pi's CLI, what waits is sent only when the chat has moved.
-            // Otherwise it stays in the inbox: the next move sends it, or the
-            // next input takes it along.
-            if (send && handle) await sendWaiting(tx, docs, handle);
-            return {
-              status: "terminal",
-              outcome: { status: "completed", result: answer },
-            };
-          }, context);
-        try {
-          await end(moved);
-        } catch (error) {
-          runtime.signal.throwIfAborted();
-          if (!moved) throw error;
-          // The chat must come free whatever keeps the message from going.
-          await end(false);
-        }
-        options.ended(chat as unknown as number, answer);
-      },
+      release: finish,
     },
-    async abort(_task: unknown, runtime: Runtime, context: Context) {
+    async abort(task: Running, runtime: Runtime, context: Context) {
+      // Too late: the move is written.
+      if (task.state.checkpoint.phase === "release") {
+        return finish(task, runtime, context);
+      }
       await runtime.commit(async (tx) => {
         await letGo(tx, docs, runtime.conversationId, runtime.taskId);
         return { status: "terminal", outcome: { status: "aborted" } };
@@ -208,9 +233,11 @@ export async function startMove(
 ): Promise<number | undefined> {
   const live = await tx.doc(docs.live, chat);
   if (live.run) return undefined;
+  const { items } = await tx.doc(docs.inbox, chat);
+  const queued = items.map((item) => item.id as unknown as number);
   const taskId = await tx.createTask(
     task,
-    { id, instructions: instructions ?? null },
+    { id, instructions: instructions ?? null, queued },
     { ownership: { kind: "conversation" }, conversationId: chat },
   );
   live.run = { taskId, inputs: [], turns: 0 };

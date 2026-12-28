@@ -161,6 +161,23 @@ export function createTreeHost(
         (await harness.inspect(context)).tasks.filter(
           ({ record }) => record.conversationId === chat.id,
         );
+      const moveEnd = async (task: number): Promise<MoveAnswer> => {
+        const { state } = await harness.waitForTask<MoveAnswer>(
+          task as unknown as TaskId<MoveAnswer>,
+          context,
+        );
+        const { outcome } = state;
+        if (outcome.status === "completed") return outcome.result;
+        if (outcome.status === "aborted") return { kind: "cancelled" };
+        if (moves) await freeChat(harness, moves.docs, chat.id, context);
+        return {
+          kind: "failed",
+          error:
+            outcome.status === "orphaned"
+              ? outcome.reason
+              : outcome.error.message,
+        };
+      };
       return {
         entries: (after) =>
           allEntries(after, (query, limit, cursor) =>
@@ -242,26 +259,15 @@ export function createTreeHost(
             context,
           );
           // Nothing else may have asked this harness for progress yet.
-          if (id !== undefined) harness.resume();
+          if (id !== undefined) {
+            harness.resume();
+            // Also without a page that waits: this frees the chat of a move
+            // that pi-durable itself ends.
+            moveEnd(id).catch(() => {});
+          }
           return id;
         },
-        async moveEnd(task) {
-          const { state } = await harness.waitForTask<MoveAnswer>(
-            task as unknown as TaskId<MoveAnswer>,
-            context,
-          );
-          const { outcome } = state;
-          if (outcome.status === "completed") return outcome.result;
-          if (outcome.status === "aborted") return { kind: "cancelled" };
-          if (moves) await freeChat(harness, moves.docs, chat.id, context);
-          return {
-            kind: "failed",
-            error:
-              outcome.status === "orphaned"
-                ? outcome.reason
-                : outcome.error.message,
-          };
-        },
+        moveEnd,
         async cancelMove(task) {
           await harness.abortTask(task as unknown as TaskId, context);
           await harness.waitForTask(task as unknown as TaskId, context);
