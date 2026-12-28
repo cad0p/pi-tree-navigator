@@ -3,12 +3,14 @@ import {
   bool,
   int,
   method,
+  nul,
   obj,
   oneOf,
   opt,
   Session,
   SessionId,
   str,
+  union,
   unknown,
 } from "@earendil-works/pi-roam/v1";
 import { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
@@ -49,6 +51,25 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
     ),
     /** The full text of an entry; null when it has none. */
     text: method(obj(At), unknown()),
+    /** pi's export page, {html, hole}: the session goes where `hole` stands. */
+    exportPage: method(obj({ theme: oneOf("dark", "light") }), unknown()),
+    /** A piece of the chat for a download (`ExportAsk`, `ExportPiece`). */
+    exported: method(
+      obj({
+        conversation: ConversationKey,
+        jsonl: bool(),
+        theme: oneOf("dark", "light"),
+        from: opt(
+          obj({
+            leaf: union([str({ max: 100 }), nul()]),
+            end: int({ min: 0 }),
+            entry: int({ min: 0 }),
+            at: int({ min: 0 }),
+          }),
+        ),
+      }),
+      unknown(),
+    ),
     /** Go to an entry (`MoveAnswer`), stopping a running answer first. */
     goTo: method(
       obj({
@@ -68,7 +89,16 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
   // The names of the session's own rights: who reads the chat sees its tree,
   // and who may stop the agent may take the chat back.
   ticks: {
-    read: { gives: ["changes", "doubleEscape", "tree", "text"] },
+    read: {
+      gives: [
+        "changes",
+        "doubleEscape",
+        "tree",
+        "text",
+        "exportPage",
+        "exported",
+      ],
+    },
     stop: { gives: ["goTo", "moveEnd", "cancelMove", "setLabel"] },
   },
 });

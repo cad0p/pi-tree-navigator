@@ -341,8 +341,11 @@ The same rules run in two apps on pi's Durable engine: [Pi Roam](https://pi.dev)
 
 In Pi Roam a person can go back too: a side pane shows the chat's tree with the rows, the filters and the search of the CLI's `/tree`. It opens with double Escape (`doubleEscapeAction`), from the command menu and with the + beside the tabs. Picking a row asks whether to summarize the branch that is left (`branchSummary.skipPrompt`), and a message you wrote comes back into the message box. `durable/tree.ts` makes the rows and `pane.tsx` draws them; the move is one `tree.move` entry in the chat. bb has no such pane.
 
+The command menu's "Download chat and system prompt" is the CLI's `/export`: pi's own page of the whole chat with all its branches, for whoever may read the chat. pi's code makes that page, empty, when the archive is packed (`durable/export-page.ts`); the browser puts the chat into it (`export.tsx`).
+
 What differs from the CLI:
 
+- The exported page has the look (light or dark) the person has on in Pi Roam, and shows the calls of other tools than pi's own as plain text. Your messages stand there as you typed them, without the sender and the mentioned things Pi Roam gives the model.
 - What a rewind or a person leaves behind stays on screen, above a line that says so.
 - The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no token count on a compaction. `doubleEscapeAction: "fork"` does nothing.
 - A message sent while the summary of a branch is written waits, as in the CLI, and is sent from the new place. When the summary fails or is cancelled it stays queued; here the next message, or an agent in the background that ends, takes it along, where the CLI keeps it until the next move or compaction.

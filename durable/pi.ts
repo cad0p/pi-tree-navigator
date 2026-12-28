@@ -35,6 +35,7 @@ import {
   estimateTokens,
 } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js";
 import { convertToLlm } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/messages.js";
+import { serializeSessionBranch } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/session-export.js";
 import {
   buildSessionContext,
   buildSessionProjection,
@@ -124,6 +125,7 @@ export function bindCore(options: {
     orderToolResults: (messages) => orderToolResults(messages),
     contextUsage,
     promptCacheLifetime,
+    serializeBranch: (sm) => serializeSessionBranch(sm as PiSessionManager),
     async summarizeBranch(
       sm,
       from,

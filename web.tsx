@@ -19,6 +19,7 @@ import { useState } from "react";
 import { FieldPart } from "./composer.ts";
 import { TreePaneToken } from "./contract.web.ts";
 import { OpenTree, TreeCommands } from "./double-escape.tsx";
+import { ExportChat, ExportChatAs, ExportPart } from "./export.tsx";
 import styles from "./line.module.css";
 import { messages } from "./messages.ts";
 import { TreePane } from "./pane.tsx";
@@ -143,10 +144,17 @@ export default defineFacet((_host, self) => {
     }),
   ]);
   command(self, OpenTree);
+  command(self, ExportChat);
+  command(self, ExportChatAs);
   composerPart(self, {
     slot: "below",
     part: navigateTreePlugin.id("field"),
     component: FieldPart,
+  });
+  composerPart(self, {
+    slot: "below",
+    part: navigateTreePlugin.id("export"),
+    component: ExportPart,
   });
   self.contribute(Translations, messages.translations);
 });

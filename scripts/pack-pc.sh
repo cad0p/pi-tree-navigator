@@ -2,10 +2,11 @@
 # Build the archive that Pi Roam and bb load on a piercloud:
 # pi-tree-navigator-<version>-pc.tar.gz and its .sha256.
 #
-# Everything goes out as source but two files: durable/pi.ts and
-# durable/roam-accounts.ts are bundled with what they import, because neither
-# app has pi's packages. extensions/ stays outside the bundles: the core and
-# pi-kit.ts must exist once.
+# Everything goes out as source but four files: durable/pi.ts,
+# durable/roam-accounts.ts and durable/export-tools.ts are bundled with what
+# they import, because neither app has pi's packages, and
+# durable/export-page.ts goes out as the page it makes. extensions/ stays
+# outside the bundles: the core and pi-kit.ts must exist once.
 #
 # Reproducible: sorted names, fixed owner, mode and mtime, gzip without a name.
 #
@@ -23,13 +24,13 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/durable" "$stage/extensions/navigate-tree"
 cd "$root"
 cp pc.json plugin.json *.module.css README.md CHANGELOG.md LICENSE "$stage/"
-cp plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx folds.ts pane.tsx web.tsx worker.ts "$stage/"
+cp plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx export.tsx folds.ts pane.tsx web.tsx worker.ts "$stage/"
 cp durable/*.ts "$stage/durable/"
 rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
 # Some packages inside are CommonJS and ask for node's modules with require().
 # A Pi Roam plugin may not read import.meta; nothing here loads a file by it.
-banner='import { createRequire } from "node:module"; const require = createRequire("file:///");'
-for name in pi roam-accounts; do
+banner='import { createRequire as requireOf } from "node:module"; const require = requireOf("file:///");'
+for name in pi roam-accounts export-tools; do
   rm "$stage/durable/$name.ts"
   node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
     '--external:../extensions/*' "--banner:js=$banner" \
@@ -39,6 +40,11 @@ for name in pi roam-accounts; do
     --log-level=warning --outfile="$stage/durable/$name.js"
   sed -i "s#/$name\.ts\"#/$name.js\"#" "$stage/worker.ts" "$stage"/durable/*.ts
 done
+rm "$stage/durable/export-page.ts"
+node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --input-type=module -e '
+for (const [name, value] of Object.entries(await import(process.argv[1]))) console.log(`export const ${name} = ${JSON.stringify(value)};`);
+' "$root/durable/export-page.ts" > "$stage/durable/export-page.js"
+sed -i 's#/export-page\.ts"#/export-page.js"#' "$stage/worker.ts"
 # The pi CLI's own entry, its pi bindings and its terminal rows stay out.
 for file in extensions/navigate-tree/*.ts; do
   case "$(basename "$file")" in

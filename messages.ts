@@ -4,6 +4,7 @@ import { navigateTreePlugin } from "./plugin.ts";
 export const messages = navigateTreePlugin.messages({
   en: {
     title: "Session tree",
+    exportChat: "Download chat and system prompt",
     loading: "Loading…",
     noAccess: "You can't see this chat's tree.",
     noEntries: "No entries found",
