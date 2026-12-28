@@ -177,6 +177,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     if (close) next.add(id);
     else next.delete(id);
     setFolded(next);
+    // The foot is about its own row, and keeps the keys.
     if (picked) return;
     setSelected(id);
     // The keys go on from here after a press, too.
@@ -452,23 +453,30 @@ function Rows({
           >
             <Lines lines={cell({ row, fold, hides })}>
               {fold ? (
-                // biome-ignore lint/a11y/noStaticElementInteractions lint/a11y/useKeyWithClickEvents: the pane takes the keys, and aria-expanded says it.
-                <span
+                <button
+                  aria-label={t(fold === "open" ? "fold" : "unfold")}
                   className={styles.fold}
                   data-tree-fold={fold}
                   onClick={(event) => {
                     event.stopPropagation();
                     onFold(row.id, fold === "open");
                   }}
+                  // A press leaves the keys where they are.
+                  onMouseDown={(event) => event.preventDefault()}
+                  tabIndex={-1}
                   title={t(fold === "open" ? "fold" : "unfold")}
+                  type="button"
                 >
                   {fold === "open" ? <ExpandMoreIcon /> : <ChevronRightIcon />}
-                </span>
+                </button>
               ) : null}
             </Lines>
             <span aria-hidden className={styles.dot} />
             {row.label ? (
-              <span className={styles.label} title={time(row)}>
+              <span
+                className={styles.label}
+                title={[row.label, time(row)].filter(Boolean).join("\n")}
+              >
                 [{row.label}]
               </span>
             ) : null}
@@ -514,11 +522,19 @@ function Lines({
   // Two at a time: the lines stand at every other place, and stay in line so.
   const cut = 2 * Math.ceil(Math.max(0, lines.length - MAX_LINES) / 2);
   const shown = [...lines].slice(cut);
-  return shown.map((line, i) => (
-    <span aria-hidden className={styles.line} data-line={line} key={i}>
-      {i === shown.length - 1 ? children : null}
-    </span>
-  ));
+  return shown.map((line, i) => {
+    const mark = i === shown.length - 1 ? children : null;
+    return (
+      <span
+        aria-hidden={mark ? undefined : true}
+        className={styles.line}
+        data-line={line}
+        key={i}
+      >
+        {mark}
+      </span>
+    );
+  });
 }
 
 function FilterPicker({
