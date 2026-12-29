@@ -242,6 +242,7 @@ export default defineFacet((host) => {
         context,
         harness: open,
         readEnv: (name) => process.env[name],
+        processStartedAt: performance.timeOrigin,
         accountOf: (provider) => accounts.accountOf(provider),
         aliases: () => aliasesOf(accounts.groups()),
         notify: (id, text, level) => {
@@ -267,7 +268,9 @@ export default defineFacet((host) => {
       },
       bindCore({ agentDir, settings }),
     );
-    const { extension, heal } = tree;
+    const { extension, heal, close } = tree;
+    // Without this an idle timer of the old code still fires after an update.
+    self.open(async () => undefined, close);
     until(session, (now) => now !== undefined, context)
       .then(heal)
       .catch((error: unknown) =>

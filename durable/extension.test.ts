@@ -9,8 +9,10 @@ import { createModels, type Message } from "@earendil-works/pi-ai";
 import {
   type Conversation,
   createRegistry,
+  defineTask,
   Harness,
   type Storage,
+  type TaskId,
 } from "@earendil-works/pi-durable";
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import {
@@ -23,9 +25,13 @@ import {
   fauxProvider,
   fauxToolCall,
 } from "../node_modules/@earendil-works/pi-ai/dist/providers/faux.js";
+import { cacheExpired } from "./chat.ts";
+import { createTree } from "./extension.ts";
+import { readSettings } from "./harness.ts";
 import navigateTree from "./index.ts";
 import type { Line } from "./lines.ts";
 import { TURN_CALL_PREFIX } from "./mirror.ts";
+import { bindCore } from "./pi.ts";
 
 const context = BACKGROUND_CONTEXT;
 const SUMMARY = "## Goal\nShip the thing.\n\n## Next Steps\n1. Say so.";
@@ -35,6 +41,77 @@ const OVERFLOW = fauxAssistantMessage([], {
 });
 /** Work of about 10,000 tokens, more than a rewind must free. */
 const WORK = fauxAssistantMessage("filler ".repeat(6_000));
+
+/** Another plugin's background work: `steps` are how long it sleeps, works, sleeps again. */
+const Work = defineTask<
+  { steps: number[]; wakes?: true },
+  { phase: "sleep" | "work"; at: number },
+  null,
+  object
+>({
+  name: "other.work",
+  version: 1,
+  initial: () => ({ phase: "sleep", at: 0 }),
+  phases: {
+    sleep: async (task, runtime, ctx) => {
+      const { at } = task.state.checkpoint;
+      const ms = task.input.steps[at];
+      await runtime.commit(
+        () =>
+          ms === undefined
+            ? {
+                status: "terminal",
+                outcome: { status: "completed", result: null },
+              }
+            : {
+                status: "sleeping",
+                until: runtime.now() + ms,
+                checkpoint: { phase: "work", at: at + 1 },
+              },
+        ctx,
+      );
+    },
+    work: async (task, runtime, ctx) => {
+      const { at } = task.state.checkpoint;
+      await new Promise((resolve) =>
+        setTimeout(resolve, task.input.steps[at] ?? 0),
+      );
+      await runtime.commit(
+        () => ({
+          status: "running",
+          checkpoint: { phase: "sleep", at: at + 1 },
+        }),
+        ctx,
+      );
+    },
+  },
+  abort: (_task, runtime, ctx) =>
+    runtime.commit(
+      () => ({ status: "terminal", outcome: { status: "aborted" } }),
+      ctx,
+    ),
+});
+/** Owns an agent's chat, and ends with the agent's work. */
+const Owner = defineTask<null, { phase: "done" }, null, object>({
+  name: "other.agent",
+  version: 1,
+  initial: () => ({ phase: "done" }),
+  phases: {
+    done: (_task, runtime, ctx) =>
+      runtime.commit(
+        () => ({
+          status: "terminal",
+          outcome: { status: "completed", result: null },
+        }),
+        ctx,
+      ),
+  },
+  abort: (_task, runtime, ctx) =>
+    runtime.commit(
+      () => ({ status: "terminal", outcome: { status: "aborted" } }),
+      ctx,
+    ),
+});
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -56,6 +133,8 @@ interface Options {
   files?: Record<string, unknown>;
   storage?: Storage;
   extension?: boolean;
+  /** As in Pi Roam, where an update replaces the extension in a process that goes on. */
+  updates?: boolean;
   /** The app lists the model under this provider, as Pi Roam does; replies say "faux". */
   listedAs?: string;
 }
@@ -64,6 +143,7 @@ async function open({
   files = {},
   storage,
   extension = true,
+  updates = false,
   listedAs,
 }: Options = {}) {
   const piDir = mkdtempSync(join(tmpdir(), "tree-"));
@@ -112,7 +192,24 @@ async function open({
   const logs: string[] = [];
   const notices: string[] = [];
   const registry = createRegistry();
-  if (extension) {
+  let retire = () => {};
+  if (updates) {
+    const settings = () => readSettings(piDir);
+    const tree = createTree(
+      {
+        agentDir: piDir,
+        settings,
+        context,
+        harness: () => harness,
+        readEnv: () => undefined,
+        notify: (_id, text) => notices.push(text),
+        log: (text) => logs.push(text),
+      },
+      bindCore({ agentDir: piDir, settings }),
+    );
+    retire = tree.close;
+    registry.install(tree.extension);
+  } else if (extension) {
     registry.install(
       navigateTree({
         piDir,
@@ -123,11 +220,13 @@ async function open({
       }),
     );
   }
-  harness = await Harness.open(
+  registry.install({ name: "other", tasks: [Work, Owner] });
+  const opened = await Harness.open(
     storage ?? new MemoryStorage(),
     { models, registry, settings: { compaction: { enabled: false } } },
     context,
   );
+  harness = opened;
   // As both apps do after opening: tasks a restart left go on.
   harness.resume();
   const close = async () => {
@@ -141,7 +240,45 @@ async function open({
       model: { provider: listedAs ?? model.provider, modelId: model.id },
     },
   });
-  return { root, script, requests, logs, notices, faux, close };
+  const background = (
+    input: { steps: number[]; wakes?: true },
+    conversationId = root.id,
+  ): Promise<TaskId<null>> =>
+    opened.commit(
+      (tx) =>
+        tx.createTask(Work, input, {
+          ownership: { kind: "conversation" },
+          conversationId,
+          background: true,
+        }),
+      context,
+    );
+  /** An agent of this chat, with `input` as its message. */
+  const agent = async (input: string) => {
+    const child = await root.commit(async (tx) => {
+      const taskId = await tx.createTask(Owner, null, {
+        ownership: { kind: "conversation" },
+        conversationId: root.id,
+        background: true,
+      });
+      return tx.createConversation({ ownership: { kind: "task", taskId } });
+    }, context);
+    const chat = await opened.conversation(child.id, context);
+    assert.ok(chat);
+    return chat.submit({ type: "input", content: input }, context);
+  };
+  return {
+    root,
+    script,
+    requests,
+    logs,
+    notices,
+    faux,
+    close,
+    background,
+    agent,
+    retire: () => retire(),
+  };
 }
 
 type Opened = Awaited<ReturnType<typeof open>>;
@@ -390,6 +527,34 @@ describe("the extension on pi-durable", () => {
     assert.match(second.notices[0] ?? "", /no rewind after 3s idle/);
   });
 
+  it("knows a plugin update from a restart", () => {
+    const minute = 60_000;
+    const facts = { now: 30 * minute, due: 30 * minute, repliedAt: 0 };
+    const lifetimeMs = 5 * minute;
+    const cold = (processStartedAt: number | undefined, more = {}) =>
+      cacheExpired({ ...facts, lifetimeMs, processStartedAt, ...more });
+    assert.equal(cold(undefined), true);
+    assert.equal(cold(10 * minute), true);
+    assert.equal(cold(-10 * minute), false);
+    assert.equal(cold(-10 * minute, { now: 32 * minute }), true);
+    assert.equal(cold(undefined, { lifetimeMs: 60 * minute }), false);
+  });
+
+  it("stops its idle timer when an update replaces it", async () => {
+    const chat = await open({
+      updates: true,
+      files: { "background-work.json": { maxBackgroundWait: 0.02 } },
+    });
+    await work(chat);
+    chat.script(fauxAssistantMessage("read it"));
+    await say(chat.root, "go on");
+    const sent = chat.requests.length;
+    chat.script(rewind("work-start"));
+    chat.retire();
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    assert.equal(chat.requests.length, sent);
+  });
+
   it("leaves an idle chat alone that only agents wrote in", async () => {
     const { root, script, requests, logs } = await open({
       files: { "background-work.json": { maxBackgroundWait: 0.005 } },
@@ -410,6 +575,83 @@ describe("the extension on pi-durable", () => {
     );
     await until(() => requests.length >= 7);
     assert.deepEqual(logs, []);
+  });
+
+  /** A chat whose idle rewind is due 1.2 s after `before`. */
+  async function idleWith(before: (chat: Opened) => Promise<unknown>) {
+    const chat = await open({
+      files: { "background-work.json": { maxBackgroundWait: 0.02 } },
+    });
+    await work(chat);
+    chat.script(fauxAssistantMessage("read it"));
+    await say(chat.root, "go on");
+    const sent = chat.requests.length;
+    chat.script(
+      rewind("work-start"),
+      fauxAssistantMessage(SUMMARY),
+      fauxAssistantMessage("waiting for you"),
+    );
+    await before(chat);
+    return { ...chat, sent };
+  }
+  const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+  it("rewinds an idle chat while another plugin only sleeps", async () => {
+    const chat = await idleWith(({ background }) =>
+      background({ steps: [600_000] }),
+    );
+    await until(() => chat.faux.getPendingResponseCount() === 0);
+    assert.deepEqual(chat.logs, []);
+  });
+
+  it("rewinds once the work under way has ended, and says what it waited for", async () => {
+    let over = 0;
+    const chat = await idleWith(async ({ background }) => {
+      await background({ steps: [500, 2_500, 600_000] });
+      over = Date.now() + 3_000;
+    });
+    await until(() => chat.requests.length > chat.sent);
+    assert.ok(Date.now() >= over, "both ran at once");
+    await until(() => chat.faux.getPendingResponseCount() === 0);
+    assert.equal(chat.logs.length, 2);
+    assert.match(
+      chat.logs[0] ?? "",
+      /the idle rewind of chat 1 waits for other\.work #\d+/,
+    );
+    assert.match(chat.logs[1] ?? "", /the idle rewind of chat 1 goes on/);
+  });
+
+  it("waits with the idle rewind for an agent that runs", async () => {
+    let answered = 0;
+    const chat = await idleWith(async ({ agent, faux }) => {
+      faux.setResponses([
+        async () => {
+          await later(3_000);
+          answered = Date.now();
+          return fauxAssistantMessage("found it");
+        },
+        rewind("work-start"),
+        fauxAssistantMessage(SUMMARY),
+        fauxAssistantMessage("waiting for you"),
+      ]);
+      await agent("look for it");
+    });
+    await until(() => chat.faux.getPendingResponseCount() === 0);
+    assert.ok(answered > 0);
+    assert.match(chat.logs[0] ?? "", /waits for other\.agent #\d+/);
+    assert.equal(chat.logs.length, 2);
+  });
+
+  it("holds the idle rewind back for a sleep that wakes the chat", async () => {
+    const chat = await idleWith(({ background }) =>
+      background({ steps: [600_000], wakes: true }),
+    );
+    await later(4_000);
+    assert.equal(chat.requests.length, chat.sent);
+    assert.equal(chat.logs.length, 1);
+    // A message of the person ends the wait.
+    chat.faux.setResponses([fauxAssistantMessage("yes")]);
+    await say(chat.root, "still there?");
   });
 
   it("rewinds an idle chat once", async () => {

@@ -97,6 +97,8 @@ export interface Tree {
   open(id: number): Promise<Chat | undefined>;
   /** Free the chats whose move ended while this extension was away. */
   heal(): Promise<void>;
+  /** A plugin update replaces this one in a process that goes on: its timers stop. */
+  close(): void;
 }
 
 export function createTreeExtension(app: HarnessHost, kit: ChatKit): Extension {
@@ -342,6 +344,9 @@ export function createTree(
       if (!harness || !chat) return undefined;
       if (docs) await freeChat(harness, docs, chat.id, app.context);
       return chatOf(id, (await chat.agent(app.context)).cwd);
+    },
+    close() {
+      for (const chat of chats.values()) chat.retire();
     },
     async heal() {
       const harness = app.harness();
