@@ -63,6 +63,8 @@ export interface NativeEntry {
   readonly data?: unknown;
   readonly head?: number;
   readonly edits?: readonly NativeEdit[];
+  /** The run that wrote it, or that took it from the queue. */
+  readonly byTaskId?: number;
 }
 
 /** pi-durable's EntryDraft. */
@@ -90,8 +92,14 @@ export interface MirrorKit {
 export interface StoredInput {
   readonly kind: string;
   readonly data?: unknown;
-  /** When it was sent, in milliseconds. */
-  readonly at: number;
+  /** When it was placed in the chat, in milliseconds. */
+  readonly placedAt: number;
+  /**
+   * It was sent no earlier than this. One that waited in the queue has the
+   * time of the input that began the work it waited for: Durable keeps no
+   * other.
+   */
+  readonly sentAfter: number;
 }
 
 /** What a person said to the other people in the chat; the model has no such entry. */
@@ -208,6 +216,8 @@ export class Mirror {
   readonly #edited = new Map<number, string>();
   /** Another writer's message, by the pi entry id of each of its messages. */
   readonly #inputs = new Map<string, StoredInput>();
+  /** When the newest input came that waited for nothing. */
+  #began = -Infinity;
   readonly #asides: Aside[] = [];
   readonly #heads: { id: number; head: number }[] = [];
   /** The model messages of another writer's compaction, by its pi entry id. */
@@ -433,7 +443,10 @@ export class Mirror {
         this.#bind(id, entry.id);
         if (message.role === "user") {
           const { kind, data } = entry;
-          this.#inputs.set(id, { kind, data, at: message.timestamp });
+          const placedAt = message.timestamp;
+          if (entry.byTaskId === undefined) this.#began = placedAt;
+          const sentAfter = this.#began;
+          this.#inputs.set(id, { kind, data, placedAt, sentAfter });
         }
       });
     }

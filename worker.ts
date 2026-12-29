@@ -159,28 +159,40 @@ function exportReader(
     },
     // Pi Roam reads them again as it did when the message was sent.
     unchanged: async (input, { mentions }) => {
-      const placed = inputMentions(input).map(
-        ({ type, subject, label, at, end }) => ({
-          type,
-          subject,
-          label,
-          at,
-          end,
-        }),
-      );
+      const stored = inputMentions(input);
+      // Without a subject it was of a type Pi Roam didn't have, and one that it has now would refuse them all.
+      const asked = stored.filter(({ subject }) => subject !== null);
       const again = await expansion
-        // Without the words: a command in them would run.
-        .expand({ conversation, text: "", mentions: placed, deadline }, ctx)
+        .expand(
+          {
+            conversation,
+            // Without the words: a command in them would run.
+            text: "",
+            mentions: asked.map(({ type, subject, label, at, end }) => ({
+              type,
+              subject,
+              label,
+              at,
+              end,
+            })),
+            deadline,
+          },
+          ctx,
+        )
         .catch((error: unknown) => {
           log(`navigate_tree: mentions were not read again: ${String(error)}`);
         });
       return mentions.map(({ type, parts }, i) => {
         if (NAMES.has(type)) return true;
-        const now = again?.mentions[i];
-        if (now && added(now.content) === added(parts)) return true;
-        // A picture is stored as the model of that time takes it.
-        const read = now && /^(?:expanded|cut)$/.test(now.mention.outcome);
-        return read && !parts.some(({ type }) => type === "image")
+        const then = stored[i];
+        const now = then && again?.mentions[asked.indexOf(then)];
+        if (!now) return;
+        if (added(now.content) === added(parts)) return true;
+        // What didn't fit was cut by what else was mentioned, and a picture is stored as the model of that time takes it.
+        const whole = [then, now.mention].every(
+          ({ outcome }) => outcome === "expanded",
+        );
+        return whole && !parts.some(({ type }) => type === "image")
           ? false
           : undefined;
       });

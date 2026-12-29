@@ -19,8 +19,8 @@ export interface MoreMention {
         mimeType?: string;
       }[]
     | null;
-  /** They may open it, but it has changed since, and they had not written here before. */
-  readonly changed?: boolean;
+  /** Why they don't (Withheld in durable/export-clean.ts). */
+  readonly why?: string;
 }
 
 export interface MoreAside {
@@ -76,12 +76,17 @@ function fromLine(from: string, time?: string): HTMLElement {
   return line;
 }
 
-function mentionPart({ label, parts, changed }: MoreMention): HTMLElement {
+function mentionPart({ label, parts, why }: MoreMention): HTMLElement {
   if (!parts) {
-    const why = changed
-      ? "because it has changed since, and whoever downloaded this file had not written in the chat before that message"
-      : "because Pi Roam doesn't give its contents to whoever downloaded this file";
-    return element("div", "roam-mention", `@${label}: not in here, ${why}`);
+    const text =
+      why === "changed" || why === "unsure"
+        ? `${why === "changed" ? "it has changed since" : "nobody can tell if it has changed since"}, and nothing shows that whoever downloaded this file was in the chat by then`
+        : "Pi Roam doesn't give its contents to whoever downloaded this file";
+    return element(
+      "div",
+      "roam-mention",
+      `@${label}: not in here, because ${text}`,
+    );
   }
   const fold = element("details", "roam-mention");
   fold.append(element("summary", "", `@${label}`));

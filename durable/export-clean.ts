@@ -54,6 +54,12 @@ export interface ExportReader {
   shows(mention: Mention): boolean;
 }
 
+/**
+ * Why the person doesn't get a mention's contents: they may not open it, or
+ * it isn't what the agent got any more, or nobody can tell whether it is.
+ */
+export type Withheld = "closed" | "changed" | "unsure";
+
 /** What the page shows beside an entry. */
 export interface Note {
   /** Who sent it, where that is to be said: null is the agent itself. */
@@ -62,8 +68,8 @@ export interface Note {
   readonly mentions?: readonly {
     readonly label: string;
     readonly parts: readonly Part[] | null;
-    /** The person may open it, but it isn't any more what the agent got. */
-    readonly changed?: true;
+    /** Why they don't. */
+    readonly why?: Withheld;
   }[];
   /** What people said to each other after it, which no agent answers. */
   readonly after?: readonly Omit<Aside, "after">[];
@@ -139,15 +145,12 @@ function personIn(named: unknown): string | undefined {
   return typeof person === "string" ? person : undefined;
 }
 
-/** Whether the person gets a mention's contents, and why not. */
-type Given = "yes" | "closed" | "changed";
-
 /**
  * Takes the entries of one chat apart, for one person. They get the contents
  * of a mention when they may open it now and either were in the chat when it
  * was sent or would read the same today: what a file said before they came is
- * not theirs. That they were there shows in a message of their own before it,
- * as an app may not keep when somebody joined.
+ * not theirs. That they were there shows in a message of their own, as an app
+ * may not keep when somebody joined.
  */
 export class Cleaner {
   readonly #mirror: Mirror;
@@ -184,7 +187,9 @@ export class Cleaner {
       const sent = this.#sent(input, contentOf(entry));
       if (!(input && sent)) continue;
       this.#fromApp = true;
-      if (sent.byPerson && !sent.other) since = Math.min(since, input.at);
+      if (sent.byPerson && !sent.other) {
+        since = Math.min(since, input.placedAt);
+      }
       if (i < end && sent.byPerson && sent.other) named = true;
       for (const named of [
         sent.author,
@@ -226,10 +231,10 @@ export class Cleaner {
     const mentions = sent.mentions.flatMap((mention, i) => {
       if (!shows(mention)) return [];
       const { label, parts } = mention;
-      if (given[i] === "yes") return { label, parts: unwrapped(parts) };
-      return given[i] === "changed"
-        ? { label, parts: null, changed: true as const }
-        : { label, parts: null };
+      const why = given[i];
+      return why === "yes"
+        ? { label, parts: unwrapped(parts) }
+        : { label, parts: null, why };
     });
     const note: Note = {
       ...(this.named || !sent.byPerson ? { author: sent.author ?? null } : {}),
@@ -323,14 +328,19 @@ export class Cleaner {
   }
 
   /** For each of an input's mentions. */
-  async #given(input: StoredInput, sent: Sent): Promise<readonly Given[]> {
+  async #given(
+    input: StoredInput,
+    sent: Sent,
+  ): Promise<readonly ("yes" | Withheld)[]> {
     const may = await this.#mayRead(sent.mentions);
-    if (input.at >= this.#since || !may.includes(true)) {
+    const own = sent.byPerson && !sent.other;
+    if (own || this.#since < input.sentAfter || !may.includes(true)) {
       return may.map((yes) => (yes ? "yes" : "closed"));
     }
     const same = await this.#reader.unchanged(input, sent);
     return may.map((yes, i) => {
-      if (!yes || same[i] === undefined) return "closed";
+      if (!yes) return "closed";
+      if (same[i] === undefined) return "unsure";
       return same[i] ? "yes" : "changed";
     });
   }
