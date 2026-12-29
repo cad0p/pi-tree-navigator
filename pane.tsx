@@ -703,7 +703,7 @@ function Foot(props: FootProps) {
     if (!answer) return props.onBack();
     switch (answer.kind) {
       case "moved":
-        return props.onDone(t("moved"), answer.text);
+        return props.onDone(t(fork ? "forked" : "moved"), answer.text);
       case "already":
         return props.onDone(t("already"), answer.text);
       case "cancelled":
