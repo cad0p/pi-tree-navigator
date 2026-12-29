@@ -112,6 +112,18 @@ function unwrapped(parts: readonly Part[]): readonly Part[] {
   return parts.slice(first, last);
 }
 
+/** Stands for a message whose words can't be told from what is around them. */
+const UNTOLD: readonly Part[] = [
+  { type: "text", text: "(a message that can't be exported)" },
+];
+
+/** Whether the app put something mentioned beside the words. */
+function isWrapped(content: unknown): boolean {
+  return (partsOf(content) ?? []).some(({ text }) =>
+    text?.startsWith("<mention "),
+  );
+}
+
 /** The person an author or a mention's subject names by id. */
 function personIn(named: unknown): string | undefined {
   const person = (named as { person?: unknown } | null | undefined)?.person;
@@ -163,13 +175,12 @@ export class Cleaner {
     const content = contentOf(entry);
     if (content === undefined) return { entry };
     const input = this.#inputOf(entry.id, content);
-    if (!input && this.#inputs.length > 0) {
-      // Ours, and nobody can tell what is around the words in it.
-      const words = [{ type: "text", text: "(a message sent again)" }];
-      return { entry: withContent(entry, words) };
-    }
     const sent = this.#sent(input, content);
     if (!sent) {
+      // Nobody can tell what is around the words in it.
+      if ((!input && this.#inputs.length > 0) || isWrapped(content)) {
+        return { entry: withContent(entry, UNTOLD) };
+      }
       return input && !this.#jsonl
         ? { entry, note: { author: null } }
         : { entry };
@@ -204,7 +215,17 @@ export class Cleaner {
     const original = contentOf(this.#mirror.sm.getEntry(entry.targetId));
     const input = this.#inputOf(entry.targetId, original);
     const sent = this.#sent(input, original);
-    if (!sent || !entry.replacement) return { entry };
+    if (!entry.replacement) return { entry };
+    if (!sent) {
+      return isWrapped(entry.replacement.content)
+        ? {
+            entry: {
+              ...entry,
+              replacement: { content: UNTOLD },
+            } as SessionEntry,
+          }
+        : { entry };
+    }
     const same =
       JSON.stringify(entry.replacement.content) === JSON.stringify(original);
     // Where the contents are in a changed copy, nobody can tell.
