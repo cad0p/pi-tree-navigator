@@ -90,6 +90,8 @@ export interface MirrorKit {
 export interface StoredInput {
   readonly kind: string;
   readonly data?: unknown;
+  /** When it was sent, in milliseconds. */
+  readonly at: number;
 }
 
 /** What a person said to the other people in the chat; the model has no such entry. */
@@ -430,7 +432,8 @@ export class Mirror {
         });
         this.#bind(id, entry.id);
         if (message.role === "user") {
-          this.#inputs.set(id, { kind: entry.kind, data: entry.data });
+          const { kind, data } = entry;
+          this.#inputs.set(id, { kind, data, at: message.timestamp });
         }
       });
     }

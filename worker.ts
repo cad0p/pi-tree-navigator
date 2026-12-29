@@ -7,6 +7,7 @@ import {
   type Context,
   contribute,
   defineFacet,
+  type EpochMs,
   invalid,
   type PersonId,
   type Reference,
@@ -37,6 +38,7 @@ import {
   type OpenHarness,
   SessionHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
+import { Expansion } from "@earendil-works/pi-roam/v1/worker/mentions";
 import { stopConversation } from "@earendil-works/pi-roam/v1/worker/sessions";
 import type { Chat } from "./durable/chat.ts";
 import type { ExportReader, Mention, Part } from "./durable/export-clean.ts";
@@ -91,12 +93,28 @@ const NAMES = new Set<string>([
 /** Mentions that add where a place is and what new sessions get there: nothing to read, and not everyone may know it. */
 const PLACES = new Set<string>([SessionMention.name, WorkspaceMention.name]);
 
+/** How long one piece of a download may read again what was mentioned. */
+const AGAIN_MS = 10_000;
+
+/** What a mention added, without the hint that it is on another machine than the tools: they may have moved. */
+const added = (parts: readonly Part[]) =>
+  JSON.stringify(
+    parts.map((part, i) =>
+      i === 0
+        ? { ...part, text: part.text?.replace(/ note="[^"]*"/, "") }
+        : part,
+    ),
+  );
+
 /** Takes a chat apart for a download by `person`. */
 function exportReader(
   person: PersonId | undefined,
+  conversation: ConversationKey,
   rights: Reference<typeof ReadersRights>,
+  expansion: Reference<typeof Expansion>,
   ctx: Context,
 ): ExportReader {
+  const deadline = (Date.now() + AGAIN_MS) as EpochMs;
   const other = (author: unknown) =>
     (author as { person?: unknown } | undefined)?.person !== person;
   return {
@@ -138,6 +156,34 @@ function exportReader(
         });
       }
       return mentions.map((mention) => may.has(mention));
+    },
+    // Pi Roam reads them again as it did when the message was sent.
+    unchanged: async (input, { mentions }) => {
+      const placed = inputMentions(input).map(
+        ({ type, subject, label, at, end }) => ({
+          type,
+          subject,
+          label,
+          at,
+          end,
+        }),
+      );
+      const again = await expansion
+        // Without the words: a command in them would run.
+        .expand({ conversation, text: "", mentions: placed, deadline }, ctx)
+        .catch((error: unknown) => {
+          log(`navigate_tree: mentions were not read again: ${String(error)}`);
+        });
+      return mentions.map(({ type, parts }, i) => {
+        if (NAMES.has(type)) return true;
+        const now = again?.mentions[i];
+        if (now && added(now.content) === added(parts)) return true;
+        // A picture is stored as the model of that time takes it.
+        const read = now && /^(?:expanded|cut)$/.test(now.mention.outcome);
+        return read && !parts.some(({ type }) => type === "image")
+          ? false
+          : undefined;
+      });
     },
     shows: ({ type, parts }) =>
       parts.length > 0 && !NAMES.has(type) && !PLACES.has(type),
@@ -214,6 +260,7 @@ export default defineFacet((host) => {
     (_params, principal, _admitted, self) => {
       const session = self.registry(SessionHarness);
       const rights = self.get(ReadersRights, {});
+      const expansion = self.get(Expansion, {});
       const changes = self.writable(0);
       const tell = () => changes.set(changes.value + 1);
       self.open(
@@ -272,7 +319,9 @@ export default defineFacet((host) => {
             toolDrawer(EXPORT_COLORS),
             exportReader(
               principal.kind === "person" ? principal.person : undefined,
+              conversation,
               rights,
+              expansion,
               ctx,
             ),
           ),

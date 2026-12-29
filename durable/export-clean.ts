@@ -42,6 +42,14 @@ export interface ExportReader {
   other(author: unknown): boolean;
   /** Whether that person may read each mention's contents now. */
   mayRead(mentions: readonly Mention[]): Promise<readonly boolean[]>;
+  /**
+   * Whether each mention's contents are today what the agent got then;
+   * undefined: that can't be told.
+   */
+  unchanged(
+    input: StoredInput,
+    sent: Sent,
+  ): Promise<readonly (boolean | undefined)[]>;
   /** Whether its contents are worth showing beside its name. */
   shows(mention: Mention): boolean;
 }
@@ -50,10 +58,12 @@ export interface ExportReader {
 export interface Note {
   /** Who sent it, where that is to be said: null is the agent itself. */
   readonly author?: unknown;
-  /** `parts` null: the person may not read them. */
+  /** `parts` null: the person doesn't get them. */
   readonly mentions?: readonly {
     readonly label: string;
     readonly parts: readonly Part[] | null;
+    /** The person may open it, but it isn't any more what the agent got. */
+    readonly changed?: true;
   }[];
   /** What people said to each other after it, which no agent answers. */
   readonly after?: readonly Omit<Aside, "after">[];
@@ -129,7 +139,16 @@ function personIn(named: unknown): string | undefined {
   return typeof person === "string" ? person : undefined;
 }
 
-/** Takes the entries of one chat apart, for one person. */
+/** Whether the person gets a mention's contents, and why not. */
+type Given = "yes" | "closed" | "changed";
+
+/**
+ * Takes the entries of one chat apart, for one person. They get the contents
+ * of a mention when they may open it now and either were in the chat when it
+ * was sent or would read the same today: what a file said before they came is
+ * not theirs. That they were there shows in a message of their own before it,
+ * as an app may not keep when somebody joined.
+ */
 export class Cleaner {
   readonly #mirror: Mirror;
   readonly #reader: ExportReader;
@@ -139,6 +158,8 @@ export class Cleaner {
   /** The ids of the people in here: pi needs none of them, their names say who it is. */
   readonly #people = new Set<string>();
   readonly #may = new Map<string, Promise<boolean>>();
+  /** When the person first wrote here, in milliseconds. */
+  readonly #since: number;
   /** Whether an app stores what it puts around the words here. */
   #fromApp = false;
 
@@ -154,11 +175,16 @@ export class Cleaner {
     this.#reader = reader;
     this.#jsonl = jsonl;
     let named = mirror.asides.some(({ author }) => reader.other(author));
+    let since = Infinity;
+    for (const { author, sentAt } of mirror.asides) {
+      if (!reader.other(author)) since = Math.min(since, sentAt);
+    }
     for (const [i, entry] of all.entries()) {
       const input = mirror.input(entry.id);
       const sent = this.#sent(input, contentOf(entry));
-      if (!sent) continue;
+      if (!(input && sent)) continue;
       this.#fromApp = true;
+      if (sent.byPerson && !sent.other) since = Math.min(since, input.at);
       if (i < end && sent.byPerson && sent.other) named = true;
       for (const named of [
         sent.author,
@@ -169,6 +195,7 @@ export class Cleaner {
       }
     }
     this.named = named;
+    this.#since = since;
   }
 
   async clean(entry: SessionEntry): Promise<Cleaned> {
@@ -178,7 +205,7 @@ export class Cleaner {
     if (content === undefined) return { entry };
     const input = this.#mirror.input(entry.id);
     const sent = this.#sent(input, content);
-    if (!sent) {
+    if (!(input && sent)) {
       // Nobody can tell what is around the words in it.
       if ((!input && this.#fromApp) || isWrapped(content)) {
         return { entry: withContent(entry, UNTOLD_PARTS) };
@@ -187,23 +214,26 @@ export class Cleaner {
         ? { entry, note: { author: null } }
         : { entry };
     }
-    const cleaned = withContent(entry, await this.#content(sent));
-    if (this.#jsonl) return { entry: cleaned };
-    const shown = sent.mentions.filter(
-      (mention) =>
-        this.#reader.shows(mention) && unwrapped(mention.parts).length > 0,
-    );
-    const may = await this.#mayRead(shown);
+    if (this.#jsonl) {
+      return { entry: withContent(entry, await this.#around(input, sent)) };
+    }
+    const cleaned = withContent(entry, sent.said);
+    const shows = (mention: Mention) =>
+      this.#reader.shows(mention) && unwrapped(mention.parts).length > 0;
+    const given = sent.mentions.some(shows)
+      ? await this.#given(input, sent)
+      : [];
+    const mentions = sent.mentions.flatMap((mention, i) => {
+      if (!shows(mention)) return [];
+      const { label, parts } = mention;
+      if (given[i] === "yes") return { label, parts: unwrapped(parts) };
+      return given[i] === "changed"
+        ? { label, parts: null, changed: true as const }
+        : { label, parts: null };
+    });
     const note: Note = {
       ...(this.named || !sent.byPerson ? { author: sent.author ?? null } : {}),
-      ...(shown.length > 0
-        ? {
-            mentions: shown.map(({ label, parts }, i) => ({
-              label,
-              parts: may[i] ? unwrapped(parts) : null,
-            })),
-          }
-        : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
     };
     return Object.keys(note).length > 0
       ? { entry: cleaned, note }
@@ -218,7 +248,7 @@ export class Cleaner {
     const input = this.#mirror.input(entry.targetId);
     const sent = this.#sent(input, original);
     if (!entry.replacement) return { entry };
-    if (!sent) {
+    if (!(input && sent)) {
       const untold =
         (original !== undefined && !input && this.#fromApp) ||
         isWrapped(entry.replacement.content);
@@ -231,11 +261,14 @@ export class Cleaner {
       JSON.stringify(entry.replacement.content) === JSON.stringify(original);
     // Where the contents are in a changed copy, nobody can tell.
     const whole =
-      !same && (await this.#mayRead(sent.mentions)).every((may) => may);
+      !same &&
+      (await this.#given(input, sent)).every((given) => given === "yes");
     const changed = partsOf(entry.replacement.content);
     if (whole && !changed) return { entry };
     const content = same
-      ? await this.#content(sent)
+      ? this.#jsonl
+        ? await this.#around(input, sent)
+        : sent.said
       : whole && changed
         ? this.#withoutIds(changed)
         : sent.said;
@@ -247,15 +280,14 @@ export class Cleaner {
     return input && parts && this.#reader.sent(input, parts);
   }
 
-  /** The words alone for the page; for pi's session file, also what the model got around them. */
-  async #content(sent: Sent): Promise<readonly Part[]> {
-    if (!this.#jsonl) return sent.said;
-    const may = await this.#mayRead(sent.mentions);
+  /** The words with what the model got around them, for pi's session file. */
+  async #around(input: StoredInput, sent: Sent): Promise<readonly Part[]> {
+    const given = await this.#given(input, sent);
     return [
       ...(this.named || !sent.byPerson ? this.#withoutIds(sent.head) : []),
       ...sent.said,
       ...sent.mentions.flatMap(({ parts }, i) =>
-        may[i] ? this.#withoutIds(parts) : [],
+        given[i] === "yes" ? this.#withoutIds(parts) : [],
       ),
     ];
   }
@@ -288,6 +320,19 @@ export class Cleaner {
               part.type === "text" ? { ...part, text: clean(part.text) } : part,
             ),
     };
+  }
+
+  /** For each of an input's mentions. */
+  async #given(input: StoredInput, sent: Sent): Promise<readonly Given[]> {
+    const may = await this.#mayRead(sent.mentions);
+    if (input.at >= this.#since || !may.includes(true)) {
+      return may.map((yes) => (yes ? "yes" : "closed"));
+    }
+    const same = await this.#reader.unchanged(input, sent);
+    return may.map((yes, i) => {
+      if (!yes || same[i] === undefined) return "closed";
+      return same[i] ? "yes" : "changed";
+    });
   }
 
   /** Each thing is asked once in a piece. */

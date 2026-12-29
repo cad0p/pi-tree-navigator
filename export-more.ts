@@ -10,7 +10,7 @@
 
 export interface MoreMention {
   readonly label: string;
-  /** null: whoever downloaded the chat may not read it. */
+  /** null: whoever downloaded the chat doesn't get them. */
   readonly parts:
     | readonly {
         type: string;
@@ -19,6 +19,8 @@ export interface MoreMention {
         mimeType?: string;
       }[]
     | null;
+  /** They may open it, but it has changed since, and they had not written here before. */
+  readonly changed?: boolean;
 }
 
 export interface MoreAside {
@@ -74,11 +76,12 @@ function fromLine(from: string, time?: string): HTMLElement {
   return line;
 }
 
-function mentionPart({ label, parts }: MoreMention): HTMLElement {
+function mentionPart({ label, parts, changed }: MoreMention): HTMLElement {
   if (!parts) {
-    const line = element("div", "roam-mention");
-    line.textContent = `@${label}: not in this file, because whoever downloaded it can't open it in Pi Roam`;
-    return line;
+    const why = changed
+      ? "because it has changed since, and whoever downloaded this file had not written in the chat before that message"
+      : "because Pi Roam doesn't give its contents to whoever downloaded this file";
+    return element("div", "roam-mention", `@${label}: not in here, ${why}`);
   }
   const fold = element("details", "roam-mention");
   fold.append(element("summary", "", `@${label}`));
