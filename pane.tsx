@@ -37,7 +37,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { focusField, giveBack } from "./composer.ts";
+import { fieldKey, focusField, giveBack, onTaken } from "./composer.ts";
 import type { MoveAnswer } from "./durable/chat.ts";
 import type { TreeFilter, TreeRow, TreeView } from "./durable/tree.ts";
 import { foldRows, type Shown } from "./folds.ts";
@@ -128,7 +128,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
   /** The words the chat's box already had, for Copy, when a fork could not put them back. */
   const [copied, setCopied] = useState<string>();
   /** pi's `doubleEscapeAction: "fork"`, or a "/" name: the list to fork from. */
-  const [fork, setFork] = useState(() => takeForkAsk() === true);
+  const [fork, setFork] = useState(() => takeForkAsk(session) === true);
   /** The rows folded, by id. */
   const [folded, setFolded] = useState(NONE);
   const input = useRef<HTMLInputElement>(null);
@@ -141,7 +141,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
 
   // Asked for while this pane is on screen: its own keys, its own list.
   useEffect(() => {
-    return onForkAsk((asked) => {
+    return onForkAsk(session, (asked) => {
       setFork(asked);
       setPicked(undefined);
       setSelected(null);
@@ -149,7 +149,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
       setCopied(undefined);
       if (!narrow) input.current?.focus();
     });
-  }, [narrow]);
+  }, [narrow, session]);
 
   useEffect(() => {
     let current = true;
@@ -186,6 +186,16 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     // A phone would show its keyboard.
     if (!narrow) input.current?.focus();
   }, [narrow]);
+
+  // The box had unsent words when the message was handed over: say so, with Copy.
+  useEffect(() => {
+    const mine = fieldKey(session, conversation);
+    return onTaken((key, text) => {
+      if (key !== mine) return;
+      setSaid(t("boxTaken"));
+      setCopied(text);
+    });
+  }, [session, conversation, t]);
 
   const rows = answer?.rows;
   const folds = useMemo(() => foldRows(rows ?? [], folded), [rows, folded]);
@@ -317,7 +327,9 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
         <EmptyState.Root>
           <EmptyState.Body>
             <EmptyState.Copy>
-              <EmptyState.Title level={3}>{t("noEntries")}</EmptyState.Title>
+              <EmptyState.Title level={3}>
+                {t(fork ? "forkNothing" : "noEntries")}
+              </EmptyState.Title>
             </EmptyState.Copy>
           </EmptyState.Body>
         </EmptyState.Root>

@@ -50,18 +50,20 @@ function isFree(event: KeyboardEvent): boolean {
 
 export function TreeCommands({ session, open }: SideCommandsProps<undefined>) {
   useCommand(OpenTree, () => {
-    askForTree();
+    askForTree(session);
     open();
   });
   useCommand(ForkFrom, () => {
-    askForFork();
+    askForFork(session);
     open();
   });
   const hold = useHeld(TreeRemote, { session }, ["doubleEscape"]);
+  // Until the setting is read, the key does nothing: pi's "none" must never be
+  // read as "tree" for the second before it loads.
   const action =
-    hold.kind === "ready" ? hold.held.data.doubleEscape : ("tree" as const);
+    hold.kind === "ready" ? hold.held.data.doubleEscape : undefined;
   // pi's "fork" is the same key, opening the list to go back before one.
-  const on = action !== "none";
+  const on = action !== undefined && action !== "none";
   const opener = useRef(open);
   opener.current = open;
   useEffect(() => {
@@ -83,8 +85,8 @@ export function TreeCommands({ session, open }: SideCommandsProps<undefined>) {
       if (now - last < DOUBLE_MS) {
         last = 0;
         event.preventDefault();
-        if (action === "fork") askForFork();
-        else askForTree();
+        if (action === "fork") askForFork(session);
+        else askForTree(session);
         opener.current();
       } else last = now;
     };
@@ -94,6 +96,6 @@ export function TreeCommands({ session, open }: SideCommandsProps<undefined>) {
       window.removeEventListener("keydown", before, true);
       window.removeEventListener("keydown", after);
     };
-  }, [on, action]);
+  }, [on, action, session]);
   return null;
 }
