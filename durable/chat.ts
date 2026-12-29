@@ -239,10 +239,12 @@ function drawCalls(
 
 /**
  * A jump back leaves out changes of the system prompt, so the app appends them
- * again, and a provider reads them last: after the words the agent must act on.
- * Then they go into the leading message, with every change before them. Changes
- * after the first reply to a jump stay in place, and so does a chat whose jumps
- * left nothing out: the prompt cache holds them there.
+ * again. Anthropic gets a change only before the next reply, wherever it stands
+ * since the last one: after a jump that is after the words the agent must act
+ * on. So a change between the replies around a jump goes into the leading
+ * message, with every change before it. That costs the prompt cache once for
+ * each such jump; until the next one, later changes stay in place and every
+ * request starts with the same messages.
  */
 function systemFirst(
   messages: Message[],

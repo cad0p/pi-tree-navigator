@@ -456,7 +456,7 @@ describe("a person in the tree", () => {
     const parts = (messages: readonly Message[] = []) =>
       messages.flatMap((message, at) =>
         message.role === "system"
-          ? [[at, message.sections?.part?.match(/one|two|three/)?.[0]]]
+          ? [[at, message.sections?.part?.match(/one|two|three|four/)?.[0]]]
           : [],
       );
     script(
@@ -500,6 +500,28 @@ describe("a person in the tree", () => {
       parts(later).map(([, text]) => text),
       ["two", "three"],
     );
+
+    // A second rewind that leaves a change out: in front again, and it stays.
+    part = "four";
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", {
+          action: "rewind",
+          rewindTo: "after",
+          newLabel: "again",
+          summaryFocus: "the last instruction, what is done, what is left",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("## Goal\nShip it twice."),
+      fauxAssistantMessage("done again"),
+    );
+    await say(root, `one more request ${"filler ".repeat(6_000)}`);
+    const second = requests.at(-1) ?? [];
+    assert.deepEqual(parts(second), [[0, "four"]]);
+    assert.match(words(second.at(-1) as Message), /^\[rewind to 'after'/);
+    await talk(opened, 3, 3);
+    assert.deepEqual(requests.at(-1)?.slice(0, second.length), second);
     assert.deepEqual(opened.logs, []);
   });
 
