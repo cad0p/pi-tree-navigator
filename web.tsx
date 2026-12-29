@@ -18,7 +18,7 @@ import {
 import { useState } from "react";
 import { FieldPart } from "./composer.ts";
 import { TreePaneToken } from "./contract.web.ts";
-import { OpenTree, TreeCommands } from "./double-escape.tsx";
+import { ForkFrom, OpenTree, TreeCommands } from "./double-escape.tsx";
 import { ExportChat, ExportChatAs, ExportPart } from "./export.tsx";
 import styles from "./line.module.css";
 import { messages } from "./messages.ts";
@@ -144,6 +144,7 @@ export default defineFacet((_host, self) => {
     }),
   ]);
   command(self, OpenTree);
+  command(self, ForkFrom);
   command(self, ExportChat);
   command(self, ExportChatAs);
   composerPart(self, {

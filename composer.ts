@@ -60,7 +60,7 @@ export function isEmpty(field: HTMLElement): boolean {
   );
 }
 
-function put(field: Field, text: string): void {
+function put(field: Field, text: string): boolean {
   const shown = document.querySelectorAll<HTMLElement>("[data-composer-field]");
   let element: HTMLElement | null | undefined = shown[0];
   if (shown.length !== 1) {
@@ -68,19 +68,27 @@ function put(field: Field, text: string): void {
     field.focus();
     element = fieldAround(document.activeElement);
   }
-  if (element && isEmpty(element)) field.insert(text);
+  // Someone's unsent words are never taken away: the caller says so instead.
+  if (!element || !isEmpty(element)) return false;
+  field.insert(text);
+  return true;
 }
 
-/** Put `text` in the chat's field, unless something is written there. */
+/**
+ * Put `text` in the chat's field, unless something is written there. Answers
+ * whether the words are in the box now: false means the field has other text, or
+ * the page doesn't show it yet.
+ */
 export function giveBack(
   session: SessionId,
   conversation: ConversationKey,
   text: string,
-): void {
+): boolean {
   const key = keyOf(session, conversation);
   const field = fields.get(key);
-  if (field) put(field, text);
-  else waiting.set(key, text);
+  if (field) return put(field, text);
+  waiting.set(key, text);
+  return true;
 }
 
 export function focusField(

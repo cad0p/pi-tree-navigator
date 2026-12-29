@@ -41,6 +41,7 @@ import { focusField, giveBack } from "./composer.ts";
 import type { MoveAnswer } from "./durable/chat.ts";
 import type { TreeFilter, TreeRow, TreeView } from "./durable/tree.ts";
 import { foldRows, type Shown } from "./folds.ts";
+import { onForkAsk, takeForkAsk } from "./fork-ask.ts";
 import { messages } from "./messages.ts";
 import styles from "./pane.module.css";
 import { TreeRemote } from "./remote.ts";
@@ -124,6 +125,10 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
   /** The row the questions at the foot are about. */
   const [picked, setPicked] = useState<FootProps["row"]>();
   const [said, setSaid] = useState<string>();
+  /** The words the chat's box already had, for Copy, when a fork could not put them back. */
+  const [copied, setCopied] = useState<string>();
+  /** pi's `doubleEscapeAction: "fork"`, or a "/" name: the list to fork from. */
+  const [fork, setFork] = useState(() => takeForkAsk() === true);
   /** The rows folded, by id. */
   const [folded, setFolded] = useState(NONE);
   const input = useRef<HTMLInputElement>(null);
@@ -134,6 +139,18 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     return () => clearTimeout(timer);
   }, [typed]);
 
+  // Asked for while this pane is on screen: its own keys, its own list.
+  useEffect(() => {
+    return onForkAsk((asked) => {
+      setFork(asked);
+      setPicked(undefined);
+      setSelected(null);
+      setSaid(undefined);
+      setCopied(undefined);
+      if (!narrow) input.current?.focus();
+    });
+  }, [narrow]);
+
   useEffect(() => {
     let current = true;
     // Read again at every change of the chat.
@@ -141,7 +158,16 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     void reading
       .overlap((ctx) =>
         reader.tree(
-          { conversation, search: asked, ...(filter ? { filter } : {}) },
+          {
+            conversation,
+            search: asked,
+            // The list to fork from is the person's own messages, whatever the filter says.
+            ...(fork
+              ? { filter: "user-only" as const }
+              : filter
+                ? { filter }
+                : {}),
+          },
           ctx,
         ),
       )
@@ -154,7 +180,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     return () => {
       current = false;
     };
-  }, [reader, conversation, asked, filter, changes, reading.overlap]);
+  }, [reader, conversation, asked, filter, fork, changes, reading.overlap]);
 
   useEffect(() => {
     // A phone would show its keyboard.
@@ -202,6 +228,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     if (!row) return;
     setSelected(row.id);
     setSaid(undefined);
+    setCopied(undefined);
     setPicked(row);
   };
   const toChat = () => {
@@ -215,7 +242,13 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     search("");
     setAsked("");
     setSaid(words);
-    if (text) giveBack(session, conversation, text);
+    setCopied(undefined);
+    // The person's own words go back into the box, as pi's terminal does. Someone
+    // else's unsent words are never taken away: the pane says so, with Copy.
+    if (text && !giveBack(session, conversation, text)) {
+      setSaid(t("boxTaken"));
+      setCopied(text);
+    }
     toChat();
   };
 
@@ -264,13 +297,15 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
           rootClassName={styles.search}
           value={typed}
         />
-        <FilterPicker
-          onPick={(next) => {
-            setFilter(next);
-            setFolded(NONE);
-          }}
-          value={answer?.filter ?? filter ?? "default"}
-        />
+        {fork ? null : (
+          <FilterPicker
+            onPick={(next) => {
+              setFilter(next);
+              setFolded(NONE);
+            }}
+            value={answer?.filter ?? filter ?? "default"}
+          />
+        )}
       </div>
       {answer === undefined ? (
         reading.error ? (
@@ -317,6 +352,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
             if (!narrow) input.current?.focus();
           }}
           named={time(asking)}
+          fork={fork}
           onDone={done}
           onJoin={() => setPicked(asking)}
           reader={reader}
@@ -326,6 +362,14 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
       ) : shown.length > 0 ? (
         <div className={styles.status} role="status">
           <span>{said ?? time(shown[at]?.row)}</span>
+          {copied === undefined ? null : (
+            <Button
+              hierarchy="tertiary"
+              onClick={() => void navigator.clipboard.writeText(copied)}
+            >
+              {t("copy")}
+            </Button>
+          )}
           <span>{t("count", at + 1, shown.length)}</span>
         </div>
       ) : null}
@@ -614,6 +658,8 @@ interface FootProps {
   /** The chat stands there: nothing to ask. */
   readonly already: boolean;
   readonly skipPrompt: boolean;
+  /** The list to fork from: one choice, no summary. */
+  readonly fork: boolean;
   readonly onBack: () => void;
   readonly onDone: (words: string, text?: string) => void;
   /** It shows a move another page asked for, and keeps its end on screen. */
@@ -624,7 +670,7 @@ type Step = "ask" | "instructions" | "name";
 
 /** What to do with the row picked: pi's question, its copy and its name. */
 function Foot(props: FootProps) {
-  const { row, conversation, reader, mover, already, skipPrompt } = props;
+  const { row, conversation, reader, mover, already, skipPrompt, fork } = props;
   const { t } = useMessages(messages);
   const [step, setStep] = useState<Step>("ask");
   const [words, setWords] = useState("");
@@ -740,6 +786,9 @@ function Foot(props: FootProps) {
     >
       <p className={styles.picked}>{row.text}</p>
       {props.named ? <Text className={styles.note}>{props.named}</Text> : null}
+      {fork && !already && step === "ask" ? (
+        <Text className={styles.note}>{t("forkQuestion")}</Text>
+      ) : null}
       {moving.pending ? (
         <div className={styles.choices}>
           <Text className={styles.note} role="status">
@@ -753,7 +802,11 @@ function Foot(props: FootProps) {
         </div>
       ) : step === "ask" ? (
         <>
-          {already ? (
+          {fork ? (
+            <div className={styles.choices}>
+              {choice(t("forkHere"), () => void go(false), { first: true })}
+            </div>
+          ) : already ? (
             <Text className={styles.note}>{t("already")}</Text>
           ) : skipPrompt ? (
             <div className={styles.choices}>

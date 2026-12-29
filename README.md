@@ -353,7 +353,8 @@ What differs from the CLI:
 - The `.jsonl` has the same contents, under the same rule, as text of the message, because pi has no other place for them. With several writers it also has the line that tells the model who wrote. Neither file has people's ids.
 - The exported page shows the direct calls of other tools than pi's own as plain text.
 - What a rewind or a person leaves behind stays on screen, above a line that says so.
-- The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no token count on a compaction. `doubleEscapeAction: "fork"` does nothing.
+- The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no token count on a compaction.
+- `doubleEscapeAction: "fork"`, and a `/fork` name in a "/" list, open the pane on your own messages with one choice, "Fork here": that goes to just before the message, with no summary, and your words go back into the message box to edit. **The CLI's `/fork` starts a new chat; this is a new branch of the same chat,** which the tree goes back to. Pi Roam has no way to start a chat from a message (its own note, ERNDL-1632); when it does, this becomes it. If the box already holds unsent text, it is never overwritten: a line says so and Copy gives you your message back.
 - A message sent while the summary of a branch is written waits, as in the CLI, and is sent from the new place. When the summary fails or is cancelled it stays queued; here the next message, or an agent in the background that ends, takes it along, where the CLI keeps it until the next move or compaction.
 - The idle rewind runs in every chat a person has written in, with or without an open page. It never runs in a subagent's chat or in one only agents wrote in.
 - The idle rewind's timer survives a restart. If the prompt cache expired meanwhile, there is one line instead of a rewind.

@@ -50,5 +50,13 @@ export const messages = navigateTreePlugin.messages({
     back: "Back",
     cancel: "Cancel",
     close: "Close",
+    forkTitle: "Fork from a message",
+    forkQuestion:
+      "Fork from before this message? The rest of the chat stays in its tree.",
+    forkHere: "Fork here",
+    forked: "Forked here · the messages after it are kept in the tree",
+    boxTaken:
+      "Your message did not go back in the box: it already had text. Copy it from here.",
+    forkNothing: "Nothing comes before this message.",
   },
 });
