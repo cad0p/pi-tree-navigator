@@ -47,6 +47,10 @@ All notable changes to this project will be documented in this file.
 - *(idle-rewind)* Ask for a low-context anchor, priced by the cache miss on the user's return (closes #173) ([#174](https://github.com/cad0p/pi-tree-navigator/pull/174))
 - *(idle-rewind)* Read pi's own cacheWarming default for the cold-cache warning (closes #179)
 
+### 💼 Other
+
+- List and load the Pi Roam pc.navigate plugin from the package root (closes #200)
+
 ### ⚙️ Miscellaneous Tasks
 
 - *(scripts)* Rewind-repro harness — replay a real rewind end-to-end (closes #129)
