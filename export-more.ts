@@ -81,6 +81,8 @@ function mentionPart({ label, parts }: MoreMention): HTMLElement {
   }
   const fold = element("details", "roam-mention");
   fold.append(element("summary", "", `@${label}`));
+  // Someone's picture is part of what they said.
+  fold.open = parts.some(({ type }) => type === "image");
   for (const { type, text, data, mimeType = "" } of parts) {
     if (type === "text") fold.append(element("pre", "", text));
     if (type === "image" && data && IMAGES.has(mimeType)) {

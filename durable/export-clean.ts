@@ -105,6 +105,19 @@ export function asidesByEntry(
   return byEntry;
 }
 
+/** A mention's contents without the two lines the app puts around them for the model. */
+function unwrapped(parts: readonly Part[]): readonly Part[] {
+  const first = parts.at(0)?.text?.startsWith("<mention ") ? 1 : 0;
+  const last = parts.at(-1)?.text?.trim() === "</mention>" ? -1 : undefined;
+  return parts.slice(first, last);
+}
+
+/** The person an author or a mention's subject names by id. */
+function personIn(named: unknown): string | undefined {
+  const person = (named as { person?: unknown } | null | undefined)?.person;
+  return typeof person === "string" ? person : undefined;
+}
+
 /** Takes the entries of one chat apart, for one person. */
 export class Cleaner {
   readonly #mirror: Mirror;
@@ -112,6 +125,8 @@ export class Cleaner {
   readonly #jsonl: boolean;
   /** Whether anyone but the person has written here: then every message says who. */
   readonly named: boolean;
+  /** The ids of the people in here: pi needs none of them, their names say who it is. */
+  readonly #people = new Set<string>();
   readonly #may = new Map<string, Promise<boolean>>();
   readonly #inputs: { content: unknown; input: StoredInput }[] = [];
 
@@ -131,6 +146,13 @@ export class Cleaner {
       const sent = input && reader.sent(input, partsOf(content) ?? []);
       if (!sent) continue;
       if (sent.byPerson && sent.other) named = true;
+      for (const named of [
+        sent.author,
+        ...sent.mentions.map(({ subject }) => subject),
+      ]) {
+        const person = personIn(named);
+        if (person) this.#people.add(person);
+      }
       this.#inputs.push({ content, input });
     }
     this.named = named;
@@ -154,8 +176,9 @@ export class Cleaner {
     }
     const cleaned = withContent(entry, await this.#content(sent));
     if (this.#jsonl) return { entry: cleaned };
-    const shown = sent.mentions.filter((mention) =>
-      this.#reader.shows(mention),
+    const shown = sent.mentions.filter(
+      (mention) =>
+        this.#reader.shows(mention) && unwrapped(mention.parts).length > 0,
     );
     const may = await this.#mayRead(shown);
     const note: Note = {
@@ -164,7 +187,7 @@ export class Cleaner {
         ? {
             mentions: shown.map(({ label, parts }, i) => ({
               label,
-              parts: may[i] ? parts : null,
+              parts: may[i] ? unwrapped(parts) : null,
             })),
           }
         : {}),
@@ -187,8 +210,13 @@ export class Cleaner {
     // Where the contents are in a changed copy, nobody can tell.
     const whole =
       !same && (await this.#mayRead(sent.mentions)).every((may) => may);
-    if (whole) return { entry };
-    const content = same ? await this.#content(sent) : sent.said;
+    const changed = partsOf(entry.replacement.content);
+    if (whole && !changed) return { entry };
+    const content = same
+      ? await this.#content(sent)
+      : whole && changed
+        ? this.#withoutIds(changed)
+        : sent.said;
     return { entry: { ...entry, replacement: { content } } as SessionEntry };
   }
 
@@ -211,10 +239,24 @@ export class Cleaner {
     if (!this.#jsonl) return sent.said;
     const may = await this.#mayRead(sent.mentions);
     return [
-      ...(this.named || !sent.byPerson ? sent.head : []),
+      ...(this.named || !sent.byPerson ? this.#withoutIds(sent.head) : []),
       ...sent.said,
-      ...sent.mentions.flatMap(({ parts }, i) => (may[i] ? parts : [])),
+      ...sent.mentions.flatMap(({ parts }, i) =>
+        may[i] ? this.#withoutIds(parts) : [],
+      ),
     ];
+  }
+
+  /** What the app wrote around the words, without people's ids in its tags. */
+  #withoutIds(parts: readonly Part[]): readonly Part[] {
+    return parts.map((part) => {
+      const text = part.text?.replace(/^<(?:sender|mention) [^>]*>/, (tag) =>
+        tag.replace(/ [\w-]+="([^"]*)"/g, (attribute, value: string) =>
+          this.#people.has(value) ? "" : attribute,
+        ),
+      );
+      return text === undefined ? part : { ...part, text };
+    });
   }
 
   /** Each thing is asked once in a piece. */

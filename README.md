@@ -345,7 +345,11 @@ The command menu's "Download chat and system prompt" is the CLI's `/export`: pi'
 
 What differs from the CLI:
 
-- The exported page has the look (light or dark) the person has on in Pi Roam, and shows the calls of other tools than pi's own as plain text. Your messages stand there as you typed them, without the sender and the mentioned things Pi Roam gives the model.
+- The exported page is light or dark as the reader's system is, and light on paper; the CLI's has the theme that was on.
+- When someone else than you wrote in the chat, the exported page names the writer of each message. Agents are always named. It also shows, with a dashed border, what people said to each other without asking the agent.
+- The contents of what a message mentions are folded under it. You get only what you may open in Pi Roam at the moment you export; for the rest there is a line with its name. The contents are the ones the agent got, so a file may have changed since.
+- The `.jsonl` has the same contents, under the same rule, as text of the message, because pi has no other place for them. With several writers it also has the line that tells the model who wrote. Neither file has people's ids.
+- The exported page shows the direct calls of other tools than pi's own as plain text.
 - What a rewind or a person leaves behind stays on screen, above a line that says so.
 - The tree pane has buttons instead of keys: Copy and Name are under the row you pick, the filter is a list. It has no token count on a compaction. `doubleEscapeAction: "fork"` does nothing.
 - A message sent while the summary of a branch is written waits, as in the CLI, and is sent from the new place. When the summary fails or is cancelled it stays queued; here the next message, or an agent in the background that ends, takes it along, where the CLI keeps it until the next move or compaction.
