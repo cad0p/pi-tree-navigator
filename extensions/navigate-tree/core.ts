@@ -2419,7 +2419,7 @@ function userMessageText(
     return undefined;
   }
   const typed = said?.(entry);
-  if (typed?.trim()) return typed;
+  if (typed !== undefined) return typed.trim() ? typed : undefined;
   const content: unknown = entry.message.content;
   const text =
     typeof content === "string"
