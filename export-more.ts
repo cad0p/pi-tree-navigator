@@ -49,6 +49,9 @@ const STYLE = `
 .roam-mention img { display: block; margin-top: var(--line-height); max-width: 100%; }
 .roam-aside { border: 1px dashed var(--dim); }
 .roam-aside .roam-said { white-space: pre-wrap; overflow-wrap: anywhere; }
+#messages { overflow-wrap: break-word; }
+#messages .ansi-line { white-space: pre-wrap; }
+@media print { #hamburger, .help-bar { display: none !important; } }
 `;
 
 /** The image types a message can hold; no other makes a data: link. */
@@ -128,6 +131,42 @@ function decorate(more: More, messages: HTMLElement): void {
   }
 }
 
+/** The list of messages says "user:" for whoever wrote one. */
+function nameInTree(more: More, tree: HTMLElement): void {
+  for (const row of tree.querySelectorAll<HTMLElement>("[data-id]")) {
+    const from = more[row.dataset.id ?? ""]?.from;
+    const role = row.querySelector(".tree-role-user");
+    if (from !== undefined && role) role.textContent = `${from}:`;
+  }
+}
+
+/** On paper nothing can be unfolded. */
+function unfoldForPrint(messages: HTMLElement): void {
+  let opened: HTMLDetailsElement[] = [];
+  addEventListener("beforeprint", () => {
+    opened = [
+      ...messages.querySelectorAll<HTMLDetailsElement>(
+        "details.roam-mention:not([open])",
+      ),
+    ];
+    for (const fold of opened) fold.open = true;
+  });
+  addEventListener("afterprint", () => {
+    for (const fold of opened) fold.open = false;
+  });
+}
+
+/** Does it now, and again whenever pi's script draws `parent` anew. */
+function keep(parent: HTMLElement, draw: () => void): void {
+  const observer = new MutationObserver(() => {
+    draw();
+    // Our own changes are no news.
+    observer.takeRecords();
+  });
+  draw();
+  observer.observe(parent, { childList: true });
+}
+
 function read(): More {
   const text = document.getElementById("roam-data")?.textContent?.trim();
   if (!text) return {};
@@ -139,13 +178,10 @@ const messages = document.getElementById("messages");
 if (messages) {
   const more = read();
   document.head.append(element("style", "", STYLE));
-  const draw = () => {
-    decorate(more, messages);
-    // Our own changes are no news.
-    observer.takeRecords();
-  };
-  // pi's script draws all messages anew when the reader picks another branch.
-  const observer = new MutationObserver(draw);
-  observer.observe(messages, { childList: true });
-  draw();
+  // When the reader picks another branch.
+  keep(messages, () => decorate(more, messages));
+  unfoldForPrint(messages);
+  // When the reader searches or filters.
+  const tree = document.getElementById("tree-container");
+  if (tree) keep(tree, () => nameInTree(more, tree));
 }
