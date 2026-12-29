@@ -63,6 +63,8 @@ export interface NativeEntry {
   readonly data?: unknown;
   readonly head?: number;
   readonly edits?: readonly NativeEdit[];
+  /** The run that wrote it, or that took it from the queue. */
+  readonly byTaskId?: number;
 }
 
 /** pi-durable's EntryDraft. */
@@ -90,7 +92,28 @@ export interface MirrorKit {
 export interface StoredInput {
   readonly kind: string;
   readonly data?: unknown;
+  /** When it was placed in the chat, in milliseconds. */
+  readonly placedAt: number;
+  /**
+   * It was sent no earlier than this. One that may have waited in the queue
+   * has the time of the newest input that surely did not: Durable keeps no
+   * other.
+   */
+  readonly sentAfter: number;
 }
+
+/** What a person said to the other people in the chat; the model has no such entry. */
+export interface Aside {
+  /** The pi entry the chat stood on; null is its start. */
+  readonly after: string | null;
+  readonly author: unknown;
+  readonly said: string;
+  /** In milliseconds. */
+  readonly sentAt: number;
+}
+
+/** Pi Roam's kind of such a message. */
+const ASIDE_KIND = "pi.sessions.chat";
 
 /** A move to `target`, or before the first entry with null. */
 export interface Move {
@@ -193,6 +216,14 @@ export class Mirror {
   readonly #edited = new Map<number, string>();
   /** Another writer's message, by the pi entry id of each of its messages. */
   readonly #inputs = new Map<string, StoredInput>();
+  /** The newest input that waited for nothing, when it came, and when the one before it did. */
+  #began = { id: "", at: -Infinity, before: -Infinity };
+  /**
+   * Nothing for the model since an answer that ended well: only then is the
+   * queue surely empty. A run that failed keeps it.
+   */
+  #atRest = true;
+  readonly #asides: Aside[] = [];
   readonly #heads: { id: number; head: number }[] = [];
   /** The model messages of another writer's compaction, by its pi entry id. */
   readonly #foreign = new Map<string, readonly Message[]>();
@@ -235,9 +266,35 @@ export class Mirror {
     return this.#foreign.get(piId);
   }
 
-  /** The stored form of a pi entry another writer made. */
+  /**
+   * The stored form of a pi entry another writer made. A message repeated
+   * after a rewind has its original's: on its own it is only what the model
+   * reads, and that holds more than the person said.
+   */
   input(piId: string): StoredInput | undefined {
-    return this.#inputs.get(piId);
+    const own = this.#inputs.get(piId);
+    if (own || this.#inputs.size === 0) return own;
+    const content = this.#userContent(piId);
+    if (content === undefined) return undefined;
+    for (const [id, input] of this.#inputs) {
+      if (this.#userContent(id) !== content) continue;
+      this.#inputs.set(piId, input);
+      return input;
+    }
+    return undefined;
+  }
+
+  /** The content of a user message, to compare. */
+  #userContent(piId: string): string | undefined {
+    const entry = this.sm.getEntry(piId);
+    return entry?.type === "message" && entry.message.role === "user"
+      ? JSON.stringify(entry.message.content)
+      : undefined;
+  }
+
+  /** What people said to each other, oldest first. */
+  get asides(): readonly Aside[] {
+    return this.#asides;
   }
 
   #mark(type: string): void {
@@ -288,6 +345,8 @@ export class Mirror {
   }): void {
     if (entry.model && entry.model.length > 0) {
       this.#withModel.push({ id: entry.id, head: entry.head !== undefined });
+      const last = entry.model.at(-1);
+      this.#atRest = last?.role === "assistant" && last.stopReason === "stop";
     }
     if (entry.head !== undefined) {
       this.#heads.push({ id: entry.id, head: entry.head });
@@ -344,6 +403,16 @@ export class Mirror {
   /** Another writer's entry. True when it starts a new context. */
   #replayForeign(entry: NativeEntry): boolean {
     let compacted = false;
+    if (entry.kind === ASIDE_KIND) {
+      const { author, said, sentAt } = record(entry.data) ?? {};
+      this.#asides.push({
+        after: this.sm.getLeafId(),
+        author,
+        said: String(said),
+        sentAt: Number(sentAt),
+      });
+      return false;
+    }
     if (entry.head !== undefined) {
       const id = "d" + entry.id;
       const kept = this.sm
@@ -380,7 +449,22 @@ export class Mirror {
         });
         this.#bind(id, entry.id);
         if (message.role === "user") {
-          this.#inputs.set(id, { kind: entry.kind, data: entry.data });
+          const { kind, data } = entry;
+          const placedAt = message.timestamp;
+          const began = this.#began;
+          if (placedAt === began.at && entry.byTaskId === undefined) {
+            // Two at once: the one before had waited, for this one or with it.
+            this.#began = { ...began, at: began.before };
+            const waited = this.#inputs.get(began.id);
+            if (waited) {
+              const sentAfter = began.before;
+              this.#inputs.set(began.id, { ...waited, sentAfter });
+            }
+          } else if (entry.byTaskId === undefined && this.#atRest) {
+            this.#began = { id, at: placedAt, before: began.at };
+          }
+          const sentAfter = this.#began.at;
+          this.#inputs.set(id, { kind, data, placedAt, sentAfter });
         }
       });
     }

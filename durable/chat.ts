@@ -37,6 +37,14 @@ import {
   IDLE_REWIND_CUSTOM_TYPE,
   IDLE_REWIND_NOTE_TYPE,
 } from "../extensions/navigate-tree/idle-rewind.ts";
+import {
+  asidesByEntry,
+  Cleaner,
+  type ExportReader,
+  isWrapped,
+  type Note,
+  UNTOLD,
+} from "./export-clean.ts";
 import type {
   ChatDoor,
   ChatModel,
@@ -123,8 +131,10 @@ export interface ExportPlace {
   /** How many entries there were. */
   readonly end: number;
   readonly entry: number;
-  /** Characters into that entry, or into the .jsonl. */
+  /** Characters into that entry and its note, or into the .jsonl. */
   readonly at: number;
+  /** Characters of the .jsonl. */
+  readonly size?: number | undefined;
 }
 
 export interface ExportPiece {
@@ -133,6 +143,8 @@ export interface ExportPiece {
   readonly text: string;
   /** What `draw` made of the calls in this piece, as JSON members. */
   readonly tools?: string;
+  /** The entries' `Note`s in this piece, as JSON members with a comma after each. */
+  readonly notes?: string;
   readonly next?: ExportPlace;
 }
 
@@ -1001,13 +1013,14 @@ export class Chat {
   // -- a person in the tree --------------------------------------------------
 
   readonly #said: Said = (entry) => {
+    if (!this.#host.said) return undefined;
     const input = this.#mirror.input(entry.id);
+    const { content } =
+      (entry as { message?: { content?: unknown } }).message ?? {};
     return (
-      input &&
-      this.#host.said?.(
-        input,
-        (entry as { message?: { content?: unknown } }).message?.content,
-      )
+      (input && this.#host.said(input, content)) ??
+      // What is mentioned is not everyone's to read.
+      (isWrapped(content) ? UNTOLD : undefined)
     );
   };
 
@@ -1049,84 +1062,110 @@ export class Chat {
    * The chat for a download, in pieces: `jsonl` is pi's session file of the
    * branch the chat stands on, else what pi's export page reads, {header,
    * leafId, entries} as JSON without its last brace: the browser adds the
-   * `tools` of all pieces. The next pieces ask for the chat the first one
-   * found, so one that goes on meanwhile changes nothing.
+   * `tools` of all pieces, and gives the `notes` to Pi Roam's own part of the
+   * page. The next pieces ask for the chat the first one found, so one that
+   * goes on meanwhile changes nothing.
    */
-  exported(ask: ExportAsk, draw: DrawCall): Promise<ExportPiece> {
-    return this.#locked(async () => {
+  async exported(
+    ask: ExportAsk,
+    draw: DrawCall,
+    reader: ExportReader,
+  ): Promise<ExportPiece> {
+    // Only reading takes a place in the queue: the rest may wait for a machine.
+    const { all, now } = await this.#locked(async () => {
       await this.#refresh();
       const { sm } = this.#mirror;
-      const all = sm.getEntries();
-      const start = { leaf: sm.getLeafId(), end: all.length, entry: 0, at: 0 };
-      const from = ask.from ?? start;
-      const { leaf } = from;
-      const entries = all.slice(0, from.end);
-      // The mirror's own header has the time of the replay.
-      const timestamp = entries[0]?.timestamp ?? new Date().toISOString();
-      const header = { ...sm.getHeader(), timestamp };
-      // pi's own name for the file.
-      const name = `pi-session-${timestamp.replace(/[:.]/g, "-")}_${header.id}`;
-      if (ask.jsonl) {
-        const whole = this.#kit.serializeBranch({
-          getSessionId: () => sm.getSessionId(),
-          getCwd: () => sm.getCwd(),
-          getBranch: () =>
-            leaf === null
-              ? []
-              : sm.getBranch(leaf).map((entry) => this.#asTyped(entry)),
-        });
-        const text = cut(whole, from.at, PIECE_MAX);
-        const at = from.at + text.length;
-        return at < whole.length
-          ? { name, text, next: { ...from, at } }
-          : { name, text };
+      return { all: sm.getEntries(), now: sm.getLeafId() };
+    });
+    const { sm } = this.#mirror;
+    const start: ExportPlace = {
+      leaf: now,
+      end: all.length,
+      entry: 0,
+      at: 0,
+    };
+    const from = ask.from ?? start;
+    const { leaf } = from;
+    const entries = all.slice(0, from.end);
+    const cleaner = new Cleaner(
+      this.#mirror,
+      all,
+      entries.length,
+      reader,
+      ask.jsonl,
+    );
+    // The mirror's own header has the time of the replay.
+    const timestamp = entries[0]?.timestamp ?? new Date().toISOString();
+    const header = { ...sm.getHeader(), timestamp };
+    // pi's own name for the file.
+    const name = `pi-session-${timestamp.replace(/[:.]/g, "-")}_${header.id}`;
+    if (ask.jsonl) {
+      const branch: SessionEntry[] = [];
+      for (const entry of leaf === null ? [] : sm.getBranch(leaf))
+        branch.push((await cleaner.clean(entry)).entry);
+      const whole = this.#kit.serializeBranch({
+        getSessionId: () => sm.getSessionId(),
+        getCwd: () => sm.getCwd(),
+        getBranch: () => branch,
+      });
+      const { size = whole.length } = from;
+      // What the person may read has changed between two pieces.
+      if (size !== whole.length) throw new Error("the chat's file changed");
+      const text = cut(whole, from.at, PIECE_MAX);
+      const at = from.at + text.length;
+      return at < size
+        ? { name, text, next: { ...from, at, size } }
+        : { name, text };
+    }
+    const asides = asidesByEntry(this.#mirror);
+    const noteOf = (id: string, note?: Note) => {
+      const after = asides.get(id);
+      return note || after
+        ? `${JSON.stringify(id)}:${JSON.stringify({ ...note, after })},`
+        : "";
+    };
+    const first = ask.from === undefined;
+    let text = first
+      ? `{"header":${JSON.stringify(header)},"leafId":${JSON.stringify(leaf)},"entries":[`
+      : "";
+    let notes = first ? noteOf("") : "";
+    const results = new Map<string, ToolResultPart>();
+    for (const entry of entries) {
+      if (entry.type === "message" && entry.message.role === "toolResult")
+        results.set(entry.message.toolCallId, entry.message);
+    }
+    let tools = "";
+    let { entry: index, at } = from;
+    while (
+      index < entries.length &&
+      text.length + tools.length + notes.length < PIECE_MAX
+    ) {
+      const { entry, note } = await cleaner.clean(
+        entries[index] as SessionEntry,
+      );
+      const whole = (index === 0 ? "" : ",") + JSON.stringify(entry);
+      if (at === 0) {
+        for (const drawn of drawCalls(entry, results, draw))
+          tools += (tools && ",") + drawn;
       }
-      let text =
-        ask.from === undefined
-          ? `{"header":${JSON.stringify(header)},"leafId":${JSON.stringify(leaf)},"entries":[`
-          : "";
-      const results = new Map<string, ToolResultPart>();
-      for (const entry of entries) {
-        if (entry.type === "message" && entry.message.role === "toolResult")
-          results.set(entry.message.toolCallId, entry.message);
-      }
-      let tools = "";
-      let { entry: index, at } = from;
-      while (index < entries.length && text.length + tools.length < PIECE_MAX) {
-        const entry = this.#asTyped(entries[index] as SessionEntry);
-        const whole = (index === 0 ? "" : ",") + JSON.stringify(entry);
-        if (at === 0) {
-          for (const drawn of drawCalls(entry, results, draw))
-            tools += (tools && ",") + drawn;
-        }
+      if (at < whole.length) {
         const part = cut(whole, at, PIECE_MAX);
         text += part;
         at += part.length;
         if (at < whole.length) break;
-        index++;
-        at = 0;
       }
-      return index < entries.length
-        ? { name, text, tools, next: { ...from, entry: index, at } }
-        : { name, text: `${text}]`, tools };
-    });
-  }
-
-  /** A person's message as they typed it, without what the app stores around it. */
-  #asTyped(entry: SessionEntry): SessionEntry {
-    const text = this.#said(entry);
-    if (text === undefined || entry.type !== "message") return entry;
-    const { content } = entry.message as { content?: unknown };
-    const others = Array.isArray(content)
-      ? content.filter((part) => part?.type !== "text")
-      : [];
-    return {
-      ...entry,
-      message: {
-        ...entry.message,
-        content: [{ type: "text", text }, ...others],
-      },
-    } as SessionEntry;
+      // `at` goes on into the entry's note.
+      const beside = noteOf(entry.id, note);
+      const part = cut(beside, at - whole.length, PIECE_MAX);
+      notes += part;
+      at += part.length;
+      if (at < whole.length + beside.length) break;
+      index++;
+      at = 0;
+    }
+    return index < entries.length
+      ? { name, text, tools, notes, next: { ...from, entry: index, at } }
+      : { name, text: `${text}]`, tools, notes };
   }
 
   /** Name an entry, or take its name away. */

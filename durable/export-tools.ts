@@ -22,8 +22,27 @@ const RENDERERS = new Map<string, unknown>(
   Object.entries({ ...createAllToolRenderers(), codemode: codemodeRenderers }),
 );
 
-/** `colors`: the theme's, each as #rrggbb. */
-export function toolDrawer(colors: Readonly<Record<string, string>>): DrawCall {
+/** Marks a colour by its place in the list: rgb(1,0,place). */
+const MARK = /rgb\(1,0,(\d+)\)/g;
+
+/** The marked colours as the page's variables, which follow its theme. Only in our own style attributes: text has its quotes escaped. */
+function asVariables(
+  html: string | undefined,
+  names: readonly string[],
+): string | undefined {
+  return html?.replace(/<span style="[^"]*"/g, (span) =>
+    span.replace(MARK, (_, place) => `var(--${names[Number(place)]})`),
+  );
+}
+
+/** `names`: the theme's colours. */
+export function toolDrawer(names: readonly string[]): DrawCall {
+  const colors = Object.fromEntries(
+    names.map((name, place) => [
+      name,
+      `#0100${place.toString(16).padStart(2, "0")}`,
+    ]),
+  );
   const theme = new Theme(
     colors as ConstructorParameters<typeof Theme>[0],
     {} as ConstructorParameters<typeof Theme>[1],
@@ -53,9 +72,9 @@ export function toolDrawer(colors: Readonly<Record<string, string>>): DrawCall {
         result.isError,
       );
     return {
-      callHtml,
-      resultHtmlCollapsed: drawn?.collapsed,
-      resultHtmlExpanded: drawn?.expanded,
+      callHtml: asVariables(callHtml, names),
+      resultHtmlCollapsed: asVariables(drawn?.collapsed, names),
+      resultHtmlExpanded: asVariables(drawn?.expanded, names),
     };
   };
 }

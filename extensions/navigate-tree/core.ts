@@ -2446,9 +2446,10 @@ function newestUserIndex(
 function userMessageAt(
   entries: readonly SessionEntry[],
   index: number,
+  said?: NavigateTreeDeps["said"],
 ): RewindDoneUserMessage | undefined {
   if (index < 0) return undefined;
-  const text = userMessageText(entries[index]);
+  const text = said?.(entries[index]) ?? userMessageText(entries[index]);
   return text === undefined
     ? undefined
     : { text, timestamp: entries[index].timestamp, id: entries[index].id };
@@ -2477,16 +2478,18 @@ export function collectRewindDoneFacts(
   retained: readonly SessionEntry[],
   rewindEntryId: string,
   summaryText: string,
+  said?: NavigateTreeDeps["said"],
 ): RewindDoneFacts {
   const cut = collapsed.findIndex((e) => e.id === rewindEntryId);
   const work = cut < 0 ? collapsed : collapsed.slice(0, cut);
   const newest = newestUserIndex(work, work.length);
   return {
-    latest: userMessageAt(work, newest),
-    previous: userMessageAt(work, newestUserIndex(work, newest)),
+    latest: userMessageAt(work, newest, said),
+    previous: userMessageAt(work, newestUserIndex(work, newest), said),
     retained: userMessageAt(
       retained,
       newestUserIndex(retained, retained.length),
+      said,
     ),
     nextStep: firstNextStep(summaryText),
   };
@@ -3454,6 +3457,7 @@ export function createNavigateTreeCore(
           sm.getBranch(branchPoint),
           pending.rewindEntryId,
           summaryText,
+          deps.said,
         ),
         sessionFile: sm.getSessionFile(),
       };
