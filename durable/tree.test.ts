@@ -51,7 +51,12 @@ function kept(storage: Storage): Storage {
 async function open(
   storage: Storage = new MemoryStorage(),
   compaction: Record<string, unknown> = { enabled: false },
-  more: { said?: HarnessHost["said"]; tool?: ToolRegistration } = {},
+  more: {
+    said?: HarnessHost["said"];
+    tool?: ToolRegistration;
+    /** A part of the system prompt, asked for at every request. */
+    part?: () => string;
+  } = {},
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
@@ -91,6 +96,12 @@ async function open(
   const registry = createRegistry();
   registry.install(tree.extension);
   if (more.tool) registry.install({ name: "script", tools: [more.tool] });
+  if (more.part) {
+    registry.install({
+      name: "prompt",
+      sections: [{ key: "part", render: more.part }],
+    });
+  }
   harness = await Harness.open(
     storage,
     { models, registry, settings: settings() },
@@ -435,6 +446,60 @@ describe("a person in the tree", () => {
     assert.match(done, /The latest user message is "the last request filler/);
     assert.match(done, /"the first task" \([\d-]+\) is older/);
     assert.ok(!done.includes("<sender"));
+    assert.deepEqual(opened.logs, []);
+  });
+
+  it("puts a change of the system prompt in front after the agent's rewind, and only then", async () => {
+    let part = "one";
+    const opened = await open(undefined, undefined, { part: () => part });
+    const { root, script, requests } = opened;
+    const parts = (messages: readonly Message[] = []) =>
+      messages.flatMap((message, at) =>
+        message.role === "system"
+          ? [[at, message.sections?.part?.match(/one|two|three/)?.[0]]]
+          : [],
+      );
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", { action: "anchor", name: "work" }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("anchored"),
+    );
+    await say(root, "the first task");
+    part = "two";
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", {
+          action: "rewind",
+          rewindTo: "work",
+          newLabel: "after",
+          summaryFocus: "the last instruction, what is done, what is left",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("## Goal\nShip it."),
+      fauxAssistantMessage("done"),
+    );
+    await say(root, `the last request ${"filler ".repeat(6_000)}`);
+    const before = requests.at(-3) ?? [];
+    assert.deepEqual(parts(before), [
+      [0, "one"],
+      [before.length - 1, "two"],
+    ]);
+    const after = requests.at(-1) ?? [];
+    assert.deepEqual(parts(after), [[0, "two"]]);
+    assert.match(words(after.at(-1) as Message), /^\[rewind to 'work'/);
+
+    // The next requests begin with the same messages: the cache holds them.
+    part = "three";
+    await talk(opened, 1, 2);
+    const later = requests.at(-1) ?? [];
+    assert.deepEqual(later.slice(0, after.length), after);
+    assert.deepEqual(
+      parts(later).map(([, text]) => text),
+      ["two", "three"],
+    );
     assert.deepEqual(opened.logs, []);
   });
 

@@ -24,6 +24,7 @@ import {
   isContextOverflow,
   isRecoverableLength,
 } from "../node_modules/@earendil-works/pi-ai/dist/utils/overflow.js";
+import { getCurrentSystemMessage } from "../node_modules/@earendil-works/pi-ai/dist/utils/transcript.js";
 import {
   collectEntriesForBranchSummary,
   generateBranchSummary,
@@ -123,6 +124,7 @@ export function bindCore(options: {
     convertToLlm: (messages) => convertToLlm(messages) as Message[],
     sessionEntryToContextMessages,
     orderToolResults: (messages) => orderToolResults(messages),
+    currentSystemMessage: (messages) => getCurrentSystemMessage(messages),
     contextUsage,
     promptCacheLifetime,
     serializeBranch: (sm) => serializeSessionBranch(sm as PiSessionManager),
