@@ -10,7 +10,7 @@ import { build } from "esbuild";
 
 const stage = resolve(process.argv[2] ?? "");
 const ROAM = /^@earendil-works\/(pi-roam\/v1|elanor-react$|elanor-react\/|elanor-markdown\/)/;
-const HOSTS = { "durable/index.ts": [], "worker.ts": [ROAM], "web.tsx": [ROAM, /^react/] };
+const HOSTS = { "durable/index.ts": [], "server.ts": [ROAM], "worker.ts": [ROAM], "web.tsx": [ROAM, /^react/] };
 
 for (const [entry, allowed] of Object.entries(HOSTS)) {
   await build({

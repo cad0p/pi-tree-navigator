@@ -28,6 +28,15 @@ export const Filter = oneOf(
 const TEXT_MAX = 20_000;
 const At = { conversation: ConversationKey, id: str({ max: 100 }) };
 
+/** `exportPage`'s answer: what goes where each hole stands. */
+export interface PageAnswer {
+  readonly html: string;
+  /** The session's. */
+  readonly hole: string;
+  /** For what Pi Roam adds (export-more.ts). */
+  readonly moreHole: string;
+}
+
 export const TreeRemote = navigateTreePlugin.remote("tree", {
   version: 1,
   params: { session: SessionId },
@@ -51,20 +60,20 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
     ),
     /** The full text of an entry; null when it has none. */
     text: method(obj(At), unknown()),
-    /** pi's export page, {html, hole}: the session goes where `hole` stands. */
-    exportPage: method(obj({ theme: oneOf("dark", "light") }), unknown()),
+    /** pi's export page (`PageAnswer`). */
+    exportPage: method(obj({}), unknown()),
     /** A piece of the chat for a download (`ExportAsk`, `ExportPiece`). */
     exported: method(
       obj({
         conversation: ConversationKey,
         jsonl: bool(),
-        theme: oneOf("dark", "light"),
         from: opt(
           obj({
             leaf: union([str({ max: 100 }), nul()]),
             end: int({ min: 0 }),
             entry: int({ min: 0 }),
             at: int({ min: 0 }),
+            size: opt(int({ min: 0 })),
           }),
         ),
       }),

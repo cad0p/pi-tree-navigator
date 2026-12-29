@@ -7,7 +7,10 @@ import {
   type Context,
   contribute,
   defineFacet,
+  type EpochMs,
   invalid,
+  type PersonId,
+  type Reference,
   reportError,
   until,
 } from "@earendil-works/pi-roam/v1";
@@ -15,8 +18,14 @@ import {
   type ConversationKey,
   conversationId,
   inputAuthor,
+  inputMentions,
   saidParts,
 } from "@earendil-works/pi-roam/v1/harness";
+import {
+  PartyMention,
+  WorkspaceMention,
+} from "@earendil-works/pi-roam/v1/mentions";
+import { SessionMention } from "@earendil-works/pi-roam/v1/sessions";
 import {
   admitBySessionAccess,
   InboxDoc,
@@ -29,12 +38,15 @@ import {
   type OpenHarness,
   SessionHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
+import { Expansion } from "@earendil-works/pi-roam/v1/worker/mentions";
 import { stopConversation } from "@earendil-works/pi-roam/v1/worker/sessions";
 import type { Chat } from "./durable/chat.ts";
+import type { ExportReader, Mention, Part } from "./durable/export-clean.ts";
 import {
   EXPORT_COLORS,
   EXPORT_HOLE,
-  EXPORT_PAGES,
+  EXPORT_MORE_HOLE,
+  EXPORT_PAGE,
 } from "./durable/export-page.ts";
 import { toolDrawer } from "./durable/export-tools.ts";
 import { createTree, type Tree } from "./durable/extension.ts";
@@ -46,7 +58,8 @@ import { bindCore } from "./durable/pi.ts";
 import { roamAccounts } from "./durable/roam-accounts.ts";
 import { plainText, TREE_FILTERS, type TreeFilter } from "./durable/tree.ts";
 import { navigateTreePlugin } from "./plugin.ts";
-import { TreeRemote } from "./remote.ts";
+import { type PageAnswer, TreeRemote } from "./remote.ts";
+import { MENTIONS_MAX, ReadersRights } from "./rights.ts";
 
 const context = BACKGROUND_CONTEXT;
 
@@ -68,6 +81,125 @@ function said(input: { kind: string; data?: unknown }, content: unknown) {
   return Array.isArray(content) && inputAuthor(input)
     ? plainText(saidParts(content, input))
     : undefined;
+}
+
+/** Mentions that add a name and an id, of whoever the chat's readers see anyway. */
+const NAMES = new Set<string>([
+  PartyMention.name,
+  // pi.providers exports no names of its mention types.
+  "pi.providers.model",
+  "pi.providers.thinking",
+]);
+/** Mentions that add where a place is and what new sessions get there: nothing to read, and not everyone may know it. */
+const PLACES = new Set<string>([SessionMention.name, WorkspaceMention.name]);
+
+/** How long one piece of a download may read again what was mentioned. */
+const AGAIN_MS = 10_000;
+
+/** What a mention added, without its number and the hint that it is on another machine than the tools: they may have moved. */
+const added = (parts: readonly Part[]) =>
+  JSON.stringify(
+    parts.map((part, i) =>
+      i === 0
+        ? { ...part, text: part.text?.replace(/ (?:n|note)="[^"]*"/g, "") }
+        : part,
+    ),
+  );
+
+/** Takes a chat apart for a download by `person`. */
+function exportReader(
+  person: PersonId | undefined,
+  conversation: ConversationKey,
+  rights: Reference<typeof ReadersRights>,
+  expansion: Reference<typeof Expansion>,
+  ctx: Context,
+): ExportReader {
+  const deadline = (Date.now() + AGAIN_MS) as EpochMs;
+  const other = (author: unknown) =>
+    (author as { person?: unknown } | undefined)?.person !== person;
+  return {
+    other,
+    sent: (input, content) => {
+      const author = inputAuthor(input);
+      if (!author) return;
+      const stored = inputMentions(input);
+      const said = saidParts(content, input);
+      let at = content.length;
+      for (const { blocks } of stored) at -= blocks;
+      const head = content.slice(0, at - said.length);
+      const mentions = stored.map(({ type, subject, label, blocks }) => {
+        const parts: readonly Part[] = content.slice(at, at + blocks);
+        at += blocks;
+        return { type, subject, label, parts };
+      });
+      const byPerson = author.kind === "person";
+      return { author, other: other(author), byPerson, head, said, mentions };
+    },
+    mayRead: async (mentions) => {
+      const asked = mentions.filter(
+        ({ type }) => !NAMES.has(type) && !PLACES.has(type),
+      );
+      const may = new Set<Mention>(
+        mentions.filter(({ type }) => NAMES.has(type)),
+      );
+      for (let i = 0; person && i < asked.length; i += MENTIONS_MAX) {
+        const some = asked.slice(i, i + MENTIONS_MAX);
+        const answers = await rights.mayRead(
+          {
+            person,
+            mentions: some.map(({ type, subject }) => ({ type, subject })),
+          },
+          ctx,
+        );
+        some.forEach((mention, n) => {
+          if (answers[n] === true) may.add(mention);
+        });
+      }
+      return mentions.map((mention) => may.has(mention));
+    },
+    // Pi Roam reads them again as it did when the message was sent.
+    unchanged: async (input, { mentions }) => {
+      const stored = inputMentions(input);
+      // Without a subject it was of a type Pi Roam didn't have, and one that it has now would refuse them all.
+      const asked = stored.filter(({ subject }) => subject !== null);
+      const again = await expansion
+        .expand(
+          {
+            conversation,
+            // Without the words: a command in them would run.
+            text: "",
+            mentions: asked.map(({ type, subject, label, at, end }) => ({
+              type,
+              subject,
+              label,
+              at,
+              end,
+            })),
+            deadline,
+          },
+          ctx,
+        )
+        .catch((error: unknown) => {
+          log(`navigate_tree: mentions were not read again: ${String(error)}`);
+        });
+      return mentions.map(({ type, parts }, i) => {
+        if (NAMES.has(type)) return true;
+        const then = stored[i];
+        const now = then && again?.mentions[asked.indexOf(then)];
+        if (!now) return undefined;
+        if (added(now.content) === added(parts)) return true;
+        // What didn't fit was cut by what else was mentioned, and a picture is stored as the model of that time takes it.
+        const whole = [then, now.mention].every(
+          ({ outcome }) => outcome === "expanded",
+        );
+        return whole && !parts.some(({ type }) => type === "image")
+          ? false
+          : undefined;
+      });
+    },
+    shows: ({ type, parts }) =>
+      parts.length > 0 && !NAMES.has(type) && !PLACES.has(type),
+  };
 }
 
 export default defineFacet((host) => {
@@ -137,8 +269,10 @@ export default defineFacet((host) => {
 
   host.serve(
     TreeRemote,
-    (_params, _principal, _admitted, self) => {
+    (_params, principal, _admitted, self) => {
       const session = self.registry(SessionHarness);
+      const rights = self.get(ReadersRights, {});
+      const expansion = self.get(Expansion, {});
       const changes = self.writable(0);
       const tell = () => changes.set(changes.value + 1);
       self.open(
@@ -186,14 +320,22 @@ export default defineFacet((host) => {
         },
         text: async ({ conversation, id }, ctx) =>
           (await (await chatOf(conversation, ctx)).textOf(id)) ?? null,
-        exportPage: async ({ theme }) => ({
-          html: EXPORT_PAGES[theme],
+        exportPage: async (): Promise<PageAnswer> => ({
+          html: EXPORT_PAGE,
           hole: EXPORT_HOLE,
+          moreHole: EXPORT_MORE_HOLE,
         }),
-        exported: async ({ conversation, theme, ...ask }, ctx) =>
+        exported: async ({ conversation, ...ask }, ctx) =>
           (await chatOf(conversation, ctx)).exported(
             ask,
-            toolDrawer(EXPORT_COLORS[theme]),
+            toolDrawer(EXPORT_COLORS),
+            exportReader(
+              principal.kind === "person" ? principal.person : undefined,
+              conversation,
+              rights,
+              expansion,
+              ctx,
+            ),
           ),
         goTo: async ({ conversation, id, summarize, instructions }, ctx) => {
           const chat = await chatOf(conversation, ctx);
