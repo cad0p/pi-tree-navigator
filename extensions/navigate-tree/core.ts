@@ -2411,10 +2411,15 @@ function quoteSnippet(text: string, max: number): string {
   return oneLine.length > max ? `${oneLine.slice(0, max).trimEnd()}…` : oneLine;
 }
 
-function userMessageText(entry: SessionEntry): string | undefined {
+function userMessageText(
+  entry: SessionEntry,
+  said?: NavigateTreeDeps["said"],
+): string | undefined {
   if (entry.type !== "message" || entry.message.role !== "user") {
     return undefined;
   }
+  const typed = said?.(entry);
+  if (typed?.trim()) return typed;
   const content: unknown = entry.message.content;
   const text =
     typeof content === "string"
@@ -2436,9 +2441,10 @@ function userMessageText(entry: SessionEntry): string | undefined {
 function newestUserIndex(
   entries: readonly SessionEntry[],
   before: number,
+  said?: NavigateTreeDeps["said"],
 ): number {
   for (let i = before - 1; i >= 0; i--) {
-    if (userMessageText(entries[i]) !== undefined) return i;
+    if (userMessageText(entries[i], said) !== undefined) return i;
   }
   return -1;
 }
@@ -2446,9 +2452,10 @@ function newestUserIndex(
 function userMessageAt(
   entries: readonly SessionEntry[],
   index: number,
+  said?: NavigateTreeDeps["said"],
 ): RewindDoneUserMessage | undefined {
   if (index < 0) return undefined;
-  const text = userMessageText(entries[index]);
+  const text = userMessageText(entries[index], said);
   return text === undefined
     ? undefined
     : { text, timestamp: entries[index].timestamp, id: entries[index].id };
@@ -2471,22 +2478,25 @@ export function firstNextStep(summaryText: string): string | undefined {
  * `collapsed`: the entries the rewind collapses, oldest first. Those after
  * the rewind call are late input, not collapsed work, and are left out.
  * `retained`: the entries that stay in context (root to the anchor).
+ * `said`: the words of a message, where the host puts more in front of them.
  */
 export function collectRewindDoneFacts(
   collapsed: readonly SessionEntry[],
   retained: readonly SessionEntry[],
   rewindEntryId: string,
   summaryText: string,
+  said?: NavigateTreeDeps["said"],
 ): RewindDoneFacts {
   const cut = collapsed.findIndex((e) => e.id === rewindEntryId);
   const work = cut < 0 ? collapsed : collapsed.slice(0, cut);
-  const newest = newestUserIndex(work, work.length);
+  const newest = newestUserIndex(work, work.length, said);
   return {
-    latest: userMessageAt(work, newest),
-    previous: userMessageAt(work, newestUserIndex(work, newest)),
+    latest: userMessageAt(work, newest, said),
+    previous: userMessageAt(work, newestUserIndex(work, newest, said), said),
     retained: userMessageAt(
       retained,
-      newestUserIndex(retained, retained.length),
+      newestUserIndex(retained, retained.length, said),
+      said,
     ),
     nextStep: firstNextStep(summaryText),
   };
@@ -3454,6 +3464,7 @@ export function createNavigateTreeCore(
           sm.getBranch(branchPoint),
           pending.rewindEntryId,
           summaryText,
+          deps.said,
         ),
         sessionFile: sm.getSessionFile(),
       };

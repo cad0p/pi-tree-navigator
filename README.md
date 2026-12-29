@@ -29,6 +29,8 @@ You can also install directly from the git source when testing unreleased branch
 pi install git:github.com/cad0p/pi-tree-navigator
 ```
 
+**bb:** not supported.
+
 ## Publishing
 
 This repo uses [`cad0p/semver-calver-release`](https://github.com/cad0p/semver-calver-release)'s npm-package workflow:

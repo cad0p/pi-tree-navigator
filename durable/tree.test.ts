@@ -402,6 +402,42 @@ describe("a person in the tree", () => {
     assert.deepEqual(back.slice(0, after.length), after);
   });
 
+  it("quotes what the person typed after the agent's rewind", async () => {
+    const sender = `<sender kind="person" person="${"0".repeat(36)}" name="Ada Lovelace"/>`;
+    const opened = await open(undefined, undefined, {
+      said: (_input, content) =>
+        words({ content } as Message).replace(sender, ""),
+    });
+    const { root, script } = opened;
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", { action: "anchor", name: "work" }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("anchored"),
+    );
+    await say(root, `${sender}the first task`);
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", {
+          action: "rewind",
+          rewindTo: "work",
+          newLabel: "after",
+          summaryFocus: "the last instruction, what is done, what is left",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("## Goal\nShip it."),
+      fauxAssistantMessage("done"),
+    );
+    await say(root, `${sender}the last request ${"filler ".repeat(6_000)}`);
+    const done = said(opened.requests.at(-1)).at(-1) ?? "";
+    assert.match(done, /The latest user message is "the last request filler/);
+    assert.match(done, /"the first task" \([\d-]+\) is older/);
+    assert.ok(!done.includes("<sender"));
+    assert.deepEqual(opened.logs, []);
+  });
+
   it("summarizes the branch it leaves when asked", async () => {
     const storage = kept(new MemoryStorage());
     const first = await open(storage);
