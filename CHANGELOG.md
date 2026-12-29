@@ -2,10 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
-## [calver-released]
+## [0.4.0] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
-<!-- Add your curated release notes here. -->
+**New: it's also a Pi Roam plugin.** `pi-roam plugin install npm:@cad0p/pi-tree-navigator`. The agent gets `navigate_tree` there, and you get pi's `/tree` as a side pane (double Escape).
+
+**What you must know if you come from 0.3.0:**
+
+- **The agent may rewind by itself when you're away.** After about 30 minutes without work, and only when it should save at least $0.01, it's asked to rewind while its prompt cache is still warm. That is one turn you didn't ask for. To turn it off: `"idleRewindAfterBackgroundWait": false` in `tree-navigator.json`. Models without a price never do it.
+- **At most 10 anchors on a branch.** More are refused until the agent rewinds. `maxAnchors` changes the number.
+- **The first anchor, `start`, is now at your first message**, not at the second turn. `"anchorStartAfterTurns": 2` brings the old place back.
+- **If you use `rewindHintReserveTokens`:** turn pi's own compaction off (`"compaction": { "enabled": false }` in `settings.json`). With both on, the hint stays off and an error says so. With compaction off, a full context now makes the agent rewind instead of ending its run.
+- **A rewind must be the only tool call in its message.** Otherwise it's refused and the agent is told why. Labels that start with `branch:` are now the extension's own.
+
+Also new: the extension's text in the system prompt no longer pushes out what other extensions add there. pi 0.87 and Node 22.19 stay the oldest that work.
 <!-- USER-EDITABLE SECTION END -->
 
 ### 🚀 Features

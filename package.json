@@ -1,6 +1,6 @@
 {
   "name": "@cad0p/pi-tree-navigator",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Marks points in a long chat and collapses the work since one into a summary, so the chat goes on for days: before its context is full, when it is, and before its prompt cache expires. The same extension as in the pi CLI.",
   "publishConfig": {
     "access": "public",
