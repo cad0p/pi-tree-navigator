@@ -186,7 +186,7 @@ function exportReader(
         if (NAMES.has(type)) return true;
         const then = stored[i];
         const now = then && again?.mentions[asked.indexOf(then)];
-        if (!now) return;
+        if (!now) return undefined;
         if (added(now.content) === added(parts)) return true;
         // What didn't fit was cut by what else was mentioned, and a picture is stored as the model of that time takes it.
         const whole = [then, now.mention].every(
