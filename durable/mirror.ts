@@ -241,7 +241,6 @@ export class Mirror {
     raw._appendEntry = (entry) => {
       append.call(this.sm, entry);
       if (!this.#replaying) {
-        if (entry.type === "message") this.#copyInput(entry);
         if (entry.type === "label") this.#name(entry.targetId, entry.timestamp);
         this.#out.push(entry);
         this.#mark(entry.type);
@@ -296,20 +295,6 @@ export class Mirror {
   /** What people said to each other, oldest first. */
   get asides(): readonly Aside[] {
     return this.#asides;
-  }
-
-  /** A message the core puts in again is still from who sent it. */
-  #copyInput(entry: SessionEntry & { type: "message" }): void {
-    const sent = this.sm
-      .getEntries()
-      .find(
-        (e) =>
-          e.id !== entry.id &&
-          e.type === "message" &&
-          e.message === entry.message,
-      );
-    const input = sent && this.#inputs.get(sent.id);
-    if (input) this.#inputs.set(entry.id, input);
   }
 
   #mark(type: string): void {
@@ -545,12 +530,8 @@ export class Mirror {
         });
         this.#bind(id, entry.id);
         return;
-      case KINDS.again: {
+      case KINDS.again:
         this.#touched = true;
-        const input = record(record(entry.data)?.input);
-        if (typeof input?.kind === "string") {
-          this.#inputs.set(id, { kind: input.kind, data: input.data });
-        }
         this.#inject({
           type: "message",
           id,
@@ -559,7 +540,6 @@ export class Mirror {
         });
         this.#bind(id, entry.id);
         return;
-      }
       default: {
         if (!pi) return;
         if (entry.kind !== KINDS.note) this.#touched = true;
@@ -784,10 +764,7 @@ export class Mirror {
           {
             kind: KINDS.again,
             model: this.#render(entry),
-            data: json({
-              ...record(dataOf(entry, "message")),
-              input: this.#inputs.get(entry.id),
-            }),
+            data: dataOf(entry, "message"),
           },
         ];
       }
