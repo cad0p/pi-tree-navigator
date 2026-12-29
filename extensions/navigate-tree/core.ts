@@ -2639,13 +2639,6 @@ export interface BackgroundWorkApi {
   }): {
     policy: { maxBackgroundWait: number };
   };
-  snapshotBackgroundWork(sessionIds: readonly string[]): {
-    items: readonly unknown[];
-  };
-  sessionIdentityForms(sessionManager: {
-    getSessionId(): string;
-    getSessionFile(): string | undefined;
-  }): string[];
 }
 
 /** Injectable for tests; production uses the defaults. */
@@ -2702,9 +2695,7 @@ function isBackgroundWorkApi(value: unknown): value is BackgroundWorkApi {
   return (
     typeof value === "object" &&
     value !== null &&
-    typeof api.readBackgroundWorkPolicy === "function" &&
-    typeof api.snapshotBackgroundWork === "function" &&
-    typeof api.sessionIdentityForms === "function"
+    typeof api.readBackgroundWorkPolicy === "function"
   );
 }
 
@@ -4901,9 +4892,10 @@ export function createNavigateTreeCore(
   // Idle rewind (#153)
   //
   // After `maxBackgroundWait` idle, counted from the start of the last
-  // provider request, no background work can still wake the session, so the
-  // next turn is the user's, on a cold cache. While the cache is still warm,
-  // the agent is asked to rewind. Armed on `agent_settled`, cleared by any new
+  // provider request, the cache is about to expire: the next turn, whoever
+  // starts it, pays for the whole context. While the cache is still warm, the
+  // agent is asked to rewind, whatever runs in the background: that goes on,
+  // and its result comes to the shortened session. Armed on `agent_settled`, cleared by any new
   // run or input; fires at most once per idle stretch, and the turn it starts
   // does not re-arm it until the user writes.
   // ---------------------------------------------------------------------------
@@ -4992,7 +4984,6 @@ export function createNavigateTreeCore(
     ctx: ExtensionContext,
     sm: SessionManager,
     sessionId: string,
-    api: BackgroundWorkApi,
     minutes: number,
   ): { table: string; economics: IdleRewindEconomics } | undefined {
     try {
@@ -5004,13 +4995,6 @@ export function createNavigateTreeCore(
     if (forcedRewinds.has(sessionId)) return undefined;
     try {
       if (livePending(sm, sessionId)) return undefined;
-    } catch {
-      return undefined;
-    }
-    // A throwing provider counts as pending work.
-    try {
-      const snapshot = api.snapshotBackgroundWork(api.sessionIdentityForms(sm));
-      if (snapshot.items.length > 0) return undefined;
     } catch {
       return undefined;
     }
@@ -5104,8 +5088,8 @@ export function createNavigateTreeCore(
 
   /**
    * Arm the idle timer for the stretch that starts now. Two checks, one
-   * `IDLE_REWIND_CONFIRM_DELAY_MS` apart (a provider may drop its item just
-   * before its wake arrives); any failure skips this stretch.
+   * `IDLE_REWIND_CONFIRM_DELAY_MS` apart (work that ends at this very moment
+   * starts its turn first); any failure skips this stretch.
    */
   function armIdleRewind(ctx: ExtensionContext): void {
     let sm: SessionManager;
@@ -5170,11 +5154,11 @@ export function createNavigateTreeCore(
         () => {
           state.timer = undefined;
           if (!current()) return;
-          if (!idleRewindTable(ctx, sm, sessionId, api, minutes)) return;
+          if (!idleRewindTable(ctx, sm, sessionId, minutes)) return;
           state.timer = setTimer(() => {
             state.timer = undefined;
             if (!current()) return;
-            const ready = idleRewindTable(ctx, sm, sessionId, api, minutes);
+            const ready = idleRewindTable(ctx, sm, sessionId, minutes);
             if (ready) sendIdleRewind(state, minutes, ready, hasUI);
           }, IDLE_REWIND_CONFIRM_DELAY_MS);
         },

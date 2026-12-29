@@ -64,7 +64,7 @@ describe("idle-rewind copy (#153)", () => {
     const text = buildIdleRewindText(30, "TABLE");
     assert.equal(
       text,
-      "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.\nTABLE",
+      "[navigate_tree idle] No activity for 30m and the prompt cache expires soon. Work that still runs in the background goes on, and its result comes to this session after the rewind: don't wait for it or stop it. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.\nTABLE",
     );
     // The two asks are distinct: the hint keeps "the oldest appropriate anchor".
     assert.ok(!text.includes(PERSIST_THEN_REWIND));

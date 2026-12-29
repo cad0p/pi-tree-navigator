@@ -90,8 +90,6 @@ export interface TreeHost {
   readonly processStartedAt?: number | undefined;
   /** Provider account -> the provider it is an account of. */
   aliases?(): Readonly<Record<string, string>>;
-  /** Names the background work the idle rewind waits for (harness.ts, `holdsIdleRewind`). */
-  pendingWork(id: number): Promise<readonly string[]>;
   /**
    * The text of a settings file in the `.pi` of the chat's folder; undefined
    * when there is none, or the person hasn't let that folder bring settings.

@@ -12911,9 +12911,6 @@ function idleHarness(
   const state = {
     clock: 10 * MINUTE,
     timers: [] as FakeTimer[],
-    items: [] as unknown[],
-    snapshotThrows: false,
-    snapshots: 0,
     idle: true,
     pendingMessages: false,
     maxBackgroundWait: opts.maxBackgroundWait ?? 30,
@@ -12928,12 +12925,6 @@ function idleHarness(
     readBackgroundWorkPolicy: () => ({
       policy: { maxBackgroundWait: state.maxBackgroundWait },
     }),
-    snapshotBackgroundWork: () => {
-      state.snapshots++;
-      if (state.snapshotThrows) throw new Error("provider broke");
-      return { items: state.items };
-    },
-    sessionIdentityForms: (s) => [s.getSessionId()],
   };
   createNavigateTreeExtension(pi.pi, () => undefined, {
     loadBackgroundWork: async () => (opts.loadFails ? undefined : api),
@@ -13030,9 +13021,8 @@ describe("idle rewind (#153)", () => {
     assert.equal(h.idleSends().length, 0);
     await h.advance(1);
     assert.equal(h.idleSends().length, 0, "the second check is still due");
-    assert.equal(h.state.snapshots, 1);
+    assert.equal(h.liveTimers().length, 1);
     await h.advance(IDLE_REWIND_CONFIRM_DELAY_MS);
-    assert.equal(h.state.snapshots, 2);
     const sends = h.idleSends();
     assert.equal(sends.length, 1);
     const [message, options] = sends[0] as [
@@ -13057,7 +13047,7 @@ describe("idle rewind (#153)", () => {
     assert.equal(details.economics.fire, true);
     assert.ok(
       message.content.startsWith(
-        "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.\nActive anchors (root → leaf, % of 1.0M):\n",
+        "[navigate_tree idle] No activity for 30m and the prompt cache expires soon. Work that still runs in the background goes on, and its result comes to this session after the rewind: don't wait for it or stop it. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.\nActive anchors (root → leaf, % of 1.0M):\n",
       ),
       message.content,
     );
@@ -13068,7 +13058,7 @@ describe("idle rewind (#153)", () => {
     const h = idleHarness();
     await h.fire("agent_settled");
     await h.advance(30 * MINUTE - 1);
-    assert.equal(h.state.snapshots, 0);
+    assert.equal(h.idleSends().length, 0);
     await h.advance(1 + IDLE_REWIND_CONFIRM_DELAY_MS);
     assert.equal(h.idleSends().length, 1);
   });
@@ -13091,26 +13081,14 @@ describe("idle rewind (#153)", () => {
       await h.fire(event, { source: "interactive", text: "hi" });
       await h.advance(60 * MINUTE);
       assert.equal(h.idleSends().length, 0, event);
-      assert.equal(h.state.snapshots, 0, event);
+      assert.equal(h.liveTimers().length, 0, event);
     }
   });
 
-  it("pending background work, a throwing snapshot, a busy agent or queued messages skip the stretch without re-arming", async () => {
+  it("a busy agent or queued messages skip the stretch without re-arming", async () => {
     const cases: Array<
       [string, (s: ReturnType<typeof idleHarness>["state"]) => void]
     > = [
-      [
-        "items",
-        (s) => {
-          s.items = [{ id: "x", sessionId: "s" }];
-        },
-      ],
-      [
-        "throws",
-        (s) => {
-          s.snapshotThrows = true;
-        },
-      ],
       [
         "busy",
         (s) => {
