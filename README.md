@@ -332,8 +332,6 @@ The freed context is available to the **next assistant turn within the same `pro
 
 ## Pi Roam and bb
 
-**bb:** on a piercloud, bb gets the shared core through the durable half, but has no tree pane and cannot rewind to an anchor. Pi Roam has both.
-
 The same rules run in two apps on pi's Durable engine: [Pi Roam](https://pi.dev) (`plugin.ts`, `worker.ts`, `web.tsx`) and bb on a piercloud (`durable/index.ts`). Both load one archive, `pi-tree-navigator-<version>-pc.tar.gz`, attached to each release and built by `pnpm run pack:pc`. In a Pi Roam of your own: `pi-roam plugin install npm:@cad0p/pi-tree-navigator`.
 
 - `extensions/navigate-tree/core.ts` holds every rule and imports nothing of pi at run time; `pi-kit.ts` is where a host hands it pi's functions. `index.ts` does that for the pi CLI, `durable/pi.ts` for the two apps (bundled, since neither app has pi's packages).
