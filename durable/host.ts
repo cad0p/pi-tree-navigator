@@ -82,10 +82,16 @@ export interface TreeHost {
   /** The person's pi settings (settings.json). */
   settings(): Record<string, unknown>;
   readEnv(name: string): string | undefined;
+  /**
+   * When this process started, in an app whose plugin updates don't end it:
+   * the prompt cache's refreshes live as long as the process (chat.ts,
+   * `cacheExpired`). Without it each start counts as a restart.
+   */
+  readonly processStartedAt?: number | undefined;
   /** Provider account -> the provider it is an account of. */
   aliases?(): Readonly<Record<string, string>>;
-  /** Background work that can still wake this chat: timers, agents. */
-  pendingWork(id: number): Promise<number>;
+  /** Names the background work the idle rewind waits for (harness.ts, `holdsIdleRewind`). */
+  pendingWork(id: number): Promise<readonly string[]>;
   /**
    * The text of a settings file in the `.pi` of the chat's folder; undefined
    * when there is none, or the person hasn't let that folder bring settings.

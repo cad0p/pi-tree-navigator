@@ -17,6 +17,7 @@ import type {
   SubmissionDraft,
   Task,
   TaskId,
+  TaskInspection,
   Tx,
 } from "@earendil-works/pi-durable";
 import type { MoveAnswer } from "./chat.ts";
@@ -126,6 +127,25 @@ export type IdleWake = Task<
   object
 >;
 
+/**
+ * Whether the idle rewind waits for this background task. Work under way counts,
+ * and so does a sleep until something is signalled: that is how a task waits for
+ * an agent. A sleep by the clock is mostly a plugin's own housekeeping, which
+ * never starts a turn, and looks the same as a timer that does. So a task that
+ * sleeps by the clock and then wakes its chat says so: `wakes: true` in its input.
+ */
+export function holdsIdleRewind({
+  record,
+  state: scheduled,
+}: Pick<TaskInspection, "record" | "state">): boolean {
+  if (!record.background || record.kind === IDLE_WAKE_KIND) return false;
+  // Its plugin is gone: it neither works nor ends.
+  if (scheduled.kind === "blocked") return false;
+  if ((record.input as { wakes?: unknown } | null)?.wakes === true) return true;
+  const { state } = record;
+  return state.status !== "sleeping" || state.until === undefined;
+}
+
 export function createTreeHost(
   app: HarnessHost,
   models: () => Models | undefined,
@@ -138,6 +158,7 @@ export function createTreeHost(
     agentDir: app.agentDir,
     settings: () => app.settings(),
     readEnv: (name) => app.readEnv(name),
+    processStartedAt: app.processStartedAt,
     aliases: () => app.aliases?.() ?? {},
     said: (input, content) => app.said?.(input, content),
     isPersonInput,
@@ -301,12 +322,13 @@ export function createTreeHost(
       const { tasks } = (await app.harness()?.inspect(context)) ?? {
         tasks: [],
       };
-      return tasks.filter(
-        ({ record }) =>
-          record.background &&
-          record.kind !== IDLE_WAKE_KIND &&
-          (record.conversationId as unknown) === id,
-      ).length;
+      return tasks
+        .filter(
+          (task) =>
+            (task.record.conversationId as unknown) === id &&
+            holdsIdleRewind(task),
+        )
+        .map(({ record }) => `${record.kind} #${record.id}`);
     },
 
     /** A subagent's chat is owned by the task that started it. */
