@@ -1,7 +1,7 @@
 {
   "name": "@cad0p/pi-tree-navigator",
   "version": "0.3.0",
-  "description": "agent-callable session tree navigation for pi: anchor named milestones, rewind work into a branch summary, free up context for long autonomous sessions",
+  "description": "Marks points in a long chat and collapses the work since one into a summary, so the chat goes on for days: before its context is full, when it is, and before its prompt cache expires. The same extension as in the pi CLI.",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"
@@ -9,6 +9,7 @@
   "keywords": [
     "pi",
     "pi-package",
+    "pi-roam-plugin",
     "pi-extension",
     "session-tree",
     "branch-summary",
@@ -34,6 +35,11 @@
   "pi": {
     "extensions": [
       "extensions/navigate-tree"
+    ]
+  },
+  "chord": {
+    "plugins": [
+      "dist/pc/navigatetree"
     ]
   },
   "scripts": {
