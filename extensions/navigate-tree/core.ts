@@ -2689,6 +2689,11 @@ interface IdleState {
   warned: boolean;
 }
 
+/** The longest delay `setTimeout` takes: almost 25 days. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+const MAX_CONFIG_WARNINGS = 20;
+const MAX_CONFIG_WARNING_LENGTH = 1000;
+
 const BACKGROUND_WORK_PACKAGE = "@cad0p/pi-background-work";
 let backgroundWorkModule: Promise<BackgroundWorkApi | undefined> | undefined;
 
@@ -4337,7 +4342,7 @@ export function createNavigateTreeCore(
   // / `cwd` / `hasUI` assert against the live session (pi-steering
   // precedent), and `loadTreeNavigatorConfig` is async. The settled set is
   // deliberately NOT reset: it is per-session state keyed by session id.
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     // Aliases may have been registered before this extension loaded, or
     // re-synced while it was unloaded, and the bus has no replay (#151): ask
     // for the current map. The reply lands on the subscription in the hint
@@ -4345,6 +4350,7 @@ export function createNavigateTreeCore(
     pi.events.emit(ALIAS_MAP_REQUEST_EVENT, undefined);
     const cwd = ctx.cwd;
     const projectTrusted = ctx.isProjectTrusted();
+    const projectText = deps.projectConfig?.();
     const hasUI = ctx.hasUI;
     const ui = ctx.ui;
     const sm = ctx.sessionManager as SessionManager;
@@ -4378,9 +4384,15 @@ export function createNavigateTreeCore(
     try {
       const loaded = await loadTreeNavigatorConfig({
         agentDir,
-        projectPath: join(cwd, CONFIG_DIR_NAME, TREE_NAVIGATOR_CONFIG_FILENAME),
+        // A host that read the file itself may not know its folder here: the
+        // path is then only named in the warnings.
+        projectPath: join(
+          projectText === undefined ? cwd : "",
+          CONFIG_DIR_NAME,
+          TREE_NAVIGATOR_CONFIG_FILENAME,
+        ),
         projectTrusted,
-        projectText: deps.projectConfig?.(),
+        projectText,
       });
       reserve = loaded.config.rewindHintReserveTokens;
       byModel = loaded.config.rewindHintModelReserveTokens;
@@ -4406,7 +4418,16 @@ export function createNavigateTreeCore(
     anchorStartTurnsBySession.set(sessionId, startTurns);
     maxAnchorsBySession.set(sessionId, maxAnchors);
     idleModeBySession.set(sessionId, idleMode);
+    const idle = idleStates.get(sessionId);
     dropIdleState(sessionId);
+    if (event.reason === "reload" && idle) {
+      // Other settings are not the user's input: without this, a file that
+      // changes at every run would let idle turns follow each other forever.
+      Object.assign(idleState(sessionId), {
+        awaitingUser: idle.awaitingUser,
+        warned: idle.warned,
+      });
+    }
     rewindCacheChecks.delete(sessionId);
     // Fresh leg: the per-session gate re-arms on the next
     // `before_agent_start`; absent = fail-open in the meantime.
@@ -4415,7 +4436,17 @@ export function createNavigateTreeCore(
       warnings.push(...reserveOrderWarnings(model));
     }
     if (hasUI) {
-      for (const warning of warnings) ui.notify(warning, "warning");
+      // A project's file can hold thousands of wrong values.
+      for (const warning of warnings.slice(0, MAX_CONFIG_WARNINGS)) {
+        ui.notify(warning.slice(0, MAX_CONFIG_WARNING_LENGTH), "warning");
+      }
+      const more = warnings.length - MAX_CONFIG_WARNINGS;
+      if (more > 0) {
+        ui.notify(
+          `navigate_tree: ${more} more problem${more === 1 ? "" : "s"} in its settings not shown.`,
+          "warning",
+        );
+      }
     }
   });
 
@@ -5147,7 +5178,8 @@ export function createNavigateTreeCore(
             if (ready) sendIdleRewind(state, minutes, ready, hasUI);
           }, IDLE_REWIND_CONFIRM_DELAY_MS);
         },
-        Math.max(0, due - now()),
+        // A longer delay overflows, and the timer would fire at once.
+        Math.min(Math.max(0, due - now()), MAX_TIMER_MS),
       );
     })().catch(() => {
       // Never throw into pi's event loop.

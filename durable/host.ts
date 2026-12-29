@@ -95,7 +95,7 @@ export interface TreeHost {
     id: number,
     name: "tree-navigator.json" | "background-work.json",
   ): Promise<string | undefined>;
-  /** A chat without a person: no notices, and no idle rewind. */
+  /** A chat without a person: no notices, and no idle rewind but with the mode "always". */
   isSubagent(id: number): Promise<boolean>;
   /** What the person typed, where the app stores more around it. */
   said?(input: StoredInput, content: unknown): string | undefined;

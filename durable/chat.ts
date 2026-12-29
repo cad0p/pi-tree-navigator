@@ -599,19 +599,27 @@ export class Chat {
   /** The core loads tree-navigator.json when a session starts: true when the folder's is another one since. */
   async #readFolderTree(): Promise<boolean> {
     const before = this.#folderTree;
-    this.#folderTree = await this.#host.folderFile?.(
-      this.id,
-      "tree-navigator.json",
-    );
+    this.#folderTree = await this.#folderFile("tree-navigator.json");
     return this.#folderTree !== before;
   }
 
   /** The core asks for the wait without waiting, so the file is read ahead. */
   async #readFolderWait(): Promise<void> {
-    this.#folderWait = await this.#host.folderFile?.(
-      this.id,
-      "background-work.json",
-    );
+    this.#folderWait = await this.#folderFile("background-work.json");
+  }
+
+  /** A file the app can't read doesn't count, and never keeps the chat from starting. */
+  async #folderFile(
+    name: Parameters<NonNullable<TreeHost["folderFile"]>>[1],
+  ): Promise<string | undefined> {
+    try {
+      return await this.#host.folderFile?.(this.id, name);
+    } catch (error) {
+      this.#host.log(
+        `navigate_tree: the folder's ${name} of chat ${this.id} could not be read: ${String(error)}`,
+      );
+      return undefined;
+    }
   }
 
   /** That reader would open the folder's own file here, where the host reads it. */
