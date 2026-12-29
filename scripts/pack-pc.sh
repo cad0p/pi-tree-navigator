@@ -31,12 +31,15 @@ rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
 # A Pi Roam plugin may not read import.meta; nothing here loads a file by it.
 banner='import { createRequire as requireOf } from "node:module"; const require = requireOf("file:///");'
 for name in pi roam-accounts export-tools; do
+  # The rows of the other extensions take one thing from pi's package, how a key is called: the whole package stays out.
+  own=()
+  [[ $name != export-tools ]] || own=(--alias:@earendil-works/pi-coding-agent=./node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/keybinding-hints.js)
   rm "$stage/durable/$name.ts"
   node_modules/.bin/esbuild "durable/$name.ts" --bundle --platform=node --format=esm --target=node22 \
     '--external:../extensions/*' "--banner:js=$banner" \
     '--define:import.meta.url="file:///pi-tree-navigator/pi.js"' \
     --alias:@earendil-works/pi-ai/compat=./scripts/not-bundled.mjs \
-    --alias:undici=./scripts/not-bundled.mjs --alias:cross-spawn=./scripts/not-bundled.mjs \
+    --alias:undici=./scripts/not-bundled.mjs --alias:cross-spawn=./scripts/not-bundled.mjs "${own[@]}" \
     --log-level=warning --outfile="$stage/durable/$name.js"
   sed -i "s#/$name\.ts\"#/$name.js\"#" "$stage/worker.ts" "$stage"/durable/*.ts
 done

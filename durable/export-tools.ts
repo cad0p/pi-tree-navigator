@@ -1,9 +1,21 @@
 /**
  * Draws tool calls for the export page as the pi CLI does, with the CLI's own
  * code: the page itself draws only bash, read, write, edit and ls. Known here
- * are pi's own tools, so its script tool too; the page shows a call of another
- * extension's tool as plain text. scripts/pack-pc.sh bundles this file.
+ * are pi's own tools, its script tool, and the tools of the two extensions
+ * below; the page shows a call of any other tool as plain text.
+ * scripts/pack-pc.sh bundles this file.
  */
+import {
+  KeybindingsManager,
+  setKeybindings,
+  Text,
+} from "@earendil-works/pi-tui";
+import { KB_RENDERERS } from "../node_modules/@cad0p/pi-napkin/extensions/napkin-context/renderers.ts";
+import { DEFAULT_AGENTS } from "../node_modules/@cad0p/pi-subagents-tintinweb/src/shared/default-agents.ts";
+import {
+  agentRenderers,
+  sendMessageRenderers,
+} from "../node_modules/@cad0p/pi-subagents-tintinweb/src/ui/tool-renderers.ts";
 import { createToolHtmlRenderer } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/export-html/tool-renderer.js";
 import { createAllToolRenderers } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/tools/renderers/index.js";
 import { codemodeRenderers } from "../node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/renderer.js";
@@ -17,10 +29,37 @@ type Renderers = ReturnType<
   Parameters<typeof createToolHtmlRenderer>[0]["getToolRenderers"]
 >;
 
+// A cut output says how to see the rest: here with a click, as the page's own words say.
+setKeybindings(
+  new KeybindingsManager({
+    "app.tools.expand": { defaultKeys: "click" as "o" },
+  }),
+);
+
 const DRAWN_BY_PAGE = new Set(["bash", "read", "write", "edit", "ls"]);
 const RENDERERS = new Map<string, unknown>(
-  Object.entries({ ...createAllToolRenderers(), codemode: codemodeRenderers }),
+  Object.entries({
+    ...createAllToolRenderers(),
+    codemode: codemodeRenderers,
+    // A person's own agent goes by its file's name: its display name isn't here.
+    Agent: agentRenderers(
+      (type) => DEFAULT_AGENTS.get(type)?.displayName ?? type,
+    ),
+    SendMessage: sendMessageRenderers(() => undefined),
+    ...KB_RENDERERS,
+  }),
 );
+
+/** A tool's renderers. The call is drawn as not started, or a search or a script would say that it took 0.0s. */
+function renderersOf(name: string): Renderers {
+  const own = RENDERERS.get(name) as NonNullable<Renderers>;
+  return {
+    ...own,
+    renderCall: (args, theme, context) =>
+      own.renderCall?.(args, theme, { ...context, executionStarted: false }) ??
+      new Text(name),
+  };
+}
 
 /** Marks a colour by its place in the list: rgb(1,0,place). */
 const MARK = /rgb\(1,0,(\d+)\)/g;
@@ -57,7 +96,7 @@ export function toolDrawer(names: readonly string[]): DrawCall {
     // The highlighter reads the theme from here.
     setThemeInstance(theme);
     const drawer = createToolHtmlRenderer({
-      getToolRenderers: (name) => RENDERERS.get(name) as Renderers,
+      getToolRenderers: renderersOf,
       theme,
       cwd: "/",
     });
