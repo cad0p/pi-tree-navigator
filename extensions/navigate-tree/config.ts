@@ -560,6 +560,8 @@ export async function loadTreeNavigatorConfig(opts: {
   agentDir: string;
   projectPath: string;
   projectTrusted: boolean;
+  /** The project file's text, where the host has read it: `projectPath` is then only named, never opened. */
+  projectText?: string;
   readFile?: (path: string) => Promise<string>;
 }): Promise<{
   config: {
@@ -587,7 +589,7 @@ export async function loadTreeNavigatorConfig(opts: {
     const projectResult = await loadLayer(
       "project",
       opts.projectPath,
-      readFile,
+      async (path) => opts.projectText ?? (await readFile(path)),
     );
     warnings.push(...projectResult.warnings);
     projectLayer = projectResult.layer;

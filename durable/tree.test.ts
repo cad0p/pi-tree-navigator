@@ -53,6 +53,10 @@ async function open(
   compaction: Record<string, unknown> = { enabled: false },
   more: {
     said?: HarnessHost["said"];
+    folderFile?: HarnessHost["folderFile"];
+    notify?: HarnessHost["notify"];
+    /** A model whose cache is worth something, so that an idle chat is rewound. */
+    priced?: boolean;
     tool?: ToolRegistration;
     /** A part of the system prompt, asked for at every request. */
     part?: () => string;
@@ -61,9 +65,21 @@ async function open(
   const agentDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
   // As Pi Roam sets it: what waits goes together.
-  const settings = () => ({ compaction, followUpMode: "all" as const });
+  const settings = () => ({
+    compaction,
+    followUpMode: "all" as const,
+    ...(more.priced && { cacheWarming: "idle" }),
+  });
+  const cost = { input: 1_000, output: 1, cacheRead: 100, cacheWrite: 1_250 };
   const faux = fauxProvider({
-    models: [{ id: "m", contextWindow: 200_000, maxTokens: 1_000 }],
+    models: [
+      {
+        id: "m",
+        contextWindow: 200_000,
+        maxTokens: 1_000,
+        ...(more.priced && { cost }),
+      },
+    ],
   });
   const models = createModels();
   models.setProvider(faux.provider);
@@ -86,9 +102,10 @@ async function open(
       context,
       harness: () => harness,
       readEnv: () => undefined,
-      notify: () => {},
+      notify: more.notify ?? (() => {}),
       log: (text) => logs.push(text),
       said: more.said,
+      folderFile: more.folderFile,
       docs: { live: LiveDoc, inbox: InboxDoc },
     },
     bindCore({ agentDir, settings }),
@@ -121,8 +138,14 @@ async function open(
   return { root, chat, script, requests, logs, close };
 }
 
-async function say(root: Conversation, content: string) {
-  const submission = await root.submit({ type: "input", content }, context);
+async function say(root: Conversation, content: string, author?: string) {
+  const entry = author && {
+    entry: { kind: "pi.harness.input", data: { author: { kind: author } } },
+  };
+  const submission = await root.submit(
+    { type: "input", content, ...entry },
+    context,
+  );
   return await submission.wait(context);
 }
 
@@ -746,5 +769,95 @@ describe("a person in the tree", () => {
     });
     assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
     assert.deepEqual(await asks(opened, "on"), [...pairs(1, 3), "on"]);
+  });
+});
+
+describe("the settings of a chat's folder", () => {
+  it("count from the next run once the app answers their text", async () => {
+    let text: string | undefined;
+    const asked: unknown[] = [];
+    const notices: string[] = [];
+    const opened = await open(undefined, undefined, {
+      folderFile: async (id, name) => {
+        asked.push([id, name]);
+        return name === "tree-navigator.json" ? text : undefined;
+      },
+      notify: (_id, line) => notices.push(line),
+    });
+    const { root, script } = opened;
+    const run = async (question: string) => {
+      script(fauxAssistantMessage("done"));
+      await say(root, question);
+      await root.waitForIdle(context);
+    };
+    await run("one");
+    assert.deepEqual(notices, []);
+    assert.deepEqual(asked[0], [root.id, "tree-navigator.json"]);
+    // A value the core refuses, so that it says which file it read.
+    text = '{ "maxAnchors": "many" }';
+    await run("two");
+    assert.equal(notices.length, 1);
+    assert.match(notices[0] ?? "", /invalid maxAnchors in project config/);
+    // The same text again loads nothing anew.
+    await run("three");
+    assert.equal(notices.length, 1);
+    // A file full of wrong values doesn't fill the chat with notices.
+    const wrong = Array.from({ length: 500 }, (_, i) => [`p/${i}`, 1]);
+    text = JSON.stringify({ modelOverrides: Object.fromEntries(wrong) });
+    await run("four");
+    assert.equal(notices.length, 1 + 21);
+    assert.match(notices.at(-1) ?? "", /480 more problems/);
+    assert.deepEqual(opened.logs, []);
+  });
+
+  it("don't let one idle turn follow another when they change at every run", async () => {
+    let reads = 0;
+    const opened = await open(undefined, undefined, {
+      priced: true,
+      folderFile: async (_id, name) =>
+        name === "tree-navigator.json"
+          ? `{ "maxAnchors": ${10 + reads++} }`
+          : '{ "maxBackgroundWait": 0.005 }',
+    });
+    const { root, script, requests } = opened;
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", { action: "anchor", name: "start" }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("filler ".repeat(6_000)),
+      ...Array.from({ length: 6 }, () => fauxAssistantMessage("no rewind")),
+    );
+    await say(root, "the task", "person");
+    await say(root, "go on", "person");
+    await until(async () => requests.length > 3);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    assert.equal(requests.length, 4);
+    assert.deepEqual(opened.logs, []);
+  });
+
+  it("start the chat when they can't be read, and a very long wait doesn't end at once", async () => {
+    const opened = await open(undefined, undefined, {
+      priced: true,
+      folderFile: async (_id, name) => {
+        if (name === "tree-navigator.json") throw new Error("gone");
+        return '{ "maxBackgroundWait": 36000 }';
+      },
+    });
+    const { root, script, requests } = opened;
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", { action: "anchor", name: "start" }),
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("filler ".repeat(6_000)),
+      fauxAssistantMessage("read it"),
+      fauxAssistantMessage("an idle turn"),
+    );
+    await say(root, "the task", "person");
+    await say(root, "go on", "person");
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    assert.equal(requests.length, 3);
+    assert.match(opened.logs[0] ?? "", /tree-navigator.json .* gone/);
   });
 });

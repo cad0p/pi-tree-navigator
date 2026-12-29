@@ -17,6 +17,7 @@ import {
 import {
   type ConversationKey,
   conversationId,
+  conversationKey,
   inputAuthor,
   inputMentions,
   saidParts,
@@ -66,6 +67,13 @@ const context = BACKGROUND_CONTEXT;
 function log(message: string): void {
   reportError(message, new Error(message), context);
 }
+
+const FOLDER_FILE = Symbol.for("pc.subagents.project-file");
+type FolderFile = (
+  conversation: ConversationKey,
+  name: string,
+  context: Context,
+) => Promise<string | undefined>;
 
 // Where Pi Roam's own unit binds the person's pi files.
 const agentDir = join(homedir(), ".config", "pi");
@@ -243,6 +251,13 @@ export default defineFacet((host) => {
         },
         log,
         said,
+        // pc-subagents reads it on the chat's machine, after the person's yes to the folder.
+        folderFile: async (id, name) =>
+          (globalThis as { [FOLDER_FILE]?: FolderFile })[FOLDER_FILE]?.(
+            conversationKey(id as never),
+            name,
+            context,
+          ),
         docs: { live: LiveDoc, inbox: InboxDoc },
         recordUsage: (tx, id, model, usage) =>
           recordUsage(tx, id, "models", `${model.provider}/${model.id}`, usage),

@@ -10,6 +10,8 @@
  * answer a reply (a summary, an overflow), the reply is stored as one hidden
  * call (`hideReply`), and its round is the turn's end.
  */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type {
   Api,
@@ -317,8 +319,10 @@ export class Chat {
   #idleDue: number | undefined;
   /** A run ended in this process, so the core has armed what there is to arm. */
   #settledHere = false;
-  /** Whether the chat's folder is trusted; asked again before every event. */
-  #trusted = false;
+  /** The folder's own tree-navigator.json, as the core last loaded it. */
+  #folderTree: string | undefined;
+  /** The folder's own background-work.json, read before the idle timer is set. */
+  #folderWait: string | undefined;
   /** The idle rewind a restart interrupted: due now, or skipped with `cold`. */
   #resumed: { readonly cold: string | undefined } | undefined;
   /** The core sets its second, short timer while its first one fires. */
@@ -340,6 +344,7 @@ export class Chat {
         sessionIdentityForms: (sm) => [sm.getSessionId()],
       }),
       said: (entry) => this.#said(entry),
+      projectConfig: () => this.#folderTree,
       setTimer: (fn, ms) => this.#setTimer(fn, ms),
       clearTimer: (handle) => {
         if ((handle as { clear(): void } | undefined)?.clear) {
@@ -569,7 +574,7 @@ export class Chat {
       const reply = this.#lastReply()?.entry.message;
       const model = this.#model;
       if (!reply || !model) return undefined;
-      await this.#askTrust();
+      await this.#readFolderWait();
       const { maxBackgroundWait: wait } = this.#waitPolicy({
         cwd: this.#mirror.sm.getCwd(),
         model,
@@ -591,17 +596,46 @@ export class Chat {
     });
   }
 
-  async #askTrust(): Promise<void> {
-    this.#trusted = await this.#host.isFolderTrusted(this.#mirror.sm.getCwd());
+  /** The core loads tree-navigator.json when a session starts: true when the folder's is another one since. */
+  async #readFolderTree(): Promise<boolean> {
+    const before = this.#folderTree;
+    this.#folderTree = await this.#folderFile("tree-navigator.json");
+    return this.#folderTree !== before;
   }
 
-  /** That reader takes a folder's own file without asking, so it is told here. */
+  /** The core asks for the wait without waiting, so the file is read ahead. */
+  async #readFolderWait(): Promise<void> {
+    this.#folderWait = await this.#folderFile("background-work.json");
+  }
+
+  /** A file the app can't read doesn't count, and never keeps the chat from starting. */
+  async #folderFile(
+    name: Parameters<NonNullable<TreeHost["folderFile"]>>[1],
+  ): Promise<string | undefined> {
+    try {
+      return await this.#host.folderFile?.(this.id, name);
+    } catch (error) {
+      this.#host.log(
+        `navigate_tree: the folder's ${name} of chat ${this.id} could not be read: ${String(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /** That reader would open the folder's own file here, where the host reads it. */
   #waitPolicy(
     options: Parameters<ChatKit["readBackgroundWorkPolicy"]>[0],
   ): ReturnType<ChatKit["readBackgroundWorkPolicy"]> {
-    return this.#kit.readBackgroundWorkPolicy(
-      this.#trusted ? options : { ...options, cwd: this.#host.agentDir },
-    );
+    const cwd = this.#host.agentDir;
+    const own = join(cwd, ".pi", "background-work.json");
+    return this.#kit.readBackgroundWorkPolicy({
+      ...options,
+      cwd,
+      readFile: (path) => {
+        if (path === own) return this.#folderWait ?? null;
+        return existsSync(path) ? readFileSync(path, "utf8") : null;
+      },
+    });
   }
 
   /** The core's words, with the person's name for the model's provider. */
@@ -637,7 +671,7 @@ export class Chat {
           self.#host.notify(self.id, self.#named(text), level),
       },
       signal: this.#signal,
-      isProjectTrusted: () => this.#trusted,
+      isProjectTrusted: () => this.#folderTree !== undefined,
       isIdle: () => !self.#running,
       hasPendingMessages: () => self.#idle.busy,
       getContextUsage: () =>
@@ -649,7 +683,6 @@ export class Chat {
 
   /** Send an event to every handler; the last answer that is one wins. */
   async #emit(type: string, event: Record<string, unknown>): Promise<Result> {
-    await this.#askTrust();
     const ctx = this.#ctx(type);
     let result: Result;
     for (const handler of this.#handlers.get(type) ?? []) {
@@ -710,6 +743,7 @@ export class Chat {
       this.#started = true;
       this.#subagent = await this.#host.isSubagent(this.id);
       this.#turnSeen = this.#lastReply()?.native ?? 0;
+      await this.#readFolderTree();
       await this.#emit("session_start", { reason: "startup" });
       return;
     }
@@ -790,6 +824,7 @@ export class Chat {
   ): Promise<Message[] | undefined> {
     return this.#safely("preparing a request", async () => {
       this.#signal = door.signal;
+      const started = this.#started;
       await this.#sync(door);
       this.#resumed = undefined;
       if (!this.#running) {
@@ -798,6 +833,10 @@ export class Chat {
         this.#letFail = false;
         this.#steers = [];
         if (!this.#continuing) {
+          // As the CLI's /reload, which an app doesn't have.
+          if (started && (await this.#readFolderTree())) {
+            await this.#emit("session_start", { reason: "reload" });
+          }
           await this.#emit("before_agent_start", {
             systemPromptOptions: { selectedTools: tools, sections: {} },
           });
@@ -1047,6 +1086,7 @@ export class Chat {
       }
       this.#resumed = undefined;
       this.#settledHere = true;
+      await this.#readFolderWait();
       await this.#emit("agent_settled", { aborted });
       await this.#save(door);
     }) as Promise<void>;

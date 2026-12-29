@@ -3,5 +3,5 @@ allowBuilds:
   esbuild: false
   protobufjs: false
 minimumReleaseAgeExclude:
-  - '@cad0p/pi-background-work@0.0.2-20261224.0'
+  - '@cad0p/pi-background-work@0.0.2-20261229.1'
   - '@cad0p/pi-fallback-provider@0.2.0-20261224.0'
