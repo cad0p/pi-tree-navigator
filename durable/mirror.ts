@@ -95,8 +95,8 @@ export interface StoredInput {
   /** When it was placed in the chat, in milliseconds. */
   readonly placedAt: number;
   /**
-   * It was sent no earlier than this. One that waited in the queue has the
-   * time of the input that began the work it waited for: Durable keeps no
+   * It was sent no earlier than this. One that may have waited in the queue
+   * has the time of the newest input that surely did not: Durable keeps no
    * other.
    */
   readonly sentAfter: number;
@@ -216,8 +216,13 @@ export class Mirror {
   readonly #edited = new Map<number, string>();
   /** Another writer's message, by the pi entry id of each of its messages. */
   readonly #inputs = new Map<string, StoredInput>();
-  /** When the newest input came that waited for nothing. */
-  #began = -Infinity;
+  /** The newest input that waited for nothing, when it came, and when the one before it did. */
+  #began = { id: "", at: -Infinity, before: -Infinity };
+  /**
+   * Nothing for the model since an answer that ended well: only then is the
+   * queue surely empty. A run that failed keeps it.
+   */
+  #atRest = true;
   readonly #asides: Aside[] = [];
   readonly #heads: { id: number; head: number }[] = [];
   /** The model messages of another writer's compaction, by its pi entry id. */
@@ -340,6 +345,8 @@ export class Mirror {
   }): void {
     if (entry.model && entry.model.length > 0) {
       this.#withModel.push({ id: entry.id, head: entry.head !== undefined });
+      const last = entry.model.at(-1);
+      this.#atRest = last?.role === "assistant" && last.stopReason === "stop";
     }
     if (entry.head !== undefined) {
       this.#heads.push({ id: entry.id, head: entry.head });
@@ -444,8 +451,19 @@ export class Mirror {
         if (message.role === "user") {
           const { kind, data } = entry;
           const placedAt = message.timestamp;
-          if (entry.byTaskId === undefined) this.#began = placedAt;
-          const sentAfter = this.#began;
+          const began = this.#began;
+          if (placedAt === began.at && entry.byTaskId === undefined) {
+            // Two at once: the one before had waited, for this one or with it.
+            this.#began = { ...began, at: began.before };
+            const waited = this.#inputs.get(began.id);
+            if (waited) {
+              const sentAfter = began.before;
+              this.#inputs.set(began.id, { ...waited, sentAfter });
+            }
+          } else if (entry.byTaskId === undefined && this.#atRest) {
+            this.#began = { id, at: placedAt, before: began.at };
+          }
+          const sentAfter = this.#began.at;
           this.#inputs.set(id, { kind, data, placedAt, sentAfter });
         }
       });

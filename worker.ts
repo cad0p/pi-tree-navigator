@@ -96,12 +96,12 @@ const PLACES = new Set<string>([SessionMention.name, WorkspaceMention.name]);
 /** How long one piece of a download may read again what was mentioned. */
 const AGAIN_MS = 10_000;
 
-/** What a mention added, without the hint that it is on another machine than the tools: they may have moved. */
+/** What a mention added, without its number and the hint that it is on another machine than the tools: they may have moved. */
 const added = (parts: readonly Part[]) =>
   JSON.stringify(
     parts.map((part, i) =>
       i === 0
-        ? { ...part, text: part.text?.replace(/ note="[^"]*"/, "") }
+        ? { ...part, text: part.text?.replace(/ (?:n|note)="[^"]*"/g, "") }
         : part,
     ),
   );
