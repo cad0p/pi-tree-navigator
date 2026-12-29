@@ -41,7 +41,7 @@ import { fieldKey, focusField, giveBack, onTaken } from "./composer.ts";
 import type { MoveAnswer } from "./durable/chat.ts";
 import type { TreeFilter, TreeRow, TreeView } from "./durable/tree.ts";
 import { foldRows, type Shown } from "./folds.ts";
-import { onForkAsk, takeForkAsk } from "./fork-ask.ts";
+import { askForTree, onForkAsk, takeForkAsk } from "./fork-ask.ts";
 import { messages } from "./messages.ts";
 import styles from "./pane.module.css";
 import { TreeRemote } from "./remote.ts";
@@ -253,11 +253,16 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
     setAsked("");
     setSaid(words);
     setCopied(undefined);
+    // The fork is done: the next time this pane is drawn it is the whole tree again.
+    askForTree(session);
+    setFork(false);
     // The person's own words go back into the box, as pi's terminal does. Someone
-    // else's unsent words are never taken away: the pane says so, with Copy.
+    // else's unsent words are never taken away: then the pane stays, so the line and
+    // its Copy are there to be read, instead of closing over them.
     if (text && !giveBack(session, conversation, text)) {
       setSaid(t("boxTaken"));
       setCopied(text);
+      return;
     }
     toChat();
   };
@@ -307,7 +312,18 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
           rootClassName={styles.search}
           value={typed}
         />
-        {fork ? null : (
+        {fork ? (
+          <Button
+            hierarchy="tertiary"
+            onClick={() => {
+              askForTree(session);
+              setPicked(undefined);
+              setFolded(NONE);
+            }}
+          >
+            {t("allRows")}
+          </Button>
+        ) : (
           <FilterPicker
             onPick={(next) => {
               setFilter(next);

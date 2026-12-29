@@ -1,27 +1,24 @@
 /**
  * The fork list, asked for from outside the pane: pi's `doubleEscapeAction: "fork"`
  * and a "/" name both open the tree on the person's own messages, and the pane is
- * the one part that can draw them. An ask names the chat it is for: two chats side by
- * side never flip together, and an ask a pane drew is not left waiting for the next one.
+ * the one part that can draw them. An ask names the chat it is for, so two chats side
+ * by side never flip together; and it lasts until the pane that drew it goes away or
+ * the person asks for the whole tree, so a pane that is drawn again (Pi Roam rebuilds
+ * it when an answer lands) comes back as the list they asked for, not as the tree.
  */
 
-/** The ask no pane has drawn yet: the chat it is for, and which list.
- * `undefined` once a pane for that chat has drawn it. */
-let pending: { session: string; fork: boolean } | undefined;
+/** The ask standing for a chat, until its pane goes away or the whole tree is asked for. */
+const pending = new Map<string, boolean>();
 const listeners = new Map<
   symbol,
   { session: string; tell: (fork: boolean) => void }
 >();
 
 function ask(session: string, fork: boolean): void {
-  let drawn = false;
+  pending.set(session, fork);
   for (const each of listeners.values()) {
-    if (each.session !== session) continue;
-    each.tell(fork);
-    drawn = true;
+    if (each.session === session) each.tell(fork);
   }
-  // A pane that drew it is the only one that needed it.
-  pending = drawn ? undefined : { session, fork };
 }
 
 /** Open the pane on the person's own messages, to fork from one. */
@@ -34,12 +31,14 @@ export function askForTree(session: string): void {
   ask(session, false);
 }
 
-/** The ask a pane of `session` that has just appeared must draw; undefined when none waits. */
+/** What a pane of `session` that has just appeared must draw; undefined when nothing was asked. */
 export function takeForkAsk(session: string): boolean | undefined {
-  if (pending?.session !== session) return undefined;
-  const asked = pending.fork;
-  pending = undefined;
-  return asked;
+  return pending.get(session);
+}
+
+/** The pane of `session` is gone: the ask was for it, not for the next one. */
+export function forgetForkAsk(session: string): void {
+  pending.delete(session);
 }
 
 /** Told while a pane of `session` is on screen, so an ask reaches one already open. */
