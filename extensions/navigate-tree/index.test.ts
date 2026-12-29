@@ -5603,6 +5603,19 @@ describe("rewind message copy (byte-exact)", () => {
       retained: undefined,
       nextStep: undefined,
     });
+    // What the host says a person typed; a picture alone is no quote.
+    const typed = collectRewindDoneFacts(
+      [user("c1", "<sender/>x", "t1"), user("c2", "<sender/>", "t2")],
+      [],
+      "rw",
+      "",
+      (entry) =>
+        String((entry as { message: { content: unknown } }).message.content)
+          .split("/>")
+          .at(-1),
+    );
+    assert.deepEqual(typed.latest, { text: "x", timestamp: "t1", id: "c1" });
+    assert.equal(typed.previous, undefined);
     // Without the rewind entry among the collapsed ones, all of them count.
     assert.deepEqual(
       collectRewindDoneFacts([user("c1", "x", "t1")], [], "rw", ""),
