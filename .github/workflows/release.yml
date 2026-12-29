@@ -13,12 +13,26 @@ jobs:
   release:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.release.outputs.version }}
-      has_changes: ${{ steps.release.outputs.has_changes }}
+      version: ${{ steps.official.outputs.version || steps.release.outputs.version }}
+      has_changes: ${{ steps.official.outputs.version != '' || steps.release.outputs.has_changes == 'true' }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # An official version (package.json's own, not tagged yet) is not the action's to look at: with
+      # skip_release it reads the changes since that version's tag, which only the `package` job makes.
+      - id: official
+        if: github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version package.json)
+          if ! git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
       # The version only: a published release takes no more files, so the
       # `package` job makes the release with the archive in it.
       - id: release
+        if: steps.official.outputs.version == ''
         uses: cad0p/semver-calver-release/release@v1
         with:
           skip_release: true
@@ -54,9 +68,15 @@ jobs:
           git tag "$tag"
           git push origin "$tag"
           # A version with a date is a prerelease.
-          kind=()
-          case "$VERSION" in *-*) kind=(--prerelease) ;; esac
-          gh release create "$tag" --draft --title "$tag" --generate-notes "${kind[@]}"
+          kind=(--generate-notes)
+          case "$VERSION" in
+          *-*) kind+=(--prerelease) ;;
+          *) # An official version has its notes in CHANGELOG.md, under its own heading.
+            awk -v h="## [$VERSION]" 'index($0, "## [") == 1 { on = index($0, h) == 1 } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+            if [ -s "$RUNNER_TEMP/notes.md" ]; then kind=(--notes-file "$RUNNER_TEMP/notes.md"); fi
+            ;;
+          esac
+          gh release create "$tag" --draft --title "$tag" "${kind[@]}"
           gh release upload "$tag" dist-pc/*.tar.gz dist-pc/*.tar.gz.sha256
           gh release edit "$tag" --draft=false
 
