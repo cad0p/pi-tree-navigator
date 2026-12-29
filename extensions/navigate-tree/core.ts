@@ -2634,6 +2634,8 @@ export interface BackgroundWorkApi {
   readBackgroundWorkPolicy(options: {
     cwd: string;
     model?: { promptCache?: { short?: number; long?: number } };
+    /** The text of a file, or null when there is none. */
+    readFile?: (path: string) => string | null;
   }): {
     policy: { maxBackgroundWait: number };
   };
@@ -2655,6 +2657,8 @@ export interface NavigateTreeDeps {
   now?: () => number;
   /** The words of a person's message, where the host keeps more than those in it. */
   said?: (entry: SessionEntry) => string | undefined;
+  /** The text of a trusted project's tree-navigator.json, where the host reads it. */
+  projectConfig?: () => string | undefined;
 }
 
 /**
@@ -4376,6 +4380,7 @@ export function createNavigateTreeCore(
         agentDir,
         projectPath: join(cwd, CONFIG_DIR_NAME, TREE_NAVIGATOR_CONFIG_FILENAME),
         projectTrusted,
+        projectText: deps.projectConfig?.(),
       });
       reserve = loaded.config.rewindHintReserveTokens;
       byModel = loaded.config.rewindHintModelReserveTokens;

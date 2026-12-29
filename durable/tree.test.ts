@@ -53,6 +53,8 @@ async function open(
   compaction: Record<string, unknown> = { enabled: false },
   more: {
     said?: HarnessHost["said"];
+    folderFile?: HarnessHost["folderFile"];
+    notify?: HarnessHost["notify"];
     tool?: ToolRegistration;
     /** A part of the system prompt, asked for at every request. */
     part?: () => string;
@@ -86,9 +88,10 @@ async function open(
       context,
       harness: () => harness,
       readEnv: () => undefined,
-      notify: () => {},
+      notify: more.notify ?? (() => {}),
       log: (text) => logs.push(text),
       said: more.said,
+      folderFile: more.folderFile,
       docs: { live: LiveDoc, inbox: InboxDoc },
     },
     bindCore({ agentDir, settings }),
@@ -746,5 +749,38 @@ describe("a person in the tree", () => {
     });
     assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
     assert.deepEqual(await asks(opened, "on"), [...pairs(1, 3), "on"]);
+  });
+});
+
+describe("the settings of a chat's folder", () => {
+  it("count from the next run once the app answers their text", async () => {
+    let text: string | undefined;
+    const asked: unknown[] = [];
+    const notices: string[] = [];
+    const opened = await open(undefined, undefined, {
+      folderFile: async (id, name) => {
+        asked.push([id, name]);
+        return name === "tree-navigator.json" ? text : undefined;
+      },
+      notify: (_id, line) => notices.push(line),
+    });
+    const { root, script } = opened;
+    const run = async (question: string) => {
+      script(fauxAssistantMessage("done"));
+      await say(root, question);
+      await root.waitForIdle(context);
+    };
+    await run("one");
+    assert.deepEqual(notices, []);
+    assert.deepEqual(asked[0], [root.id, "tree-navigator.json"]);
+    // A value the core refuses, so that it says which file it read.
+    text = '{ "maxAnchors": "many" }';
+    await run("two");
+    assert.equal(notices.length, 1);
+    assert.match(notices[0] ?? "", /invalid maxAnchors in project config/);
+    // The same text again loads nothing anew.
+    await run("three");
+    assert.equal(notices.length, 1);
+    assert.deepEqual(opened.logs, []);
   });
 });

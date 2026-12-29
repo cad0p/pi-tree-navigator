@@ -86,8 +86,15 @@ export interface TreeHost {
   aliases?(): Readonly<Record<string, string>>;
   /** Background work that can still wake this chat: timers, agents. */
   pendingWork(id: number): Promise<number>;
-  /** Whether the person trusts a chat's folder, so its own settings count. */
-  isFolderTrusted(folder: string): Promise<boolean>;
+  /**
+   * The text of a settings file in the `.pi` of the chat's folder; undefined
+   * when there is none, or the person hasn't let that folder bring settings.
+   * An app without that question leaves this out: no folder's settings count.
+   */
+  folderFile?(
+    id: number,
+    name: "tree-navigator.json" | "background-work.json",
+  ): Promise<string | undefined>;
   /** A chat without a person: no notices, and no idle rewind. */
   isSubagent(id: number): Promise<boolean>;
   /** What the person typed, where the app stores more around it. */

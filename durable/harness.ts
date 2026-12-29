@@ -36,7 +36,7 @@ import { writerOf } from "./writer.ts";
 export interface HarnessHost
   extends Omit<
     TreeHost,
-    "chat" | "pendingWork" | "isSubagent" | "isPersonInput" | "isFolderTrusted"
+    "chat" | "pendingWork" | "isSubagent" | "isPersonInput"
   > {
   /** The open Harness; undefined before it opens and after it closes. */
   harness(): Harness | undefined;
@@ -64,14 +64,6 @@ const PERSON_KINDS = new Set(["pi.user", "pc.memberframe.input", "pc.steer"]);
 export function isPersonInput({ kind, data }: NativeEntry): boolean {
   const author = (data as { author?: { kind?: unknown } } | undefined)?.author;
   return author ? author.kind === "person" : PERSON_KINDS.has(kind);
-}
-
-/**
- * Whether the person trusts this folder, so that its `.pi` settings count.
- * Neither app asks that question yet, so only the person's own files count.
- */
-export async function isFolderTrusted(_folder: string): Promise<boolean> {
-  return false;
 }
 
 /** settings.json in `agentDir`; a missing or broken file has no settings. */
@@ -149,7 +141,7 @@ export function createTreeHost(
     aliases: () => app.aliases?.() ?? {},
     said: (input, content) => app.said?.(input, content),
     isPersonInput,
-    isFolderTrusted,
+    folderFile: async (id, name) => app.folderFile?.(id, name),
     notify: (id, text, level) => app.notify(id, text, level),
     log: (message) => app.log(message),
 
