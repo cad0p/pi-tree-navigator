@@ -55,6 +55,8 @@ export interface ChatDoor {
   busy(): Promise<boolean>;
   /** A live run. Input also waits without one, after a summary that failed. */
   running(): Promise<boolean>;
+  /** A compaction in the background: it shortens the chat, though no run waits for it. */
+  compacting(): Promise<boolean>;
   /** Stop a compaction in the background; false when there is none. */
   stopCompaction(): Promise<boolean>;
   /** The move whose summary is being written. */

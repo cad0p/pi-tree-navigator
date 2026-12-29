@@ -173,6 +173,10 @@ export function createTreeHost(
         (await harness.inspect(context)).tasks.filter(
           ({ record }) => record.conversationId === chat.id,
         );
+      const compactions = async () =>
+        (await liveTasks()).filter(
+          ({ record }) => record.background && record.kind === "pi.compaction",
+        );
       const moveEnd = async (task: number): Promise<MoveAnswer> => {
         const { state } = await harness.waitForTask<MoveAnswer>(
           task as unknown as TaskId<MoveAnswer>,
@@ -229,11 +233,9 @@ export function createTreeHost(
         running: async () =>
           foreground((await harness.inspect(context)).tasks, chat.id).length >
           0,
+        compacting: async () => (await compactions()).length > 0,
         async stopCompaction() {
-          const live = (await liveTasks()).filter(
-            ({ record }) =>
-              record.background && record.kind === "pi.compaction",
-          );
+          const live = await compactions();
           for (const { record } of live) {
             await harness.abortTask(record.id, context);
             await harness.waitForTask(record.id, context);

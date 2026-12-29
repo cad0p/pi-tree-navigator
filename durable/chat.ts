@@ -532,7 +532,9 @@ export class Chat {
       try {
         await this.#locked(async () => {
           const door = await this.#host.chat(this.id);
-          this.#busy = (await door?.busy()) ?? true;
+          // As in the CLI, a chat that is being compacted isn't idle.
+          this.#busy =
+            !door || (await door.busy()) || (await door.compacting());
         });
       } catch (error) {
         this.#host.log(
@@ -585,7 +587,9 @@ export class Chat {
         const due = this.#idleDue ?? 0;
         return due > now ? due : undefined;
       }
-      if (this.#running || (await door.busy())) return undefined;
+      if (this.#running || (await door.busy()) || (await door.compacting())) {
+        return undefined;
+      }
       await this.#sync(door);
       const reply = this.#lastReply()?.entry.message;
       const model = this.#model;

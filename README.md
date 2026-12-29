@@ -224,7 +224,7 @@ When a session goes idle and the user comes back after the prompt cache expired,
 
 Before sending, these must all hold, checked twice, one second apart (work that ends at that very moment starts its turn first):
 
-- the agent is idle and no message is queued;
+- the agent is idle, no message is queued and the context isn't being compacted;
 - `navigate_tree` is active, no rewind is in flight, there is an anchor, and a rewind to the oldest anchor would pass the [min-savings floor](#what-you-get);
 - the rewind pays for itself (#157), below.
 

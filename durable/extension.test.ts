@@ -7,10 +7,12 @@ import { afterEach, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Message } from "@earendil-works/pi-ai";
 import {
+  CompactionTask,
   type Conversation,
   createRegistry,
   defineTask,
   Harness,
+  LiveDoc,
   type Storage,
   type TaskId,
 } from "@earendil-works/pi-durable";
@@ -223,7 +225,11 @@ async function open({
   registry.install({ name: "other", tasks: [Work, Owner] });
   const opened = await Harness.open(
     storage ?? new MemoryStorage(),
-    { models, registry, settings: { compaction: { enabled: false } } },
+    {
+      models,
+      registry,
+      settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+    },
     context,
   );
   harness = opened;
@@ -264,8 +270,26 @@ async function open({
         { ownership: { kind: "task", taskId } },
       );
     }, context);
+  /** The compaction pi starts by itself when the context fills up. */
+  const compact = () =>
+    opened.commit(async (tx) => {
+      const taskId = await tx.createTask(
+        CompactionTask,
+        { reason: "threshold" },
+        {
+          ownership: { kind: "conversation" },
+          conversationId: root.id,
+          background: true,
+        },
+      );
+      const live = await tx.doc(LiveDoc, root.id);
+      live.compactions = [
+        { taskId, trigger: "threshold", blocking: false, attempt: 1 },
+      ];
+    }, context);
   return {
     root,
+    compact,
     script,
     requests,
     logs,
@@ -605,6 +629,29 @@ describe("the extension on pi-durable", () => {
       );
     });
   }
+
+  it("doesn't rewind a chat that is being compacted", async () => {
+    const { root, script, compact, logs } = await open({
+      files: { "background-work.json": { maxBackgroundWait: 0.02 } },
+    });
+    await work({ root, script });
+    script(fauxAssistantMessage("read it"));
+    await say(root, "go on");
+    let end: (() => void) | undefined;
+    script(
+      () =>
+        new Promise((resolve) => {
+          end = () => resolve(fauxAssistantMessage("COMPACTED"));
+        }),
+    );
+    await compact();
+    await until(() => end !== undefined);
+    const before = (await entriesOf(root)).length;
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.equal((await entriesOf(root)).length, before);
+    assert.deepEqual(logs, []);
+    end?.();
+  });
 
   it("rewinds an idle chat once", async () => {
     const { root, script, requests, logs, faux } = await open({
