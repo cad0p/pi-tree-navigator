@@ -1,0 +1,149 @@
+/**
+ * What Pi Roam's export says that pi's page has no place for: who wrote a
+ * message, the contents of what it mentions, and what people said to each
+ * other. Runs in the downloaded page after pi's own script, which it leaves as
+ * it is: it adds to the messages that script draws. durable/export-page.ts
+ * packs it into the page.
+ *
+ * Names and contents come from people: they go in as text, never as HTML.
+ */
+
+export interface MoreMention {
+  readonly label: string;
+  /** null: whoever downloaded the chat may not read it. */
+  readonly parts:
+    | readonly {
+        type: string;
+        text?: string;
+        data?: string;
+        mimeType?: string;
+      }[]
+    | null;
+}
+
+export interface MoreAside {
+  readonly from: string;
+  readonly said: string;
+  readonly sentAt: number;
+}
+
+/** What stands beside an entry of the session, by its id; "" is the chat's start. */
+export type More = Readonly<
+  Record<
+    string,
+    {
+      readonly from?: string;
+      readonly mentions?: readonly MoreMention[];
+      readonly after?: readonly MoreAside[];
+    }
+  >
+>;
+
+const STYLE = `
+.roam-from { font-weight: bold; }
+.roam-mention { margin-top: var(--line-height); color: var(--customMessageText); }
+.roam-mention summary { cursor: pointer; color: var(--customMessageLabel); font-weight: bold; overflow-wrap: anywhere; }
+.roam-mention summary.roam-withheld { cursor: default; list-style: none; font-weight: normal; }
+.roam-mention summary.roam-withheld::-webkit-details-marker { display: none; }
+.roam-mention pre { margin-top: var(--line-height); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.roam-mention img { display: block; margin-top: var(--line-height); max-width: 100%; }
+.roam-aside { border: 1px dashed var(--dim); }
+.roam-aside .roam-said { white-space: pre-wrap; overflow-wrap: anywhere; }
+`;
+
+/** The image types a message can hold; no other makes a data: link. */
+const IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+function element<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const made = document.createElement(tag);
+  if (className) made.className = className;
+  if (text !== undefined) made.textContent = text;
+  return made;
+}
+
+/** The line pi's page has above a message, with the name before the time. */
+function fromLine(from: string, time?: string): HTMLElement {
+  const line = element("div", "message-timestamp");
+  line.append(element("span", "roam-from", from));
+  if (time) line.append(` · ${time}`);
+  return line;
+}
+
+function mentionPart({ label, parts }: MoreMention): HTMLElement {
+  if (!parts) {
+    const line = element("div", "roam-mention");
+    line.textContent = `@${label}: not in this file, because whoever downloaded it can't open it in Pi Roam`;
+    return line;
+  }
+  const fold = element("details", "roam-mention");
+  fold.append(element("summary", "", `@${label}`));
+  for (const { type, text, data, mimeType = "" } of parts) {
+    if (type === "text") fold.append(element("pre", "", text));
+    if (type === "image" && data && IMAGES.has(mimeType)) {
+      const image = element("img", "");
+      image.alt = label;
+      image.src = `data:${mimeType};base64,${data}`;
+      fold.append(image);
+    }
+  }
+  return fold;
+}
+
+function asidePart({ from, said, sentAt }: MoreAside): HTMLElement {
+  const box = element("div", "user-message roam-aside");
+  // As pi's page writes its times.
+  const time = new Date(sentAt).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  box.append(
+    fromLine(`${from} (to the people here, not to the agent)`, time),
+    element("div", "roam-said", said),
+  );
+  return box;
+}
+
+function decorate(more: More, messages: HTMLElement): void {
+  const start = more[""]?.after ?? [];
+  messages.prepend(...start.map(asidePart));
+  for (const [id, { from, mentions = [], after = [] }] of Object.entries(
+    more,
+  )) {
+    const node = id && document.getElementById(`entry-${id}`);
+    if (!node) continue;
+    if (from !== undefined) {
+      const line = node.querySelector(":scope > .message-timestamp");
+      if (line) line.replaceWith(fromLine(from, line.textContent ?? ""));
+      else node.prepend(fromLine(from));
+    }
+    node.append(...mentions.map(mentionPart));
+    node.after(...after.map(asidePart));
+  }
+}
+
+function read(): More {
+  const text = document.getElementById("roam-data")?.textContent?.trim();
+  if (!text) return {};
+  const bytes = Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes)) as More;
+}
+
+const messages = document.getElementById("messages");
+if (messages) {
+  const more = read();
+  document.head.append(element("style", "", STYLE));
+  const draw = () => {
+    decorate(more, messages);
+    // Our own changes are no news.
+    observer.takeRecords();
+  };
+  // pi's script draws all messages anew when the reader picks another branch.
+  const observer = new MutationObserver(draw);
+  observer.observe(messages, { childList: true });
+  draw();
+}

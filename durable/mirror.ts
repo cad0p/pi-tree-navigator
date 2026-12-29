@@ -92,6 +92,19 @@ export interface StoredInput {
   readonly data?: unknown;
 }
 
+/** What a person said to the other people in the chat; the model has no such entry. */
+export interface Aside {
+  /** The pi entry the chat stood on; null is its start. */
+  readonly after: string | null;
+  readonly author: unknown;
+  readonly said: string;
+  /** In milliseconds. */
+  readonly sentAt: number;
+}
+
+/** Pi Roam's kind of such a message. */
+const ASIDE_KIND = "pi.sessions.chat";
+
 /** A move to `target`, or before the first entry with null. */
 export interface Move {
   readonly target: string | null;
@@ -193,6 +206,7 @@ export class Mirror {
   readonly #edited = new Map<number, string>();
   /** Another writer's message, by the pi entry id of each of its messages. */
   readonly #inputs = new Map<string, StoredInput>();
+  readonly #asides: Aside[] = [];
   readonly #heads: { id: number; head: number }[] = [];
   /** The model messages of another writer's compaction, by its pi entry id. */
   readonly #foreign = new Map<string, readonly Message[]>();
@@ -238,6 +252,11 @@ export class Mirror {
   /** The stored form of a pi entry another writer made. */
   input(piId: string): StoredInput | undefined {
     return this.#inputs.get(piId);
+  }
+
+  /** What people said to each other, oldest first. */
+  get asides(): readonly Aside[] {
+    return this.#asides;
   }
 
   #mark(type: string): void {
@@ -344,6 +363,16 @@ export class Mirror {
   /** Another writer's entry. True when it starts a new context. */
   #replayForeign(entry: NativeEntry): boolean {
     let compacted = false;
+    if (entry.kind === ASIDE_KIND) {
+      const { author, said, sentAt } = record(entry.data) ?? {};
+      this.#asides.push({
+        after: this.sm.getLeafId(),
+        author,
+        said: String(said),
+        sentAt: Number(sentAt),
+      });
+      return false;
+    }
     if (entry.head !== undefined) {
       const id = "d" + entry.id;
       const kept = this.sm

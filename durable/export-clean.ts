@@ -1,0 +1,242 @@
+/**
+ * What an app stores around a person's words (who sent them, what was said
+ * meanwhile, the contents of what they mention) taken out of a chat's entries
+ * for a download, and given back beside them as far as the person may have it.
+ */
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { Aside, Mirror, StoredInput } from "./mirror.ts";
+
+export interface Part {
+  readonly type: string;
+  readonly text?: string;
+  readonly data?: string;
+  readonly mimeType?: string;
+}
+
+export interface Mention {
+  readonly type: string;
+  readonly subject: unknown;
+  readonly label: string;
+  /** Its contents as the agent got them; none: nothing was added. */
+  readonly parts: readonly Part[];
+}
+
+/** An input taken apart. */
+export interface Sent {
+  /** Who sent it, as the app has it; undefined: the app itself. */
+  readonly author: unknown;
+  /** Someone else than the person who downloads. */
+  readonly other: boolean;
+  readonly byPerson: boolean;
+  /** What the model reads before the words. */
+  readonly head: readonly Part[];
+  readonly said: readonly Part[];
+  readonly mentions: readonly Mention[];
+}
+
+/** What a download needs of the app, for the person who asks. */
+export interface ExportReader {
+  /** An input taken apart; undefined for a message that is none. */
+  sent(input: StoredInput, content: readonly Part[]): Sent | undefined;
+  /** Whether a message between people is someone else's. */
+  other(author: unknown): boolean;
+  /** Whether that person may read each mention's contents now. */
+  mayRead(mentions: readonly Mention[]): Promise<readonly boolean[]>;
+  /** Whether its contents are worth showing beside its name. */
+  shows(mention: Mention): boolean;
+}
+
+/** What the page shows beside an entry. */
+export interface Note {
+  /** Who sent it, where that is to be said: null is the agent itself. */
+  readonly author?: unknown;
+  /** `parts` null: the person may not read them. */
+  readonly mentions?: readonly {
+    readonly label: string;
+    readonly parts: readonly Part[] | null;
+  }[];
+  /** What people said to each other after it, which no agent answers. */
+  readonly after?: readonly Omit<Aside, "after">[];
+}
+
+export interface Cleaned {
+  readonly entry: SessionEntry;
+  readonly note?: Note;
+}
+
+const partsOf = (content: unknown): readonly Part[] | undefined =>
+  Array.isArray(content) ? content : undefined;
+
+/** The content of a person's or another writer's message. */
+function contentOf(entry: SessionEntry | undefined): unknown {
+  return entry?.type === "message" && entry.message.role === "user"
+    ? entry.message.content
+    : undefined;
+}
+
+function withContent(
+  entry: SessionEntry,
+  content: readonly Part[],
+): SessionEntry {
+  const { message } = entry as { message: object };
+  return { ...entry, message: { ...message, content } } as SessionEntry;
+}
+
+/** What pi's page draws at the message's own place. */
+function isDrawn(entry: SessionEntry): boolean {
+  return entry.type === "message"
+    ? entry.message.role === "user" || entry.message.role === "assistant"
+    : entry.type === "compaction" || entry.type === "branch_summary";
+}
+
+/** What people said to each other, by the drawn entry it stands after; "" is the chat's start. */
+export function asidesByEntry(
+  mirror: Mirror,
+): Map<string, Omit<Aside, "after">[]> {
+  const byEntry = new Map<string, Omit<Aside, "after">[]>();
+  for (const { after, ...aside } of mirror.asides) {
+    let entry = after === null ? undefined : mirror.sm.getEntry(after);
+    while (entry && !isDrawn(entry)) {
+      entry = entry.parentId ? mirror.sm.getEntry(entry.parentId) : undefined;
+    }
+    const id = entry?.id ?? "";
+    byEntry.set(id, [...(byEntry.get(id) ?? []), aside]);
+  }
+  return byEntry;
+}
+
+/** Takes the entries of one chat apart, for one person. */
+export class Cleaner {
+  readonly #mirror: Mirror;
+  readonly #reader: ExportReader;
+  readonly #jsonl: boolean;
+  /** Whether anyone but the person has written here: then every message says who. */
+  readonly named: boolean;
+  readonly #may = new Map<string, Promise<boolean>>();
+  readonly #inputs: { content: unknown; input: StoredInput }[] = [];
+
+  constructor(
+    mirror: Mirror,
+    entries: readonly SessionEntry[],
+    reader: ExportReader,
+    jsonl: boolean,
+  ) {
+    this.#mirror = mirror;
+    this.#reader = reader;
+    this.#jsonl = jsonl;
+    let named = mirror.asides.some(({ author }) => reader.other(author));
+    for (const entry of entries) {
+      const input = mirror.input(entry.id);
+      const content = contentOf(entry);
+      const sent = input && reader.sent(input, partsOf(content) ?? []);
+      if (!sent) continue;
+      if (sent.byPerson && sent.other) named = true;
+      this.#inputs.push({ content, input });
+    }
+    this.named = named;
+  }
+
+  async clean(entry: SessionEntry): Promise<Cleaned> {
+    if (entry.type === "context_edit") return this.#cleanEdit(entry);
+    const content = contentOf(entry);
+    if (content === undefined) return { entry };
+    const input = this.#inputOf(entry.id, content);
+    if (!input && this.#inputs.length > 0) {
+      // Ours, and nobody can tell what is around the words in it.
+      const words = [{ type: "text", text: "(a message sent again)" }];
+      return { entry: withContent(entry, words) };
+    }
+    const sent = this.#sent(input, content);
+    if (!sent) {
+      return input && !this.#jsonl
+        ? { entry, note: { author: null } }
+        : { entry };
+    }
+    const cleaned = withContent(entry, await this.#content(sent));
+    if (this.#jsonl) return { entry: cleaned };
+    const shown = sent.mentions.filter((mention) =>
+      this.#reader.shows(mention),
+    );
+    const may = await this.#mayRead(shown);
+    const note: Note = {
+      ...(this.named || !sent.byPerson ? { author: sent.author ?? null } : {}),
+      ...(shown.length > 0
+        ? {
+            mentions: shown.map(({ label, parts }, i) => ({
+              label,
+              parts: may[i] ? parts : null,
+            })),
+          }
+        : {}),
+    };
+    return Object.keys(note).length > 0
+      ? { entry: cleaned, note }
+      : { entry: cleaned };
+  }
+
+  /** A changed copy of an input, or the input given back whole. */
+  async #cleanEdit(
+    entry: Extract<SessionEntry, { type: "context_edit" }>,
+  ): Promise<Cleaned> {
+    const original = contentOf(this.#mirror.sm.getEntry(entry.targetId));
+    const input = this.#inputOf(entry.targetId, original);
+    const sent = this.#sent(input, original);
+    if (!sent || !entry.replacement) return { entry };
+    const same =
+      JSON.stringify(entry.replacement.content) === JSON.stringify(original);
+    // Where the contents are in a changed copy, nobody can tell.
+    const whole =
+      !same && (await this.#mayRead(sent.mentions)).every((may) => may);
+    if (whole) return { entry };
+    const content = same ? await this.#content(sent) : sent.said;
+    return { entry: { ...entry, replacement: { content } } as SessionEntry };
+  }
+
+  /** The stored input behind an entry; one repeated after a rewind has only its content. */
+  #inputOf(id: string, content: unknown): StoredInput | undefined {
+    const own = this.#mirror.input(id);
+    if (own || content === undefined) return own;
+    const text = JSON.stringify(content);
+    return this.#inputs.find((each) => JSON.stringify(each.content) === text)
+      ?.input;
+  }
+
+  #sent(input: StoredInput | undefined, content: unknown): Sent | undefined {
+    const parts = partsOf(content);
+    return input && parts && this.#reader.sent(input, parts);
+  }
+
+  /** The words alone for the page; for pi's session file, also what the model got around them. */
+  async #content(sent: Sent): Promise<readonly Part[]> {
+    if (!this.#jsonl) return sent.said;
+    const may = await this.#mayRead(sent.mentions);
+    return [
+      ...(this.named || !sent.byPerson ? sent.head : []),
+      ...sent.said,
+      ...sent.mentions.flatMap(({ parts }, i) => (may[i] ? parts : [])),
+    ];
+  }
+
+  /** Each thing is asked once in a piece. */
+  async #mayRead(mentions: readonly Mention[]): Promise<boolean[]> {
+    const keyOf = ({ type, subject }: Mention) =>
+      JSON.stringify([type, subject]);
+    const fresh = mentions.filter(
+      (mention, i) =>
+        !this.#may.has(keyOf(mention)) &&
+        mentions.findIndex((m) => keyOf(m) === keyOf(mention)) === i,
+    );
+    if (fresh.length > 0) {
+      const answers = this.#reader.mayRead(fresh);
+      fresh.forEach((mention, i) => {
+        this.#may.set(
+          keyOf(mention),
+          answers.then((all) => all[i] === true),
+        );
+      });
+    }
+    return Promise.all(
+      mentions.map((mention) => this.#may.get(keyOf(mention)) ?? false),
+    );
+  }
+}
