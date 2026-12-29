@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 <!-- Add your curated release notes here. -->
 <!-- USER-EDITABLE SECTION END -->
 
+### 🚀 Features
+
+- *(roam)* Double Escape set to "fork", and /fork, open the list of your own messages (closes #213)
+
 
 ## [0.4.0] - 2026-12-29
 
