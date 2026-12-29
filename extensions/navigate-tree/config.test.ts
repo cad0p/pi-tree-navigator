@@ -13,6 +13,7 @@
  *     session with NO cross-layer fallback.
  *   - `anchorStartAfterTurns`: field-level invalid warns and falls through
  *     to the other layer's valid value, else the default 2.
+ *   - `maxAnchors` (#141): the same fall-through as `anchorStartAfterTurns`.
  *
  * The removed `rewindHintAtPercent` key (0.3.0) only warns: it never
  * enables, disables, or invalidates the hint.
@@ -22,7 +23,13 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   type HintField,
+  IDLE_REWIND_DEFAULT_MODE,
+  type IdleRewindField,
+  type IntField,
   loadTreeNavigatorConfig,
+  MAX_ANCHORS_DEFAULT,
+  MAX_ANCHORS_MAX,
+  MAX_ANCHORS_MIN,
   mergeTreeNavigatorConfig,
   type ParsedLayer,
   parseTreeNavigatorConfig,
@@ -53,6 +60,8 @@ const warnLegacyPercent = (layerName: string, path: string) =>
   `navigate_tree: rewindHintAtPercent in ${layerName} config at ${path} was removed in 0.3.0 and is ignored — use rewindHintReserveTokens (tokens left in the window when the hint fires, e.g. 50000).`;
 const WARN_INVALID_HINT_PROJECT = `navigate_tree: invalid rewindHintReserveTokens in project config at ${PROJECT_PATH} — expected integer ${REWIND_HINT_MIN_RESERVE}-${REWIND_HINT_MAX_RESERVE} or a disable sentinel (null, false, "off", "disabled"); rewind hint disabled for this session.`;
 const WARN_INVALID_START_GLOBAL = `navigate_tree: invalid anchorStartAfterTurns in global config at ${GLOBAL_PATH} — expected integer ${START_ANCHOR_MIN_TURNS}-${START_ANCHOR_MAX_TURNS}; falling back to the other layer's valid value, else the default ${START_ANCHOR_DEFAULT_TURNS}.`;
+const warnInvalidMaxAnchors = (layerName: string, path: string) =>
+  `navigate_tree: invalid maxAnchors in ${layerName} config at ${path} — expected integer ${MAX_ANCHORS_MIN}-${MAX_ANCHORS_MAX}; falling back to the other layer's valid value, else the default ${MAX_ANCHORS_DEFAULT}.`;
 const WARN_INVALID_START_PROJECT = `navigate_tree: invalid anchorStartAfterTurns in project config at ${PROJECT_PATH} — expected integer ${START_ANCHOR_MIN_TURNS}-${START_ANCHOR_MAX_TURNS}; falling back to the other layer's valid value, else the default ${START_ANCHOR_DEFAULT_TURNS}.`;
 
 /** In-memory `readFile` double: returns `files[path]` or throws ENOENT. */
@@ -98,11 +107,15 @@ function configJsonStart(anchorStartAfterTurns: unknown): string {
 function layer(partial: {
   hint?: HintField;
   startAnchor?: StartAnchorField;
+  maxAnchors?: IntField;
+  idleRewind?: IdleRewindField;
   modelHints?: Array<[string, HintField]>;
 }): ParsedLayer {
   return {
     hint: partial.hint ?? { kind: "absent" },
     startAnchor: partial.startAnchor ?? { kind: "absent" },
+    maxAnchors: partial.maxAnchors ?? { kind: "absent" },
+    idleRewind: partial.idleRewind ?? { kind: "absent" },
     modelHints: new Map(partial.modelHints ?? []),
     modelOverridesProblems: {
       notObject: false,
@@ -116,11 +129,15 @@ function cfg(
   hint: number | null,
   start = START_ANCHOR_DEFAULT_TURNS,
   byModel: Array<[string, number | null]> = [],
+  maxAnchors = MAX_ANCHORS_DEFAULT,
+  idleRewindAfterBackgroundWait = IDLE_REWIND_DEFAULT_MODE,
 ) {
   return {
     rewindHintReserveTokens: hint,
     rewindHintModelReserveTokens: new Map(byModel),
     anchorStartAfterTurns: start,
+    maxAnchors,
+    idleRewindAfterBackgroundWait,
   };
 }
 
@@ -227,7 +244,9 @@ describe("parseTreeNavigatorConfig", () => {
 
   describe("anchorStartAfterTurns: accepts integer turn bounds (number and string forms)", () => {
     const accepted: Array<[string, unknown, number]> = [
-      ["default", 2, 2],
+      ["default (#116: first user prompt)", 0, 0],
+      ["two", 2, 2],
+      ["zero string", "0", 0],
       ["numeric string", "2", 2],
       ["trimmed numeric string", " 2 ", 2],
       ["min edge number", START_ANCHOR_MIN_TURNS, START_ANCHOR_MIN_TURNS],
@@ -248,7 +267,6 @@ describe("parseTreeNavigatorConfig", () => {
 
   describe("anchorStartAfterTurns: rejects unusable field values as invalid", () => {
     const invalid: Array<[string, unknown]> = [
-      ["zero (no turn 0)", 0],
       ["one above max", START_ANCHOR_MAX_TURNS + 1],
       ["negative", -1],
       ["decimal", 2.5],
@@ -275,6 +293,46 @@ describe("parseTreeNavigatorConfig", () => {
           parsedLayer({ anchorStartAfterTurns: raw }).startAnchor,
           { kind: "invalid" },
         );
+      });
+    }
+  });
+
+  describe("maxAnchors: accepts integer caps (number and string forms)", () => {
+    const accepted: Array<[string, unknown, number]> = [
+      ["default value", 10, 10],
+      ["numeric string", "10", 10],
+      ["trimmed numeric string", " 12 ", 12],
+      ["min edge number", MAX_ANCHORS_MIN, MAX_ANCHORS_MIN],
+      ["max edge number", MAX_ANCHORS_MAX, MAX_ANCHORS_MAX],
+      ["max edge string", `${MAX_ANCHORS_MAX}`, MAX_ANCHORS_MAX],
+    ];
+    for (const [label, raw, want] of accepted) {
+      it(label, () => {
+        assert.deepEqual(parsedLayer({ maxAnchors: raw }).maxAnchors, {
+          kind: "ok",
+          value: want,
+        });
+      });
+    }
+  });
+
+  describe("maxAnchors: rejects unusable field values as invalid", () => {
+    const invalid: Array<[string, unknown]> = [
+      ["one below min", MAX_ANCHORS_MIN - 1],
+      ["zero", 0],
+      ["one above max", MAX_ANCHORS_MAX + 1],
+      ["decimal", 9.5],
+      ["non-numeric string", "ten"],
+      ["null (no disable sentinel)", null],
+      ["off string (no disable sentinel)", "off"],
+      ["boolean false", false],
+      ["object", {}],
+    ];
+    for (const [label, raw] of invalid) {
+      it(label, () => {
+        assert.deepEqual(parsedLayer({ maxAnchors: raw }).maxAnchors, {
+          kind: "invalid",
+        });
       });
     }
   });
@@ -770,6 +828,70 @@ describe("loadTreeNavigatorConfig", () => {
     });
   });
 
+  it("maxAnchors: absent everywhere → the default", async () => {
+    const out = await loadTreeNavigatorConfig({
+      agentDir: AGENT_DIR,
+      projectPath: PROJECT_PATH,
+      projectTrusted: true,
+      readFile: readerFor({}).readFile,
+    });
+    assert.equal(out.config.maxAnchors, MAX_ANCHORS_DEFAULT);
+  });
+
+  it("maxAnchors: a trusted project value wins over global", async () => {
+    const reader = readerFor({
+      [GLOBAL_PATH]: JSON.stringify({ maxAnchors: 20 }),
+      [PROJECT_PATH]: JSON.stringify({ maxAnchors: "5" }),
+    });
+    const out = await loadTreeNavigatorConfig({
+      agentDir: AGENT_DIR,
+      projectPath: PROJECT_PATH,
+      projectTrusted: true,
+      readFile: reader.readFile,
+    });
+    assert.deepEqual(out, {
+      config: cfg(null, START_ANCHOR_DEFAULT_TURNS, [], 5),
+      warnings: [],
+    });
+  });
+
+  it("maxAnchors: an invalid project value warns and falls back to global", async () => {
+    const reader = readerFor({
+      [GLOBAL_PATH]: JSON.stringify({ maxAnchors: 20 }),
+      [PROJECT_PATH]: JSON.stringify({ maxAnchors: 1 }),
+    });
+    const out = await loadTreeNavigatorConfig({
+      agentDir: AGENT_DIR,
+      projectPath: PROJECT_PATH,
+      projectTrusted: true,
+      readFile: reader.readFile,
+    });
+    assert.deepEqual(out, {
+      config: cfg(null, START_ANCHOR_DEFAULT_TURNS, [], 20),
+      warnings: [warnInvalidMaxAnchors("project", PROJECT_PATH)],
+    });
+  });
+
+  it("maxAnchors: invalid everywhere warns per layer and uses the default", async () => {
+    const reader = readerFor({
+      [GLOBAL_PATH]: JSON.stringify({ maxAnchors: "lots" }),
+      [PROJECT_PATH]: JSON.stringify({ maxAnchors: null }),
+    });
+    const out = await loadTreeNavigatorConfig({
+      agentDir: AGENT_DIR,
+      projectPath: PROJECT_PATH,
+      projectTrusted: true,
+      readFile: reader.readFile,
+    });
+    assert.deepEqual(out, {
+      config: cfg(null),
+      warnings: [
+        warnInvalidMaxAnchors("global", GLOBAL_PATH),
+        warnInvalidMaxAnchors("project", PROJECT_PATH),
+      ],
+    });
+  });
+
   it("both fields invalid in one layer emit one scoped warning each", async () => {
     const reader = readerFor({
       [GLOBAL_PATH]: JSON.stringify({
@@ -1014,6 +1136,115 @@ describe("modelOverrides (#86)", () => {
         40000,
       );
     });
+
+    // Aliased providers (#151): pi-fallback-provider's alias → base map.
+    describe("aliased providers (#151)", () => {
+      const BASE = "opencode-go";
+      const ALIAS = "opencode-go-2";
+      const MODEL = "deepseek-v4.1-flash";
+      const aliases = new Map<string, string>([[ALIAS, BASE]]);
+
+      it("resolves the base provider's entry through the alias map", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${ALIAS}/${MODEL}`, aliases),
+          50000,
+        );
+      });
+
+      it("an exact alias key beats the base entry", () => {
+        const both = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+            [`${ALIAS}/${MODEL}`, 25000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(both, `${ALIAS}/${MODEL}`, aliases),
+          25000,
+        );
+        // An alias entry that disables the hint does not fall back either.
+        const off = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+            [`${ALIAS}/${MODEL}`, null],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(off, `${ALIAS}/${MODEL}`, aliases),
+          null,
+        );
+      });
+
+      it("a disabled base entry disables the alias too", () => {
+        const disabled = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, null],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(disabled, `${ALIAS}/${MODEL}`, aliases),
+          null,
+        );
+      });
+
+      it("without a map only the exact key matches", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${ALIAS}/${MODEL}`),
+          40000,
+        );
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${ALIAS}/${MODEL}`, new Map()),
+          40000,
+        );
+      });
+
+      it("a provider outside the map does not resolve a base entry", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(
+          resolveRewindHintReserve(aliased, `other/${MODEL}`, aliases),
+          40000,
+        );
+        // The base provider itself is not in the map: exact key only.
+        assert.equal(
+          resolveRewindHintReserve(aliased, `${BASE}/${MODEL}`, aliases),
+          50000,
+        );
+      });
+
+      it("a key without a provider never resolves a base entry", () => {
+        const aliased = {
+          ...config,
+          rewindHintModelReserveTokens: new Map<string, number | null>([
+            [`${BASE}/${MODEL}`, 50000],
+          ]),
+        };
+        assert.equal(resolveRewindHintReserve(aliased, MODEL, aliases), 40000);
+        assert.equal(
+          resolveRewindHintReserve(aliased, `/${MODEL}`, aliases),
+          40000,
+        );
+      });
+    });
   });
 
   describe("loader", () => {
@@ -1146,5 +1377,109 @@ describe("modelOverrides (#86)", () => {
         warnings: [WARN_INVALID_JSON_PROJECT],
       });
     });
+  });
+});
+
+describe("idleRewindAfterBackgroundWait (#153)", () => {
+  const load = (files: Record<string, string>, projectTrusted = true) =>
+    loadTreeNavigatorConfig({
+      agentDir: AGENT_DIR,
+      projectPath: PROJECT_PATH,
+      projectTrusted,
+      readFile: readerFor(files).readFile,
+    });
+  const warnIdle = (which: "global" | "project", path: string) =>
+    `navigate_tree: invalid idleRewindAfterBackgroundWait in ${which} config at ${path} — expected "ui" (or true), "always", or "off" (or false); idle rewind disabled for this session.`;
+
+  it("defaults to ui", async () => {
+    assert.equal(IDLE_REWIND_DEFAULT_MODE, "ui");
+    const out = await load({});
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "ui");
+    assert.deepEqual(out.warnings, []);
+  });
+
+  const accepted: Array<[unknown, string]> = [
+    [true, "ui"],
+    ["ui", "ui"],
+    [" UI ", "ui"],
+    ["always", "always"],
+    ["Always", "always"],
+    [false, "off"],
+    [null, "off"],
+    ["off", "off"],
+    ["disabled", "off"],
+  ];
+  for (const [raw, mode] of accepted) {
+    it(`parses ${JSON.stringify(raw)} as ${mode}`, async () => {
+      assert.deepEqual(
+        parsedLayer({ idleRewindAfterBackgroundWait: raw }).idleRewind,
+        { kind: "ok", value: mode },
+      );
+      const out = await load({
+        [GLOBAL_PATH]: JSON.stringify({ idleRewindAfterBackgroundWait: raw }),
+      });
+      assert.equal(out.config.idleRewindAfterBackgroundWait, mode);
+      assert.deepEqual(out.warnings, []);
+    });
+  }
+
+  for (const raw of ["yes", "", 1, 0, {}, []]) {
+    it(`rejects ${JSON.stringify(raw)}: warns and turns it off`, async () => {
+      assert.deepEqual(
+        parsedLayer({ idleRewindAfterBackgroundWait: raw }).idleRewind,
+        { kind: "invalid" },
+      );
+      const out = await load({
+        [GLOBAL_PATH]: JSON.stringify({ idleRewindAfterBackgroundWait: raw }),
+      });
+      assert.equal(out.config.idleRewindAfterBackgroundWait, "off");
+      assert.deepEqual(out.warnings, [warnIdle("global", GLOBAL_PATH)]);
+    });
+  }
+
+  it("a trusted project value wins, off included", async () => {
+    const out = await load({
+      [GLOBAL_PATH]: JSON.stringify({
+        idleRewindAfterBackgroundWait: "always",
+      }),
+      [PROJECT_PATH]: JSON.stringify({ idleRewindAfterBackgroundWait: false }),
+    });
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "off");
+  });
+
+  it("an invalid project value turns it off despite a valid global (no fallback)", async () => {
+    const out = await load({
+      [GLOBAL_PATH]: JSON.stringify({
+        idleRewindAfterBackgroundWait: "always",
+      }),
+      [PROJECT_PATH]: JSON.stringify({
+        idleRewindAfterBackgroundWait: "sometimes",
+      }),
+    });
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "off");
+    assert.deepEqual(out.warnings, [warnIdle("project", PROJECT_PATH)]);
+  });
+
+  it("an untrusted project is ignored", async () => {
+    const out = await load(
+      {
+        [GLOBAL_PATH]: JSON.stringify({
+          idleRewindAfterBackgroundWait: "always",
+        }),
+        [PROJECT_PATH]: JSON.stringify({
+          idleRewindAfterBackgroundWait: false,
+        }),
+      },
+      false,
+    );
+    assert.equal(out.config.idleRewindAfterBackgroundWait, "always");
+  });
+
+  it("merges like the hint: an absent project falls through", () => {
+    const merged = mergeTreeNavigatorConfig(
+      layer({ idleRewind: { kind: "ok", value: "always" } }),
+      layer({}),
+    );
+    assert.deepEqual(merged.idleRewind, { kind: "ok", value: "always" });
   });
 });

@@ -31,42 +31,68 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import {
   type AgentSession,
+  buildSessionContext,
   CONFIG_DIR_NAME,
   type ContextUsage,
   type ExtensionAPI,
+  estimateTokens,
   SessionManager,
+  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import {
+  MAX_ANCHORS_DEFAULT,
   START_ANCHOR_DEFAULT_TURNS,
   START_ANCHOR_MAX_TURNS,
   START_ANCHOR_MIN_TURNS,
   TREE_NAVIGATOR_CONFIG_FILENAME,
 } from "./config.ts";
-import { MAX_NAME_LENGTH, TOOL_NAME } from "./helpers.ts";
-import navigateTree, {
+import {
+  estimateContextTokens,
+  splitContextEstimate,
+} from "./context-tokens.ts";
+import { formatPct1, MAX_NAME_LENGTH, TOOL_NAME } from "./helpers.ts";
+import {
+  buildIdleRewindWarning,
+  IDLE_REWIND_CONFIRM_DELAY_MS,
+  IDLE_REWIND_CUSTOM_TYPE,
+  IDLE_REWIND_DONE_TEXT,
+  IDLE_REWIND_NOTE_TYPE,
+} from "./idle-rewind.ts";
+import navigateTreeDefault, {
   __testHooks,
   ANCHOR_MANDATE,
+  anchorBranchPoint,
+  type BackgroundWorkApi,
   buildLateEntriesNote,
   buildRewindAcceptedText,
   buildRewindDoneText,
   buildRewindFailedText,
   buildRewindOutcomeRow,
+  buildSessionHistoryLine,
   buildSummaryFailedText,
   buildSummaryRequestRow,
+  collectRewindDoneFacts,
+  createNavigateTreeExtension,
+  estimateAtEntry,
   extractSummaryText,
+  firstNextStep,
+  lastPromptTokens,
   MAX_HINT_WALK_DEPTH,
   MAX_SESSION_REFS,
   MAX_SUMMARY_ATTEMPTS,
   MIN_REWIND_SAVINGS_TOKENS,
   MIN_SUMMARY_FOCUS_LENGTH,
   NESTED_REWIND_REFUSAL,
+  PREFER_OLDEST_ANCHOR,
   REWIND_ABORTED_TEXT,
   REWIND_CUSTOM_TYPE,
   REWIND_OUTCOME_CUSTOM_TYPE,
+  SIBLING_CANCELLED_REASON,
+  SIBLING_CANCELLED_TEXT,
   SOLO_REWIND_REFUSAL,
   START_ANCHOR_LABEL,
   SUMMARY_PENDING_BLOCK_REASON,
@@ -74,8 +100,25 @@ import navigateTree, {
   wrapPlainLine,
 } from "./index.ts";
 import {
+  buildRewindCacheMissText,
+  REWIND_CACHE_NOTE_TYPE,
+  type RewindCacheMiss,
+} from "./rewind-cache.ts";
+import {
+  buildForcedRewindText,
   buildNoAnchorText,
+  buildReserveOrderWarning,
+  buildRewindCompactionFailedText,
   buildRewindHintText,
+  buildWithheldNoticeText,
+  COMPACTION_FAILED_ABORTED,
+  COMPACTION_FAILED_NO_ANCHOR,
+  COMPACTION_FAILED_NO_REWIND,
+  COMPACTION_FAILED_OVERFLOWED_AGAIN,
+  COMPACTION_FAILED_RUN_ENDED,
+  COMPACTION_FAILED_STILL_OVER,
+  FORCED_REWIND_BLOCK_REASON,
+  REWIND_COMPACTION_OFF_TEXT,
   REWIND_HINT_CUSTOM_TYPE,
 } from "./rewind-hint.ts";
 import {
@@ -88,6 +131,23 @@ import {
 afterEach(() => {
   __testHooks.resetPrototype();
 });
+
+/**
+ * A test-owned environment for instances built through this wrapper (and so
+ * `setup()`) (#118). Apart from the default-export binding test, no test
+ * reads or writes the start-anchor kill switch in `process.env`, so the
+ * caller's shell cannot leak in and no test leaks into another. Two tests
+ * build through the default export: the binding test, and the registration
+ * test, which only calls `list` and never reaches a start-anchor write.
+ * (`runSessionStart` still points `PI_CODING_AGENT_DIR` at the config
+ * fixture and restores it: pi's `getAgentDir`, which the config loader
+ * calls, reads it. It is not the kill switch.)
+ */
+type TestEnv = Record<string, string | undefined>;
+
+function navigateTree(pi: ExtensionAPI, env: TestEnv = {}): void {
+  createNavigateTreeExtension(pi, (name) => env[name]);
+}
 
 // -----------------------------------------------------------------------------
 // Fakes
@@ -140,6 +200,32 @@ interface FakePi {
   messageRenderers: Map<string, (...args: never[]) => unknown>;
   /** `registerEntryRenderer` registrations, keyed by customType. */
   entryRenderers: Map<string, (...args: never[]) => unknown>;
+  /** The extension event bus (#151): what this instance emitted and hears. */
+  events: FakeEvents;
+}
+
+/**
+ * `pi.events` (#151): a per-channel bus that records what this instance
+ * emitted and dispatches like the real one. pi's `emit` hands the payload to
+ * every `on` subscriber; its handler wrapper is async, so a synchronous
+ * handler body runs inside the `emit` call — the fake dispatches
+ * synchronously and does not model the wrapper's error swallowing.
+ */
+/**
+ * The pi-fallback-provider alias channels (#151), pinned to the contract of
+ * cad0p/pi-fallback-provider#26 by literal: a rename in the extension must
+ * fail here, not follow along.
+ */
+const ALIASES_EVENT = "pi-fallback-provider:aliases";
+const ALIASES_REQUEST_EVENT = "pi-fallback-provider:aliases:request";
+
+interface FakeEvents {
+  /** `[channel, data]` for every `emit` this instance made, in order. */
+  emitted: Array<[string, unknown]>;
+  /** Subscribed channels, in subscription order. */
+  channels(): string[];
+  /** Dispatch `data` on `channel` without recording it: another extension's emit. */
+  deliver(channel: string, data: unknown): void;
 }
 
 /**
@@ -184,7 +270,31 @@ function makeFakePi(sm: SessionManager): FakePi {
   const appendEntryCalls: Array<[string, unknown]> = [];
   const messageRenderers = new Map<string, (...args: never[]) => unknown>();
   const entryRenderers = new Map<string, (...args: never[]) => unknown>();
+  const emitted: Array<[string, unknown]> = [];
+  const subscribers = new Map<string, Set<(data: unknown) => void>>();
+  const dispatch = (channel: string, data: unknown): void => {
+    for (const handler of subscribers.get(channel) ?? []) handler(data);
+  };
+  const events: FakeEvents = {
+    emitted,
+    channels: () => [...subscribers.keys()],
+    deliver: dispatch,
+  };
   const pi = {
+    events: {
+      emit(channel: string, data: unknown) {
+        emitted.push([channel, data]);
+        dispatch(channel, data);
+      },
+      on(channel: string, handler: (data: unknown) => void) {
+        const set = subscribers.get(channel) ?? new Set();
+        set.add(handler);
+        subscribers.set(channel, set);
+        return () => {
+          set.delete(handler);
+        };
+      },
+    },
     appendEntry(customType: string, data?: unknown) {
       appendEntryCalls.push([customType, data]);
       sm.appendCustomEntry(customType, data);
@@ -237,6 +347,7 @@ function makeFakePi(sm: SessionManager): FakePi {
     appendEntryCalls,
     messageRenderers,
     entryRenderers,
+    events,
   };
 }
 
@@ -248,6 +359,7 @@ interface FakeCtx {
         provider: string;
         id: string;
         contextWindow?: number;
+        cost?: Record<string, number>;
       }
     | undefined;
   /** UI availability as pi exposes it on the extension ctx. */
@@ -436,19 +548,23 @@ const SUMMARY_TEXT =
  * Register the navigate-tree tool against a fresh fake pi + SessionManager
  * and return the captured tool plus the helpers tests need.
  */
-function setup(opts: { contextWindow?: number; noModel?: boolean } = {}): {
+function setup(
+  opts: { contextWindow?: number; noModel?: boolean; env?: TestEnv } = {},
+): {
   sm: SessionManager;
   pi: FakePi;
   ctx: FakeCtx;
   tool: CapturedTool;
+  env: TestEnv;
 } {
   const sm = SessionManager.inMemory("/tmp");
   const pi = makeFakePi(sm);
-  navigateTree(pi.pi);
+  const env = opts.env ?? {};
+  navigateTree(pi.pi, env);
   assert.equal(pi.registered.length, 1);
   const tool = pi.registered[0];
   const ctx = makeCtx(sm, opts);
-  return { sm, pi, ctx, tool };
+  return { sm, pi, ctx, tool, env };
 }
 
 /**
@@ -458,6 +574,8 @@ function setup(opts: { contextWindow?: number; noModel?: boolean } = {}): {
  */
 interface FakeAgentSession {
   sessionManager: SessionManager;
+  /** Plain field on `AgentSession`; the settings the session decides from. */
+  settingsManager?: SettingsManager;
   agent: {
     state: { systemPrompt: string; messages: unknown[]; tools: unknown[] };
     prepareNextTurn?: unknown;
@@ -467,9 +585,17 @@ interface FakeAgentSession {
   _extensionRunner?: { emit?: (event: unknown) => Promise<unknown> | unknown };
 }
 
-function makeFakeSession(sm: SessionManager): FakeAgentSession {
+function makeFakeSession(
+  sm: SessionManager,
+  settings?: Record<string, unknown>,
+): FakeAgentSession {
   return {
     sessionManager: sm,
+    // pi's own manager, so a read through `settingsManager` answers as pi's
+    // session would (#179). Absent when the fixture has no settings at all.
+    ...(settings === undefined
+      ? {}
+      : { settingsManager: SettingsManager.inMemory(settings) }),
     agent: {
       state: { systemPrompt: "SYSTEM", messages: [], tools: [] },
       prepareNextTurn: undefined,
@@ -494,6 +620,8 @@ function setupRewindable(
     turnsAfter?: number;
     rewindToName?: string;
     tokenCounts?: number[];
+    /** The session's settings, for a read through `settingsManager` (#179). */
+    settings?: Record<string, unknown>;
   } = {},
 ): { fake?: FakeAgentSession; anchorId: string } {
   const rewindToName = opts.rewindToName ?? "start";
@@ -507,7 +635,7 @@ function setupRewindable(
     appendTurn(sm, `u${i + 2}`, `a${i + 2}`, tokenCounts[i + 1] ?? 100);
   }
   if (opts.capture) {
-    const fake = makeFakeSession(sm);
+    const fake = makeFakeSession(sm, opts.settings);
     __testHooks.captureSession(fake as unknown as AgentSession);
     return { fake, anchorId: t1.assistantId };
   }
@@ -794,10 +922,13 @@ async function requestRewind(
   f: { sm: SessionManager; pi: FakePi; ctx: FakeCtx; tool: CapturedTool },
   args: Record<string, unknown> = REWIND_ARGS,
   toolCallId = "tc-rewind",
+  totalTokens?: number,
 ) {
-  const call = appendToolCallAssistant(f.sm, [
-    { id: toolCallId, name: TOOL_NAME, arguments: args },
-  ]);
+  const call = appendToolCallAssistant(
+    f.sm,
+    [{ id: toolCallId, name: TOOL_NAME, arguments: args }],
+    totalTokens,
+  );
   const result = await f.tool.execute(
     toolCallId,
     args,
@@ -922,9 +1053,19 @@ async function toolCallAttempt(
  * fixture plus the phase-1 result and the continuation message.
  */
 async function rewindFixture(
-  opts: { capture?: boolean; summary?: string; commit?: boolean } = {},
+  opts: {
+    capture?: boolean;
+    summary?: string;
+    commit?: boolean;
+    /** Stub `getSessionFile()`: the in-memory session has no file. */
+    sessionFile?: string;
+  } = {},
 ) {
   const f = setup();
+  if (opts.sessionFile !== undefined) {
+    const file = opts.sessionFile;
+    f.sm.getSessionFile = () => file;
+  }
   const { fake, anchorId } = setupRewindable(f.sm, f.pi, {
     capture: opts.capture ?? true,
   });
@@ -947,6 +1088,25 @@ async function rewindFixture(
   };
 }
 
+/** The user entry with this text as the done copy quotes it (#147). */
+function userQuote(sm: SessionManager, text: string) {
+  const entry = userEntry(sm, text);
+  return { text, timestamp: entry.timestamp, id: entry.id };
+}
+
+function userEntry(sm: SessionManager, text: string) {
+  const entry = sm
+    .getEntries()
+    .find(
+      (e) =>
+        e.type === "message" &&
+        e.message.role === "user" &&
+        JSON.stringify(e.message.content).includes(JSON.stringify(text)),
+    );
+  assert.ok(entry, `no user entry with text ${text}`);
+  return entry;
+}
+
 // =============================================================================
 // context event handler
 //
@@ -956,6 +1116,23 @@ async function rewindFixture(
 // session-tree projection; these pins cover the registration, the projection
 // shape, and the post-rewind invariant (the README's headline feature).
 // =============================================================================
+
+/**
+ * pi-ai's own `estimateContextTokens` (#101). The package root does not export
+ * it and the exports map blocks subpaths, so resolve the file beside the entry.
+ */
+async function piAiEstimateContextTokens(messages: unknown[]) {
+  const entry = import.meta.resolve("@earendil-works/pi-ai");
+  const { estimateContextTokens } = await import(
+    new URL("./utils/estimate.js", entry).href
+  );
+  return estimateContextTokens(messages) as {
+    tokens: number;
+    usageTokens: number;
+    trailingTokens: number;
+    lastUsageIndex: number | null;
+  };
+}
 
 describe("context event handler", () => {
   it("registers exactly one context handler via pi.on", () => {
@@ -1021,6 +1198,180 @@ describe("context event handler", () => {
       "the raw entry walk still contains the omitted entry",
     );
     assert.equal(projected.length, sm.buildSessionContext().messages.length);
+  });
+
+  it("withheld results zero the usage of the assistants after them (#101)", async () => {
+    // pi's output clamp sizes max_tokens from the last assistant usage. That
+    // usage still counts the withheld result, so the clamp saw no room and
+    // capped the reply at 1 token (a false overflow). The assistant before
+    // the result counted only earlier content, so its usage stays exact.
+    const { sm } = setup();
+    const at = Date.now();
+    const model = {
+      api: "anthropic",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+    };
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "read it" }],
+      timestamp: at,
+    } as never);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+      ...model,
+      stopReason: "toolUse",
+      timestamp: at,
+      usage: usageOf(10),
+    } as never);
+    const resultId = sm.appendMessage({
+      role: "toolResult",
+      toolCallId: "c1",
+      toolName: "read",
+      content: [{ type: "text", text: "x".repeat(40_000) }],
+      isError: false,
+      timestamp: at,
+    } as never);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "next" }],
+      ...model,
+      stopReason: "endTurn",
+      timestamp: at,
+      usage: usageOf(90_000),
+    } as never);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "go on" }],
+      timestamp: at,
+    } as never);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "ok" }],
+      ...model,
+      stopReason: "endTurn",
+      timestamp: at,
+      usage: usageOf(95_000),
+    } as never);
+    sm.appendContextEdit(resultId, {
+      content: [{ type: "text", text: "[navigate_tree] Output withheld" }],
+    } as never);
+
+    const projected = __testHooks.buildContextMessages(sm);
+    assert.deepEqual(
+      projected.flatMap((m) =>
+        m.role === "assistant" ? [m.usage.totalTokens] : [],
+      ),
+      [10, 0, 0],
+    );
+    // pi-ai falls back to the exact usage before the edit, and the rest is
+    // chars/3.5: the notice and two short messages, not the stale 95k.
+    const estimate = await piAiEstimateContextTokens(projected);
+    assert.equal(estimate.lastUsageIndex, 1);
+    assert.equal(estimate.usageTokens, 10);
+    assert.ok(
+      estimate.trailingTokens < 1_000,
+      `trailing estimate should be chars/3.5, got ${estimate.trailingTokens}`,
+    );
+    // The session's own objects are untouched (the clone is per request).
+    assert.deepEqual(
+      sm
+        .buildSessionContext()
+        .messages.flatMap((m) =>
+          m.role === "assistant" ? [m.usage.totalTokens] : [],
+        ),
+      [10, 90_000, 95_000],
+    );
+  });
+
+  it("an assistant produced after the edit keeps its exact usage (#101)", async () => {
+    // The edit applied before this turn was sent, so its usage counts only the
+    // edited context and is exact. Only the turn between target and edit is
+    // stale.
+    const { sm } = setup();
+    const at = Date.now();
+    const model = {
+      api: "anthropic",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+    };
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "read it" }],
+      timestamp: at,
+    } as never);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+      ...model,
+      stopReason: "toolUse",
+      timestamp: at,
+      usage: usageOf(10),
+    } as never);
+    const resultId = sm.appendMessage({
+      role: "toolResult",
+      toolCallId: "c1",
+      toolName: "read",
+      content: [{ type: "text", text: "x".repeat(40_000) }],
+      isError: false,
+      timestamp: at,
+    } as never);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "next" }],
+      ...model,
+      stopReason: "endTurn",
+      timestamp: at,
+      usage: usageOf(90_000),
+    } as never);
+    sm.appendContextEdit(resultId, {
+      content: [{ type: "text", text: "[navigate_tree] Output withheld" }],
+    } as never);
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "go on" }],
+      timestamp: at,
+    } as never);
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "ok" }],
+      ...model,
+      stopReason: "endTurn",
+      timestamp: at,
+      usage: usageOf(5_000),
+    } as never);
+
+    const projected = __testHooks.buildContextMessages(sm);
+    assert.deepEqual(
+      projected.flatMap((m) =>
+        m.role === "assistant" ? [m.usage.totalTokens] : [],
+      ),
+      [10, 0, 5_000],
+    );
+    // pi-ai anchors on the newest assistant, the one sent after the edit.
+    const estimate = await piAiEstimateContextTokens(projected);
+    assert.equal(estimate.lastUsageIndex, projected.length - 1);
+    assert.equal(estimate.usageTokens, 5_000);
+  });
+
+  it("without context_edits the projection keeps every assistant's usage (#101)", () => {
+    const { sm } = setup();
+    appendTurn(sm, "u1", "a1", 100);
+    appendTurn(sm, "u2", "a2", 90_000);
+    const projected = __testHooks.buildContextMessages(sm);
+    assert.deepEqual(
+      projected,
+      sm
+        .buildSessionContext()
+        .messages.filter((message) => message.role !== "system"),
+    );
+    assert.deepEqual(
+      projected.flatMap((m) =>
+        m.role === "assistant" ? [m.usage.totalTokens] : [],
+      ),
+      [100, 90_000],
+    );
   });
 
   it("handler returns messages = tree projection on every call (no leaf-gating)", () => {
@@ -1122,12 +1473,13 @@ describe("context event handler", () => {
 // before_agent_start anchor mandate (#31)
 //
 // The #29 `promptGuidelines` bullet landed mid-prompt (inside the Guidelines
-// section) and did not move behavior. #31 moves the policy to a
-// `before_agent_start` append, which lands at the very END of the system
-// prompt (after <project_context> and skills), is re-applied on every prompt,
-// and survives compaction. These pins cover registration, the append shape
-// (with the approved mandate spelled as a literal), the active-tool gate,
-// fail-open semantics, and byte-stability for prompt caching.
+// section) and did not move behavior. #31 moves the policy to
+// `before_agent_start`, now as the `tree_navigator` custom section: it renders
+// after <project_context> and skills, is re-applied on every prompt, and
+// survives compaction. It never returns `systemPrompt`, which would force the
+// whole prompt and drop pi's codemode section. These pins cover registration,
+// the section (with the approved mandate spelled as a literal), the
+// active-tool gate, fail-open semantics, and byte-stability for prompt caching.
 // =============================================================================
 
 describe("before_agent_start anchor mandate", () => {
@@ -1138,10 +1490,11 @@ describe("before_agent_start anchor mandate", () => {
     assert.equal(handlers.length, 1);
   });
 
-  it("appends the approved mandate to the system prompt when the tool is active", async () => {
+  it("sets the approved mandate as the tree_navigator section when the tool is active", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
+    const sections: Record<string, string> = {};
     const out = await handlers[0](
       {
         type: "before_agent_start",
@@ -1149,68 +1502,77 @@ describe("before_agent_start anchor mandate", () => {
         systemPrompt: "BASE",
         systemPromptOptions: {
           selectedTools: ["read", "bash", "navigate_tree"],
+          sections,
         },
       } as never,
       {} as never,
     );
-    assert.deepEqual(out, {
-      systemPrompt:
-        "BASE\n\nnavigate_tree: gather all context, then anchor `context-gathered`; list anchors and rewind after every milestone or rabbit hole / dead end to keep context low.",
+    assert.equal(out, undefined);
+    assert.deepEqual(sections, {
+      tree_navigator:
+        "navigate_tree: gather all context, then anchor `context-gathered`; list anchors and rewind after every milestone or rabbit hole / dead end to keep context low.",
     });
   });
 
-  it("skips the append when the tool is verifiably absent from selectedTools", async () => {
+  it("skips the section when the tool is verifiably absent from selectedTools", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
+    const sections: Record<string, string> = {};
     const out = await handlers[0](
       {
         type: "before_agent_start",
         prompt: "do the thing",
         systemPrompt: "BASE",
-        systemPromptOptions: { selectedTools: ["read", "bash"] },
+        systemPromptOptions: { selectedTools: ["read", "bash"], sections },
       } as never,
       {} as never,
     );
-    assert.deepEqual(out, {});
+    assert.equal(out, undefined);
+    assert.deepEqual(sections, {});
   });
 
-  it("fails open when selectedTools is undefined (mandate still appended)", async () => {
+  it("fails open when selectedTools is undefined (mandate still set)", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
-    const out = await handlers[0](
+    const sections: Record<string, string> = {};
+    await handlers[0](
       {
         type: "before_agent_start",
         prompt: "do the thing",
         systemPrompt: "BASE",
-        systemPromptOptions: {},
+        systemPromptOptions: { sections },
       } as never,
       {} as never,
     );
-    assert.deepEqual(out, { systemPrompt: `BASE\n\n${ANCHOR_MANDATE}` });
+    assert.deepEqual(sections, { tree_navigator: ANCHOR_MANDATE });
   });
 
   it("is byte-stable across identical calls (prompt-caching contract)", async () => {
     const { pi } = setup();
     const handlers = pi.onCalls.get("before_agent_start");
     assert.ok(handlers, "factory must register a before_agent_start handler");
-    const event = {
-      type: "before_agent_start",
-      prompt: "do the thing",
-      systemPrompt: "BASE",
-      systemPromptOptions: {
-        selectedTools: ["read", "bash", "navigate_tree"],
-      },
-    } as never;
-    const first = (await handlers[0](event, {} as never)) as {
-      systemPrompt: string;
+    const run = async (): Promise<Record<string, string>> => {
+      const sections: Record<string, string> = {};
+      await handlers[0](
+        {
+          type: "before_agent_start",
+          prompt: "do the thing",
+          systemPrompt: "BASE",
+          systemPromptOptions: {
+            selectedTools: ["read", "bash", "navigate_tree"],
+            sections,
+          },
+        } as never,
+        {} as never,
+      );
+      return sections;
     };
-    const second = (await handlers[0](event, {} as never)) as {
-      systemPrompt: string;
-    };
+    const first = await run();
+    const second = await run();
     assert.deepEqual(first, second);
-    assert.equal(first.systemPrompt, second.systemPrompt);
+    assert.equal(first.tree_navigator, second.tree_navigator);
   });
 });
 
@@ -1414,7 +1776,7 @@ describe("factory registration", () => {
     // in-band rewind (#80) has no injectable summarizer.
     const sm = SessionManager.inMemory("/tmp");
     const fakePi = makeFakePi(sm);
-    navigateTree(fakePi.pi);
+    navigateTreeDefault(fakePi.pi);
     assert.equal(fakePi.registered.length, 1);
     const tool = fakePi.registered[0];
     const ctx = makeCtx(sm);
@@ -1502,6 +1864,31 @@ describe("dispatch: list action", () => {
     );
     const text = result.content[0].text;
     assert.match(text, /^\s+\d+\.\d+%\s+\S+/m);
+  });
+
+  it("renders the shared anchor table with an aligned (after:) column for a 40-char name (#101 D19)", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    const long = "a".repeat(MAX_NAME_LENGTH);
+    const t1 = appendTurn(sm, "u1", "first reply", 100);
+    pi.pi.setLabel(t1.assistantId, "anchor:start");
+    const t2 = appendTurn(sm, "u2", "second reply", 200);
+    pi.pi.setLabel(t2.assistantId, `anchor:${long}`);
+    const result = await tool.execute(
+      "tc-1",
+      { action: "list" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const body = result.content[0].text.split("\n\n")[1];
+    assert.equal(
+      body,
+      [
+        "Active anchors (root → leaf, % of 1.0M):",
+        `   0.0%  ${"start".padEnd(MAX_NAME_LENGTH)}  (after: “first reply”)`,
+        `   0.0%  ${long}  (after: “second reply”)`,
+      ].join("\n"),
+    );
   });
 
   it("omits ' of <window>' from the header when contextWindow is 0", async () => {
@@ -2527,6 +2914,12 @@ describe("rewind phase 2: completion", () => {
           contextWindow: 1_000_000,
         },
         d.contextAfter as number,
+        {
+          latest: userQuote(f.sm, "u4"),
+          previous: userQuote(f.sm, "u3"),
+          retained: userQuote(f.sm, "u1"),
+          nextStep: "Verify the branch_summary.",
+        },
       ),
     );
     assert.deepEqual(d, {
@@ -2556,19 +2949,42 @@ describe("rewind phase 2: completion", () => {
     );
   });
 
-  it("continuation prose: [rewind] header + pending-work guidance", async () => {
+  it("continuation prose: [rewind] header, the collapsed user messages, the retained one, the next step (#135)", async () => {
     const f = await rewindFixture();
     const text = f.done.message.content;
-    assert.match(text, /^\[rewind to 'start' · collapsed as 'end'\] · /);
-    assert.match(text, /### Done/);
-    assert.match(text, /### In Progress/);
-    assert.match(text, /### Blocked/);
-    assert.match(text, /## Next Steps/);
-    assert.match(text, /are pending/);
-    assert.match(text, /It is the newest branch_summary, the current state/);
-    assert.match(text, /continuing the latest branch_summary's work/);
-    assert.match(text, /User messages retained above predate this rewind/);
-    assert.match(text, /do not re-answer them/);
+    const [header, users, next, ...rest] = text.split("\n\n");
+    assert.match(header, /^\[rewind to 'start' · collapsed as 'end'\] · /);
+    // u2..u4 are collapsed, u1 stays above the anchor.
+    assert.match(
+      users,
+      /^The latest user messages are "u3" \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC, entry [0-9a-f]{8}\) and "u4" \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC, entry [0-9a-f]{8}\), inside the collapsed work\. "u1" \(\d{4}-\d{2}-\d{2}\) is older; it is not a new request\.$/,
+    );
+    assert.ok(users.includes(`entry ${userEntry(f.sm, "u3").id})`));
+    assert.ok(users.includes(`entry ${userEntry(f.sm, "u4").id})`));
+    assert.equal(
+      next,
+      'Your next action is Next Steps item 1: "Verify the branch_summary."',
+    );
+    assert.deepEqual(rest, []);
+  });
+
+  it("continuation prose: the session file follows the quotes when the session has one (#147)", async () => {
+    const f = await rewindFixture({
+      sessionFile: "/home/u/.pi/agent/sessions/--w--/s.jsonl",
+    });
+    const [, users, next, ...rest] = f.done.message.content.split("\n\n");
+    const lines = users.split("\n");
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /^The latest user messages are "u3" /);
+    assert.equal(
+      lines[1],
+      "The full session history, with your messages and the user's, is in /home/u/.pi/agent/sessions/--w--/s.jsonl.",
+    );
+    assert.equal(
+      next,
+      'Your next action is Next Steps item 1: "Verify the branch_summary."',
+    );
+    assert.deepEqual(rest, []);
   });
 
   it("refreshes agent.state.messages to the rewound chain", async () => {
@@ -3269,6 +3685,29 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
     assert.equal(done?.details.status, "done");
   });
 
+  it("an assistant message_start while a rewind is pending writes no start anchor (#116)", async () => {
+    // Reachable case: the kill switch was on while the session built up, so
+    // no `start` exists, and it is unset before the summary turn starts.
+    const f = setup({ env: { PI_NAVIGATE_TREE_START_ANCHOR: "0" } });
+    setupRewindable(f.sm, f.pi, { capture: true, rewindToName: "cg" });
+    await requestRewind(f, { ...REWIND_ARGS, rewindTo: "cg" });
+    assert.equal(
+      __testHooks.findLabeledEntry(f.sm, START_ANCHOR_LABEL),
+      null,
+      "precondition: no start label yet",
+    );
+    // The summary turn starting: X=0 would otherwise label the mid-task leaf
+    // that the rewind is about to collapse. The kill switch is off here, so
+    // only the pending-rewind skip can stop the write.
+    delete f.env.PI_NAVIGATE_TREE_START_ANCHOR;
+    fireMessageStart(f.pi, f.ctx, "assistant");
+    assert.equal(__testHooks.findLabeledEntry(f.sm, START_ANCHOR_LABEL), null);
+    assert.ok(
+      !f.pi.setLabelCalls.some(([, label]) => label === START_ANCHOR_LABEL),
+    );
+    assert.ok(fireToolCall(f.pi, f.ctx), "still pending");
+  });
+
   it("agent_end keeps a pending rewind (agent_before_settle decides)", async () => {
     const f = await pending();
     fireAgentEnd(f.pi, f.ctx);
@@ -3460,6 +3899,275 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
     );
     assert.ok(hiddenIds(f.sm).has(entryId));
     assertNotBranched(f.sm);
+  });
+
+  it("an entry that takes the leaf after the call keeps the rewind turn a rewind turn (#149)", async () => {
+    // pi-subagents books a background agent's spend mid-turn with
+    // `pi.appendUsage`, so the leaf at execute time is a usage entry, not the
+    // assistant that streamed the rewind call. Reading the leaf as
+    // `rewindEntryId` made the rewind's own `turn_end` (which reports the
+    // message entry id) read as a summary attempt whose instruction never
+    // came — and its ending hid the assistant while rewriting its result.
+    const f = setup();
+    const { anchorId } = setupRewindable(f.sm, f.pi, { capture: true });
+    const call = appendToolCallAssistant(f.sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    f.sm.appendUsage(
+      "subagent",
+      "mistral",
+      "deepseek-v4-1-flash",
+      usageOf(1_000),
+      "agent-1",
+    );
+    const result = await f.tool.execute(
+      "tc-rewind",
+      REWIND_ARGS,
+      undefined,
+      undefined,
+      f.ctx,
+    );
+    appendToolResult(
+      f.sm,
+      "tc-rewind",
+      TOOL_NAME,
+      result.content[0].text,
+      result.details,
+    );
+    const boundary = await fireTurnEndAll(f.pi, f.ctx, call.message, {
+      commit: true,
+    });
+    assert.equal(outcomeEntries(f.sm).length, 0, "no ending");
+    assert.equal(boundary.continue, true, "the summary is asked for");
+    assert.ok(
+      boundary.entries.some(
+        (d) => d.customType === SUMMARY_REQUEST_CUSTOM_TYPE,
+      ),
+      "the instruction is delivered",
+    );
+    assertNotBranched(f.sm);
+    assert.ok(!hiddenIds(f.sm).has(call.id), "the rewind turn stays visible");
+    // The pending rewind is keyed on the assistant, not on the usage entry:
+    // the summary turn lands the branch and the continuation, which is only
+    // possible when the instruction really went out on this turn.
+    const attempt = await summaryTurn(f);
+    assert.equal(
+      rewindMessages(f.pi)[0].message.details.status,
+      "done",
+      "the summary turn completes the rewind",
+    );
+    assert.notEqual(attempt.entryId, undefined);
+    const summary = f.sm
+      .getEntries()
+      .find((entry) => entry.type === "branch_summary");
+    assert.ok(summary, "the branch_summary landed");
+    assert.ok(
+      f.sm.getBranch().some((e) => e.id === anchorId),
+      "the anchor's turn is kept",
+    );
+    // A late entry that took the leaf is new input, not collapsed work: it
+    // must reach the new branch (#149 — collectLateEntries now starts at the
+    // assistant, so it covers what landed before the tool ran).
+    const g = setup();
+    setupRewindable(g.sm, g.pi, { capture: true });
+    const call2 = appendToolCallAssistant(g.sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    g.sm.appendCustomMessageEntry("agent-result", "subagent B finished", true);
+    const result2 = await g.tool.execute(
+      "tc-rewind",
+      REWIND_ARGS,
+      undefined,
+      undefined,
+      g.ctx,
+    );
+    appendToolResult(
+      g.sm,
+      "tc-rewind",
+      TOOL_NAME,
+      result2.content[0].text,
+      result2.details,
+    );
+    await fireTurnEndAll(g.pi, g.ctx, call2.message, { commit: true });
+    assert.equal(outcomeEntries(g.sm).length, 0, "no ending");
+    await summaryTurn(g);
+    assert.equal(
+      rewindMessages(g.pi)[0].message.details.status,
+      "done",
+      "the custom message did not break the rewind turn",
+    );
+    assert.ok(
+      g.sm
+        .getBranch()
+        .some(
+          (entry) =>
+            entry.type === "custom_message" &&
+            entry.customType === "agent-result",
+        ),
+      "the late custom message rides onto the rewound branch",
+    );
+  });
+
+  it("planEnding never hides the assistant whose tool result it rewrites (#149)", () => {
+    // The invariant behind the poisoned session: a rewritten tool_result
+    // needs its tool_use in the same visible context, or the provider rejects
+    // every later request. The live shape is the #149 one — the recorded
+    // `rewindEntryId` is a usage entry, the ending's extraHidden lists the
+    // assistant and its result — so the positional owner is the only thing
+    // that names the assistant here.
+    const sm = SessionManager.inMemory("/tmp");
+    const call = appendToolCallAssistant(sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    const usageId = sm.appendUsage(
+      "subagent",
+      "mistral",
+      "deepseek-v4-1-flash",
+      usageOf(1_000),
+      "agent-1",
+    ).id;
+    const resultId = appendToolResult(sm, "tc-rewind", TOOL_NAME, "accepted");
+    const plan = __testHooks.planEnding(
+      sm,
+      {
+        toolCallId: "tc-rewind",
+        rewindEntryId: usageId,
+        rewindTo: "start",
+        newLabel: "milestone",
+        hiddenEntryIds: [],
+      },
+      "failed",
+      "the summary request could not be delivered",
+      "Summarization failed: the summary request could not be delivered. Nothing was collapsed. Try again.",
+      [call.id, resultId],
+    );
+    assert.deepEqual(
+      plan.edits.map((edit) => edit.targetId),
+      [resultId],
+      "the call keeps its tool_use; only the result is rewritten",
+    );
+    assert.deepEqual(plan.data.hiddenIds, []);
+    // Applied, the projection has the tool_use before its rewritten result.
+    for (const edit of plan.edits) {
+      sm.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    const messages = sm.buildSessionContext().messages;
+    const at = messages.findIndex(
+      (m) =>
+        m.role === "toolResult" &&
+        (m as { toolCallId?: string }).toolCallId === "tc-rewind",
+    );
+    assert.ok(at > 0);
+    const previous = messages[at - 1];
+    assert.equal(previous.role, "assistant");
+    assert.ok(
+      (previous.content as Array<{ type: string; id?: string }>).some(
+        (b) => b.type === "toolCall" && b.id === "tc-rewind",
+      ),
+      "the rewritten result keeps its tool_use",
+    );
+  });
+
+  it("rewindAssistantEntryId walks past results and bookkeeping entries (#149)", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    const call = appendToolCallAssistant(sm, [
+      { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+    ]);
+    // The leaf when the rewind ran: a sibling's result, then a usage entry.
+    appendToolResult(sm, "tc-sibling", "read", "got it");
+    sm.appendUsage(
+      "subagent",
+      "mistral",
+      "deepseek-v4-1-flash",
+      usageOf(9),
+      "a",
+    );
+    assert.equal(
+      __testHooks.rewindAssistantEntryId(
+        sm,
+        sm.getLeafId() as string,
+        "tc-rewind",
+      ),
+      call.id,
+      "the assistant that carries the call, not the leaf",
+    );
+    // Never past an assistant: an older turn can reuse the id.
+    appendToolCallAssistant(sm, [{ id: "tc-other", name: "read" }]);
+    assert.equal(
+      __testHooks.rewindAssistantEntryId(
+        sm,
+        sm.getLeafId() as string,
+        "tc-rewind",
+      ),
+      sm.getLeafId(),
+      "fall open to the leaf when the nearest assistant lacks the call",
+    );
+  });
+
+  it("planEnding keeps the result hidden when an earlier edit already hid its owner (#149)", () => {
+    // The overflow path hides the rewind's own turn when it is squeezed, so
+    // the owner can already be hidden when the ending plans its rewrite.
+    // Dropping our hide cannot undo it (the last edit wins) and resurrecting
+    // content another edit removed is not this ending's call: what poisons a
+    // session is a *visible* result under a hidden tool_use, so the result
+    // stays hidden. pi-ai fills in a "No result provided" for the harmless
+    // direction.
+    const planFor = (hideResult: boolean) => {
+      const sm = SessionManager.inMemory("/tmp");
+      const call = appendToolCallAssistant(sm, [
+        { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
+      ]);
+      const resultId = appendToolResult(sm, "tc-rewind", TOOL_NAME, "ok");
+      sm.appendContextEdit(call.id, null);
+      if (hideResult) sm.appendContextEdit(resultId, null);
+      const plan = __testHooks.planEnding(
+        sm,
+        {
+          toolCallId: "tc-rewind",
+          rewindEntryId: call.id,
+          rewindTo: "start",
+          newLabel: "milestone",
+          hiddenEntryIds: [call.id],
+        },
+        "failed",
+        "the turn was squeezed",
+        "Summarization failed: the turn was squeezed. Nothing was collapsed. Try again.",
+      );
+      return { sm, call, resultId, plan };
+    };
+    // Both already hidden: nothing to do, and nothing re-exposed.
+    const both = planFor(true);
+    assert.deepEqual(both.plan.edits, [], "no rewrite under a hidden owner");
+    // Owner hidden, result visible: the result is hidden instead of rewritten.
+    const only = planFor(false);
+    assert.deepEqual(
+      only.plan.edits.map((edit) => edit.targetId),
+      [only.resultId],
+      "the result is hidden, not rewritten",
+    );
+    assert.equal(only.plan.edits[0]?.replacement, null);
+    for (const edit of only.plan.edits) {
+      only.sm.appendContextEdit(edit.targetId, edit.replacement);
+    }
+    const messages = only.sm.buildSessionContext().messages;
+    assert.equal(
+      messages.some(
+        (m) =>
+          m.role === "toolResult" &&
+          (m as { toolCallId?: string }).toolCallId === "tc-rewind",
+      ),
+      false,
+      "no orphan result in the projection",
+    );
+    assert.equal(
+      messages.some(
+        (m) =>
+          m.role === "assistant" &&
+          JSON.stringify(m.content).includes("tc-rewind"),
+      ),
+      false,
+      "the hidden owner stays hidden",
+    );
   });
 
   it("ends when the rewind call is no longer on the active branch", async () => {
@@ -4049,39 +4757,56 @@ describe("rewind: solo-call guard (#37, restored by #90 S6)", () => {
     assert.equal(__testHooks.findInFlightAssistantToolCalls(sm, "nope"), null);
   });
 
-  it("blocks a nested rewind (issued by another tool)", () => {
+  it("accepts a codemode script's rewind only as its first nested call (#103)", () => {
     const { pi, ctx } = setup();
     const handlers = pi.onCalls.get("tool_call");
     assert.ok(handlers);
-    const result = handlers[0](
-      {
-        type: "tool_call",
-        toolCallId: "tc-code/1",
-        parentToolCallId: "tc-code",
-        toolName: TOOL_NAME,
-        input: { action: "rewind" },
-      } as never,
-      ctx as never,
-    );
-    assert.deepEqual(result, { block: true, reason: NESTED_REWIND_REFUSAL });
-    assert.equal(
-      NESTED_REWIND_REFUSAL,
-      "rewind cannot be called from inside another tool — call navigate_tree directly.",
-    );
-    // A nested list is fine.
-    assert.equal(
+    const nested = (id: string, action: string) =>
       handlers[0](
         {
           type: "tool_call",
-          toolCallId: "tc-code/2",
+          toolCallId: id,
           parentToolCallId: "tc-code",
           toolName: TOOL_NAME,
-          input: { action: "list" },
+          input: { action },
         } as never,
         ctx as never,
-      ),
-      undefined,
+      );
+    // The first nested call may be the rewind: it lands on tc-code.
+    assert.equal(nested("tc-code/1", "rewind"), undefined);
+    // A second nested rewind is refused.
+    assert.deepEqual(nested("tc-code/2", "rewind"), {
+      block: true,
+      reason: NESTED_REWIND_REFUSAL,
+    });
+  });
+
+  it("refuses a codemode script's rewind after another nested call (#103)", () => {
+    const { pi, ctx } = setup();
+    const handlers = pi.onCalls.get("tool_call");
+    assert.ok(handlers);
+    const nested = (id: string, action: string) =>
+      handlers[0](
+        {
+          type: "tool_call",
+          toolCallId: id,
+          parentToolCallId: "tc-code",
+          toolName: TOOL_NAME,
+          input: { action },
+        } as never,
+        ctx as never,
+      );
+    // A nested list is fine, but then the script's rewind is not its first call.
+    assert.equal(nested("tc-code/1", "list"), undefined);
+    // The refusal is the solo rule, with no codemode wording (#120).
+    assert.equal(
+      NESTED_REWIND_REFUSAL,
+      "rewind must be the only tool call in its message — re-issue only the rewind, alone.",
     );
+    assert.deepEqual(nested("tc-code/2", "rewind"), {
+      block: true,
+      reason: NESTED_REWIND_REFUSAL,
+    });
   });
 });
 
@@ -4364,6 +5089,9 @@ describe("rewind phase 2: multi-block text and late entries", () => {
   const NOTE_TWO =
     "The 2 messages between the branch_summary and this one arrived while the rewind was pending — they are new and still unanswered; handle them now.";
 
+  const LATE_THEN =
+    'Then your next action is Next Steps item 1: "Verify the branch_summary."';
+
   function appendLateUser(sm: SessionManager, text: string): string {
     return sm.appendMessage({
       role: "user",
@@ -4425,7 +5153,8 @@ describe("rewind phase 2: multi-block text and late entries", () => {
     }
     // No steer queue: re-appends never go back through input handlers.
     assert.deepEqual(f.pi.sendUserMessageCalls, []);
-    assert.ok(done.content.endsWith(`\n\n${NOTE_TWO}`));
+    assert.ok(done.content.endsWith(`\n\n${NOTE_TWO}\n\n${LATE_THEN}`));
+    assert.ok(!done.content.includes("inside the collapsed work"));
   });
 
   it("the continuation follows the re-appended entries once delivered", async () => {
@@ -4451,7 +5180,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
     await summaryTurn(f);
     const done = rewindMessages(f.pi)[0].message;
     assert.equal(done.details.reappendedLateMessages, 1);
-    assert.ok(done.content.endsWith(`\n\n${NOTE_ONE}`));
+    assert.ok(done.content.endsWith(`\n\n${NOTE_ONE}\n\n${LATE_THEN}`));
     assert.equal(buildLateEntriesNote(1), NOTE_ONE);
     assert.equal(buildLateEntriesNote(2), NOTE_TWO);
     assert.equal(
@@ -4553,7 +5282,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
     const done = rewindMessages(f.pi)[0].message;
     assert.equal(done.details.status, "done");
     assert.equal(done.details.reappendedLateMessages, 1);
-    assert.ok(done.content.endsWith(`\n\n${NOTE_ONE}`));
+    assert.ok(done.content.endsWith(`\n\n${NOTE_ONE}\n\n${LATE_THEN}`));
     assert.deepEqual(tailAfterSummary(f.sm), [
       "branch_summary",
       "label",
@@ -4568,11 +5297,15 @@ describe("rewind phase 2: multi-block text and late entries", () => {
     const sm = f.sm as unknown as {
       branchWithSummary: (...a: unknown[]) => string;
       buildSessionContext: () => unknown;
+      getLeafId: () => unknown;
     };
     const origBranch = sm.branchWithSummary.bind(f.sm);
     sm.branchWithSummary = (...a: unknown[]) => {
       const id = origBranch(...a);
       sm.buildSessionContext = () => {
+        throw new Error("estimate boom");
+      };
+      sm.getLeafId = () => {
         throw new Error("estimate boom");
       };
       return id;
@@ -4625,32 +5358,268 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 // =============================================================================
 
 describe("rewind message copy (byte-exact)", () => {
-  it("buildRewindDoneText", () => {
+  const PENDING = {
+    rewindTo: "start",
+    newLabel: "end",
+    beforeTokens: 30_000,
+    contextWindow: 1_000_000,
+  };
+  const HEADER =
+    "[rewind to 'start' · collapsed as 'end'] · context 3.0% → 0.4% of 1.0M";
+  const LATEST = {
+    text: "ok, ship the parser fix",
+    timestamp: "2026-11-13T07:41:09.123Z",
+  };
+  const RETAINED = {
+    text: "can you propose a demo?",
+    timestamp: "2026-11-10T18:04:32.269Z",
+  };
+
+  const PREVIOUS = {
+    text: "the parser API looks right",
+    timestamp: "2026-11-13T07:02:44.000Z",
+  };
+
+  it("buildRewindDoneText: the last two collapsed user messages + retained one + next step (#135)", () => {
     assert.equal(
-      buildRewindDoneText(
-        {
-          rewindTo: "start",
-          newLabel: "end",
-          beforeTokens: 30_000,
-          contextWindow: 1_000_000,
-        },
-        4_000,
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: LATEST,
+        previous: PREVIOUS,
+        retained: RETAINED,
+        nextStep: "Run the parser tests.",
+      }),
+      `${HEADER}\n\nThe latest user messages are "the parser API looks right" (2026-11-13 07:02 UTC) and "ok, ship the parser fix" (2026-11-13 07:41 UTC), inside the collapsed work. "can you propose a demo?" (2026-11-10) is older; it is not a new request.\n\nYour next action is Next Steps item 1: "Run the parser tests."`,
+    );
+  });
+
+  it("buildRewindDoneText: one collapsed user message", () => {
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: LATEST,
+        retained: RETAINED,
+        nextStep: "Run the parser tests.",
+      }),
+      `${HEADER}\n\nThe latest user message is "ok, ship the parser fix" (2026-11-13 07:41 UTC), inside the collapsed work. "can you propose a demo?" (2026-11-10) is older; it is not a new request.\n\nYour next action is Next Steps item 1: "Run the parser tests."`,
+    );
+  });
+
+  it("buildRewindDoneText: no user message in the collapsed work", () => {
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        retained: RETAINED,
+        nextStep: "Run the parser tests.",
+      }),
+      `${HEADER}\n\nThe user message "can you propose a demo?" (2026-11-10) predates this branch_summary; it is not a new request.\n\nYour next action is Next Steps item 1: "Run the parser tests."`,
+    );
+  });
+
+  it("buildRewindDoneText: no retained user message, no next step, no facts", () => {
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: LATEST,
+        previous: PREVIOUS,
+      }),
+      `${HEADER}\n\nThe latest user messages are "the parser API looks right" (2026-11-13 07:02 UTC) and "ok, ship the parser fix" (2026-11-13 07:41 UTC), inside the collapsed work.\n\nResume the branch_summary's Next Steps.`,
+    );
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, { latest: LATEST }),
+      `${HEADER}\n\nThe latest user message is "ok, ship the parser fix" (2026-11-13 07:41 UTC), inside the collapsed work.\n\nResume the branch_summary's Next Steps.`,
+    );
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000),
+      `${HEADER}\n\nResume the branch_summary's Next Steps.`,
+    );
+  });
+
+  it("buildRewindDoneText: late messages are the newest input, so no user message is quoted", () => {
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: LATEST,
+        retained: RETAINED,
+        nextStep: "Run the parser tests.",
+        lateCount: 1,
+      }),
+      `${HEADER}\n\nThe message between the branch_summary and this one arrived while the rewind was pending — it is new and still unanswered; handle it now.\n\nThen your next action is Next Steps item 1: "Run the parser tests."`,
+    );
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, { latest: LATEST, lateCount: 2 }),
+      `${HEADER}\n\nThe 2 messages between the branch_summary and this one arrived while the rewind was pending — they are new and still unanswered; handle them now.\n\nThen resume the branch_summary's Next Steps.`,
+    );
+  });
+
+  it("buildRewindDoneText: quotes are one line and cut at 160 / 80 / 200 chars; a bad timestamp is left out", () => {
+    const text = buildRewindDoneText(PENDING, 4_000, {
+      latest: { text: `a\n\n  b ${"x".repeat(200)}`, timestamp: "nope" },
+      previous: {
+        text: "p".repeat(161),
+        timestamp: "2026-11-13T07:02:44.000Z",
+      },
+      retained: { text: "r".repeat(81) },
+      nextStep: "s".repeat(201),
+    });
+    assert.equal(
+      text,
+      `${HEADER}\n\nThe latest user messages are "${"p".repeat(160)}…" (2026-11-13 07:02 UTC) and "a b ${"x".repeat(156)}…", inside the collapsed work. "${"r".repeat(80)}…" is older; it is not a new request.\n\nYour next action is Next Steps item 1: "${"s".repeat(200)}…"`,
+    );
+  });
+
+  it("buildRewindDoneText: collapsed quotes carry their entry id, the retained one does not (#147)", () => {
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: { ...LATEST, id: "a5797868" },
+        previous: { ...PREVIOUS, id: "56ad7a72" },
+        retained: { ...RETAINED, id: "0f1e2d3c" },
+        nextStep: "Run the parser tests.",
+      }),
+      `${HEADER}\n\nThe latest user messages are "the parser API looks right" (2026-11-13 07:02 UTC, entry 56ad7a72) and "ok, ship the parser fix" (2026-11-13 07:41 UTC, entry a5797868), inside the collapsed work. "can you propose a demo?" (2026-11-10) is older; it is not a new request.\n\nYour next action is Next Steps item 1: "Run the parser tests."`,
+    );
+    // A bad timestamp leaves the id alone.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: { text: "x", timestamp: "nope", id: "a5797868" },
+      }),
+      `${HEADER}\n\nThe latest user message is "x" (entry a5797868), inside the collapsed work.\n\nResume the branch_summary's Next Steps.`,
+    );
+  });
+
+  it("buildRewindDoneText: the session file line, in every form of the copy (#147)", () => {
+    const FILE = "/home/u/.pi/agent/sessions/--w--/s.jsonl";
+    const HISTORY = `The full session history, with your messages and the user's, is in ${FILE}.`;
+    assert.equal(buildSessionHistoryLine(FILE), HISTORY);
+    // Under the quotes, same paragraph.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: { ...LATEST, id: "a5797868" },
+        previous: { ...PREVIOUS, id: "56ad7a72" },
+        retained: RETAINED,
+        nextStep: "Run the parser tests.",
+        sessionFile: FILE,
+      }),
+      `${HEADER}\n\nThe latest user messages are "the parser API looks right" (2026-11-13 07:02 UTC, entry 56ad7a72) and "ok, ship the parser fix" (2026-11-13 07:41 UTC, entry a5797868), inside the collapsed work. "can you propose a demo?" (2026-11-10) is older; it is not a new request.\n${HISTORY}\n\nYour next action is Next Steps item 1: "Run the parser tests."`,
+    );
+    // Only a retained message.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        retained: RETAINED,
+        sessionFile: FILE,
+      }),
+      `${HEADER}\n\nThe user message "can you propose a demo?" (2026-11-10) predates this branch_summary; it is not a new request.\n${HISTORY}\n\nResume the branch_summary's Next Steps.`,
+    );
+    // No user message at all: its own paragraph.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, { sessionFile: FILE }),
+      `${HEADER}\n\n${HISTORY}\n\nResume the branch_summary's Next Steps.`,
+    );
+    // Late messages: after the late note, before the next action.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, {
+        latest: LATEST,
+        nextStep: "Run the parser tests.",
+        lateCount: 1,
+        sessionFile: FILE,
+      }),
+      `${HEADER}\n\nThe message between the branch_summary and this one arrived while the rewind was pending — it is new and still unanswered; handle it now.\n\n${HISTORY}\n\nThen your next action is Next Steps item 1: "Run the parser tests."`,
+    );
+    // No file (an in-memory session): no line.
+    assert.equal(
+      buildRewindDoneText(PENDING, 4_000, { sessionFile: undefined }),
+      `${HEADER}\n\nResume the branch_summary's Next Steps.`,
+    );
+  });
+
+  it("firstNextStep: the first list item under ## Next Steps", () => {
+    assert.equal(
+      firstNextStep("## Goal\nG\n\n## Next Steps\n1. First thing.\n2. Second."),
+      "First thing.",
+    );
+    assert.equal(
+      firstNextStep(
+        "## Next Steps\n\nintro line\n- [ ] Bullet one  \n- two\n\n## Other\n1. not this",
       ),
-      "[rewind to 'start' · collapsed as 'end'] · context 3.0% → 0.4% of 1.0M\n\nA branch_summary of the collapsed work has been appended to your context. It is the newest branch_summary, the current state; earlier branch_summary messages, if present, are older collapsed segments. Items under '### Done' are complete. Items under '### In Progress', '### Blocked', or '## Next Steps' are pending — execute them next without re-confirming with the user, continuing the latest branch_summary's work. User messages retained above predate this rewind — do not re-answer them.",
+      "[ ] Bullet one",
+    );
+    assert.equal(
+      firstNextStep(
+        "## Next Steps\n1) Paren form\n<read-files>\na\n</read-files>",
+      ),
+      "Paren form",
+    );
+    assert.equal(
+      firstNextStep("## Next Steps\n\n## Other\n1. not this"),
+      undefined,
+    );
+    assert.equal(firstNextStep("## Next Steps\n(none)"), undefined);
+    assert.equal(firstNextStep("## Goal\n1. not a next step"), undefined);
+  });
+
+  it("collectRewindDoneFacts: newest collapsed user message before the rewind call, newest retained one", () => {
+    const user = (id: string, content: unknown, timestamp: string) =>
+      ({
+        type: "message",
+        id,
+        parentId: null,
+        timestamp,
+        message: { role: "user", content },
+      }) as never;
+    const other = (id: string, type: string, role?: string) =>
+      ({
+        type,
+        id,
+        parentId: null,
+        timestamp: "t",
+        ...(role ? { message: { role, content: "assistant text" } } : {}),
+        ...(type === "custom_message" ? { content: "injected" } : {}),
+      }) as never;
+    const facts = collectRewindDoneFacts(
+      [
+        user("c1", "first collapsed", "t1"),
+        user(
+          "c2",
+          [
+            { type: "text", text: "second" },
+            { type: "image" },
+            { type: "text", text: "collapsed" },
+          ],
+          "t2",
+        ),
+        user("c3", [{ type: "image" }], "t3"),
+        other("c4", "custom_message"),
+        other("rw", "message", "assistant"),
+        user("late", "a late steer", "t5"),
+      ],
+      [user("r1", "old ask", "t0"), other("r2", "message", "assistant")],
+      "rw",
+      "## Next Steps\n1. Go.",
+    );
+    assert.deepEqual(facts, {
+      latest: { text: "second  collapsed", timestamp: "t2", id: "c2" },
+      previous: { text: "first collapsed", timestamp: "t1", id: "c1" },
+      retained: { text: "old ask", timestamp: "t0", id: "r1" },
+      nextStep: "Go.",
+    });
+    assert.deepEqual(collectRewindDoneFacts([], [], "rw", "no sections"), {
+      latest: undefined,
+      previous: undefined,
+      retained: undefined,
+      nextStep: undefined,
+    });
+    // Without the rewind entry among the collapsed ones, all of them count.
+    assert.deepEqual(
+      collectRewindDoneFacts([user("c1", "x", "t1")], [], "rw", ""),
+      {
+        latest: { text: "x", timestamp: "t1", id: "c1" },
+        previous: undefined,
+        retained: undefined,
+        nextStep: undefined,
+      },
     );
   });
 
   it("buildRewindDoneText without a context window uses the token form", () => {
     assert.equal(
-      buildRewindDoneText(
-        {
-          rewindTo: "start",
-          newLabel: "end",
-          beforeTokens: 30_000,
-          contextWindow: 0,
-        },
-        4_000,
-      ).split("\n")[0],
+      buildRewindDoneText({ ...PENDING, contextWindow: 0 }, 4_000).split(
+        "\n",
+      )[0],
       "[rewind to 'start' · collapsed as 'end'] · tokens 30000 → 4000",
     );
   });
@@ -4768,6 +5737,234 @@ describe("dispatch: rewind newLabel uniqueness", () => {
       result.content[0].text,
       "A label 'taken' already exists on the active branch — labels are unique and immutable once written, so rewind requires a fresh `newLabel`. The existing 'taken' label stays addressable via `rewindTo`. Use action='list' to review the active labels, then pick a fresh newLabel.",
     );
+  });
+});
+
+// =============================================================================
+// Anchor cap (#141)
+// =============================================================================
+
+describe("dispatch: anchor cap (#141)", () => {
+  /** `n` anchored turns `a1`…`an` with growing usage, then one big turn. */
+  function anchoredTurns(sm: SessionManager, pi: FakePi, n: number): void {
+    for (let i = 1; i <= n; i++) {
+      const t = appendTurn(sm, `u${i}`, `a${i}`, i * 5_000);
+      pi.pi.setLabel(t.assistantId, `anchor:a${i}`);
+    }
+    appendTurn(sm, "u-last", "a-last", n * 5_000 + 60_000);
+  }
+
+  async function exec(
+    tool: CapturedTool,
+    ctx: FakeCtx,
+    params: Record<string, unknown>,
+  ) {
+    return tool.execute("tc-cap", params, undefined, undefined, ctx);
+  }
+
+  const rewind = (rewindTo: string, newLabel = "fresh") => ({
+    action: "rewind",
+    rewindTo,
+    newLabel,
+    summaryFocus: "Preserve the user's instruction and continue the work.",
+  });
+
+  // Byte-exact copy, written out (not interpolated from the constant).
+  const REFUSAL_HEAD = (max: number) =>
+    `The maximum number of anchors (${max}) has been reached on the active branch. To make space, rewind further back than the last anchor: prefer the oldest anchor that keeps what you'd otherwise re-read or re-derive.\nActive anchors (root → leaf, % of 1.0M):\n`;
+
+  /** The anchor names in the refusal's table, root → leaf. */
+  const tableNames = (text: string): string[] =>
+    text
+      .split("\n")
+      .slice(2)
+      .map((row) => row.trim().split(/\s+/).at(-1) ?? "");
+
+  const names = (from: number, to: number): string[] =>
+    Array.from({ length: to - from + 1 }, (_, i) => `a${from + i}`);
+
+  it("the default cap is 10", () => {
+    assert.equal(MAX_ANCHORS_DEFAULT, 10);
+  });
+
+  it("the refusal and the rewind-hygiene guideline share one phrase", () => {
+    assert.equal(
+      PREFER_OLDEST_ANCHOR,
+      "prefer the oldest anchor that keeps what you'd otherwise re-read or re-derive",
+    );
+    const { tool } = setup();
+    const guidelines = tool.promptGuidelines as string[] | undefined;
+    assert.ok(
+      guidelines?.some((line) =>
+        line.includes(`when rewinding, ${PREFER_OLDEST_ANCHOR};`),
+      ),
+    );
+  });
+
+  it("anchor is refused at the cap; the table lists only rewind targets and names none", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 10);
+    const labelsBefore = pi.setLabelCalls.length;
+    const result = await exec(tool, ctx, { action: "anchor", name: "eleven" });
+    assert.equal(result.isError, true);
+    const text = result.content[0].text;
+    assert.ok(text.startsWith(REFUSAL_HEAD(10)), text);
+    assert.doesNotMatch(text, /rewindTo/);
+    // LIMIT maxAnchors − 1: the last anchor (a refused target) is cut.
+    assert.deepEqual(tableNames(text), names(1, 9));
+    assert.deepEqual(
+      { ...result.details, refusal: undefined },
+      {
+        rejected: "max-anchors",
+        maxAnchors: 10,
+        anchorCount: 10,
+        refusal: undefined,
+      },
+    );
+    assert.equal(pi.setLabelCalls.length, labelsBefore, "no label written");
+  });
+
+  it("anchor below the cap still lands", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 9);
+    const leaf = sm.getLeafId();
+    const result = await exec(tool, ctx, { action: "anchor", name: "ten" });
+    assert.equal(result.isError, undefined);
+    assert.equal(__testHooks.findLabeledEntry(sm, "anchor:ten"), leaf);
+  });
+
+  it("rewind to the last anchor at the cap is refused before any mutation", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 10);
+    const entriesBefore = sm.getEntries().length;
+    const leafBefore = sm.getLeafId();
+    const result = await exec(tool, ctx, rewind("a10"));
+    assert.equal(result.isError, true);
+    assert.ok(result.content[0].text.startsWith(REFUSAL_HEAD(10)));
+    assert.deepEqual(tableNames(result.content[0].text), names(1, 9));
+    assert.equal(result.details.rejected, "max-anchors");
+    assert.equal(sm.getEntries().length, entriesBefore);
+    assert.equal(sm.getLeafId(), leafBefore);
+    assert.equal(pi.sendMessageCalls.length, 0);
+  });
+
+  it("rewind further back than the last anchor is accepted at the cap", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 10);
+    const result = await exec(tool, ctx, rewind("a9"));
+    assert.notEqual(result.isError, true, result.content[0].text);
+    assert.equal(result.details.rejected, undefined);
+  });
+
+  it("a branch already over the cap can only rewind to one of the first maxAnchors − 1", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 15);
+    const refused = await exec(tool, ctx, rewind("a12"));
+    assert.equal(refused.isError, true);
+    assert.ok(refused.content[0].text.startsWith(REFUSAL_HEAD(10)));
+    assert.deepEqual(tableNames(refused.content[0].text), names(1, 9));
+    assert.equal(refused.details.anchorCount, 15);
+    const accepted = await exec(tool, ctx, rewind("a9"));
+    assert.notEqual(accepted.isError, true, accepted.content[0].text);
+  });
+
+  it("a label rewindTo would reject is not an anchor: it holds no slot", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 11);
+    // A manual `/tree` label with an invalid name is a plain label.
+    const a5 = __testHooks.findLabeledEntry(sm, "anchor:a5");
+    assert.ok(a5);
+    pi.pi.setLabel(a5, "anchor:Not Valid");
+    // 10 anchors left: the table skips the invalid label and the limit
+    // still yields 9 targets.
+    const refused = await exec(tool, ctx, { action: "anchor", name: "x" });
+    assert.equal(refused.details.anchorCount, 10);
+    assert.deepEqual(tableNames(refused.content[0].text), [
+      ...names(1, 4),
+      ...names(6, 10),
+    ]);
+    // a10 is the 9th anchor, so a rewind to it fits.
+    const accepted = await exec(tool, ctx, rewind("a10"));
+    assert.notEqual(accepted.isError, true, accepted.content[0].text);
+  });
+
+  it("an anchor lands when only an invalid label filled the last slot", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 10);
+    const a3 = __testHooks.findLabeledEntry(sm, "anchor:a3");
+    assert.ok(a3);
+    pi.pi.setLabel(a3, "anchor:Not Valid");
+    const result = await exec(tool, ctx, { action: "anchor", name: "x" });
+    assert.equal(result.isError, undefined, result.content[0].text);
+  });
+
+  it("list shows only rewind targets: LIMIT maxAnchors − 1", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 12);
+    const result = await exec(tool, ctx, { action: "list" });
+    const text = result.content[0].text;
+    assert.match(text, /^\[list\] · 9 labels · /);
+    assert.equal(result.details.count, 9);
+    const listed = [...text.matchAll(/^\s+[\d.]+%\s+(\S+)/gm)].map((m) => m[1]);
+    assert.deepEqual(listed, names(1, 9));
+  });
+
+  it("list hides a label rewindTo would reject", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 3);
+    const a2 = __testHooks.findLabeledEntry(sm, "anchor:a2");
+    assert.ok(a2);
+    pi.pi.setLabel(a2, "anchor:Not Valid");
+    const result = await exec(tool, ctx, { action: "list" });
+    assert.match(result.content[0].text, /^\[list\] · 2 labels · /);
+    assert.doesNotMatch(result.content[0].text, /Not Valid/);
+  });
+
+  it("list below the cap shows every anchor", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    anchoredTurns(sm, pi, 9);
+    const result = await exec(tool, ctx, { action: "list" });
+    assert.equal(result.details.count, 9);
+  });
+
+  it("the rewind hint's table shows only rewind targets", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ rewindHintReserveTokens: 100_000, maxAnchors: 3 }),
+      );
+      const { sm, pi, ctx } = setup();
+      await runSessionStart(pi, ctx, fixture);
+      anchoredTurns(sm, pi, 4);
+      ctx.setContextUsage(usageAt(95));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+      const { content } = pi.sendMessageCalls[0][0] as { content: string };
+      assert.deepEqual(tableNames(content), names(1, 2));
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("maxAnchors comes from tree-navigator.json", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(fixture, JSON.stringify({ maxAnchors: 3 }));
+      const { sm, pi, tool, ctx } = setup();
+      await runSessionStart(pi, ctx, fixture);
+      anchoredTurns(sm, pi, 3);
+      const anchor = await exec(tool, ctx, { action: "anchor", name: "four" });
+      assert.equal(anchor.isError, true);
+      assert.ok(anchor.content[0].text.startsWith(REFUSAL_HEAD(3)));
+      assert.deepEqual(tableNames(anchor.content[0].text), names(1, 2));
+      const refused = await exec(tool, ctx, rewind("a3"));
+      assert.equal(refused.details.rejected, "max-anchors");
+      const accepted = await exec(tool, ctx, rewind("a2"));
+      assert.notEqual(accepted.isError, true, accepted.content[0].text);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
   });
 });
 
@@ -5197,12 +6394,12 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     // Variant A guidance + the full chronological anchor list, including
     // rewindTo itself.
     assert.match(text, /Rewind further back to actually free context/);
-    assert.match(text, /'kickoff'/);
-    assert.match(text, /'impl-start'/);
+    assert.match(text, / {2}kickoff\n/);
+    assert.match(text, / {2}impl-start$/);
     // Byte-exact pin (#84 moved the anchor walk into formatActiveAnchors).
     assert.equal(
       text,
-      "Rewinding to 'impl-start' (as 'done') would free only ~0.0k tokens. Rewind further back to actually free context, or keep working. Active anchors: 'kickoff' 0.6% · 'impl-start' 1.2% of 1.0M",
+      "Rewinding to 'impl-start' (as 'done') would free only ~0.0k tokens. Rewind further back to actually free context.\nActive anchors (root → leaf, % of 1.0M):\n   0.6%  kickoff\n   1.2%  impl-start",
     );
     // The numeric bar itself is NEVER printed agent-visible.
     assert.ok(
@@ -5250,7 +6447,7 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     assert.match(text, /'start'/);
     assert.equal(
       text,
-      "Rewinding to 'start' (as 'done') would free only ~0.0k tokens. No earlier anchors — keep working and rewind later once more has accumulated above it. Active anchors: 'start' 0.6% of 1.0M",
+      "Rewinding to 'start' (as 'done') would free only ~0.0k tokens. No earlier anchors — keep working and rewind later once more has accumulated above it.\nActive anchors (root → leaf, % of 1.0M):\n   0.6%  start",
     );
     assert.ok(!text.includes(String(MIN_REWIND_SAVINGS_TOKENS)));
     assert.equal(fireToolCall(pi, ctx), undefined);
@@ -5277,8 +6474,82 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     assert.equal(r.details.rejected, "min-savings");
     assert.equal(
       r.content[0].text,
-      "Rewinding to 'start' (as 'done') would free only ~0.0k tokens. No earlier anchors — keep working and rewind later once more has accumulated above it. Active anchors: 'start' 6.0k",
+      "Rewinding to 'start' (as 'done') would free only ~0.0k tokens. No earlier anchors — keep working and rewind later once more has accumulated above it.\nActive anchors (root → leaf):\n   6.0k  start",
     );
+  });
+
+  it("older anchors that free no more keep the 'keep working' exit (#154)", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    const t1 = appendTurn(sm, "u1", "a1", 6_000);
+    pi.pi.setLabel(t1.assistantId, "anchor:start");
+    const t2 = appendTurn(sm, "u2", "a2", 6_001);
+    pi.pi.setLabel(t2.assistantId, "anchor:next");
+    appendTurn(sm, "u3", "a3", 6_002);
+    const r = await tool.execute(
+      "tc-floor-none-older",
+      {
+        action: "rewind",
+        rewindTo: "next",
+        newLabel: "done",
+        summaryFocus: "Preserve user instructions and continue.",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(r.details.rejected, "min-savings");
+    assert.match(
+      r.content[0].text,
+      /^Rewinding to 'next' \(as 'done'\) would free only ~0\.0k tokens\. No anchor in the table frees enough yet — keep working and rewind later once more has accumulated\.\n/,
+    );
+  });
+
+  it("an anchor counted by another model's larger tokenizer is not refused (#154)", async () => {
+    // The anchor's reply counted 200k; the live replies count 150k (another
+    // model) though 40k characters came after the anchor. before − target
+    // is about −50k; the collapsed entries alone are about 10k.
+    const { sm, pi, tool, ctx } = setup();
+    const t1 = appendTurn(sm, "u1", "a1", 200_000);
+    pi.pi.setLabel(t1.assistantId, "anchor:start");
+    appendTurn(sm, "u2", "x".repeat(40_000), 150_000);
+    appendTurn(sm, "u3", "a3", 150_100);
+    const r = await tool.execute(
+      "tc-floor-cross-model",
+      {
+        action: "rewind",
+        rewindTo: "start",
+        newLabel: "end",
+        summaryFocus: "Preserve user instructions and continue.",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(r.isError, undefined, r.content[0].text);
+    assert.equal(r.details.status, "summary-requested");
+  });
+
+  it("the refusal never prints a negative estimate (#154)", async () => {
+    const { sm, pi, tool, ctx } = setup();
+    const t1 = appendTurn(sm, "u1", "a1", 200_000);
+    pi.pi.setLabel(t1.assistantId, "anchor:start");
+    appendTurn(sm, "u2", "a2", 150_000);
+    appendTurn(sm, "u3", "a3", 150_100);
+    const r = await tool.execute(
+      "tc-floor-negative",
+      {
+        action: "rewind",
+        rewindTo: "start",
+        newLabel: "done",
+        summaryFocus: "Preserve user instructions and continue.",
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(r.details.rejected, "min-savings");
+    assert.ok((r.details.apparentSavings as number) >= 0);
+    assert.ok(!r.content[0].text.includes("~-"), r.content[0].text);
   });
 
   it("an empty-named manual label never counts as the oldest anchor", async () => {
@@ -5308,7 +6579,7 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     // The rejection lists only names rewindTo accepts (no `''`).
     assert.match(
       r.content[0].text,
-      /Active anchors: 'start' [\d.]+% of 1\.0M$/,
+      /\nActive anchors \(root → leaf, % of 1\.0M\):\n +[\d.]+% {2}start$/,
     );
   });
 
@@ -5426,7 +6697,7 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     assert.ok(text.includes(`≥${MIN_SUMMARY_FOCUS_LENGTH}-char focus`));
   });
 
-  it("registers the two rewind-hygiene promptGuidelines byte-exactly and in order", () => {
+  it("registers the one rewind-hygiene promptGuideline byte-exactly (#153 removed the pending-question bullet)", () => {
     // Exact array length + per-element byte equality + order (the 2026-09-13
     // reflection's Lesson 3: `includes`-only pins pass under reordering).
     // These bullets are static and NOT config-gated — `registerTool` fixes
@@ -5437,7 +6708,6 @@ describe("dispatch: rewind min-savings floor (#21)", () => {
     assert.ok(Array.isArray(guidelines), "promptGuidelines must be registered");
     const expected = [
       "navigate_tree: when rewinding, prefer the oldest anchor that keeps what you'd otherwise re-read or re-derive; persist durable findings to files first.",
-      "navigate_tree: don't rewind while a user decision or unresolved question is pending — ask the user instead.",
     ];
     assert.equal(
       guidelines?.length,
@@ -5534,7 +6804,31 @@ function makeConfigFixture(): ConfigFixture {
   const projectDir = join(root, "project");
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(projectDir, { recursive: true });
+  // pi's auto-compaction defaults to on, which turns the hint off (#101,
+  // D9): the fixture's pi settings turn it off unless a test says otherwise.
+  writePiSettings(
+    { root, agentDir, projectDir },
+    { compaction: { enabled: false } },
+  );
   return { root, agentDir, projectDir };
+}
+
+/** Write the fixture's global pi `settings.json` (#101). */
+function writePiSettings(fixture: ConfigFixture, settings: unknown): void {
+  writeFileSync(
+    join(fixture.agentDir, "settings.json"),
+    JSON.stringify(settings),
+  );
+}
+
+/** Write the fixture's project pi `.pi/settings.json` (#101). */
+function writeProjectPiSettings(
+  fixture: ConfigFixture,
+  settings: unknown,
+): void {
+  const dir = join(fixture.projectDir, CONFIG_DIR_NAME);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
 }
 
 function cleanupConfigFixture(fixture: ConfigFixture): void {
@@ -5573,24 +6867,16 @@ function usageAt(percent: number, contextWindow = 1_000_000): ContextUsage {
 }
 
 /**
- * The hint text at `percent` of `contextWindow` (via `usageAt`), with the
- * reserve the test config sets and the active-anchor list the handler must
- * render (default: the lone `anchorStart` label at 0.0% of 1.0M).
+ * The hint text at `percent` of `contextWindow`, with the active-anchor
+ * list the handler must render (default: the lone `anchorStart` label at
+ * 0.0% of 1.0M). The copy carries the percentage only (#114).
  */
 function expectedHint(
   percent: number,
-  anchors = "'start' 0.0% of 1.0M",
-  reserve = 100_000,
+  anchors = "Active anchors (root → leaf, % of 1.0M):\n   0.0%  start",
   contextWindow = 1_000_000,
 ): string {
-  const usage = usageAt(percent, contextWindow);
-  return buildRewindHintText(
-    percent,
-    contextWindow - (usage.tokens ?? 0),
-    reserve,
-    contextWindow,
-    anchors,
-  );
+  return buildRewindHintText(percent, contextWindow, anchors);
 }
 
 /**
@@ -5631,6 +6917,15 @@ function fireTurnEnd(pi: FakePi, ctx: FakeCtx, turnIndex = 0): void {
   handlers[1]({ type: "turn_end", turnIndex } as never, ctx as never);
 }
 
+/** Fire every captured `message_start` handler for a message of `role`. */
+function fireMessageStart(pi: FakePi, ctx: FakeCtx, role: string): void {
+  const handlers = pi.onCalls.get("message_start");
+  assert.ok(handlers, "factory must register a message_start handler");
+  for (const h of handlers) {
+    h({ type: "message_start", message: { role } } as never, ctx as never);
+  }
+}
+
 /** Fire the captured `agent_end` handler (run-end fallback). */
 function fireAgentEnd(pi: FakePi, ctx: FakeCtx): void {
   const handlers = pi.onCalls.get("agent_end");
@@ -5653,7 +6948,10 @@ async function fireBeforeAgentStart(
       type: "before_agent_start",
       prompt: "p",
       systemPrompt: "BASE",
-      systemPromptOptions: selectedTools === undefined ? {} : { selectedTools },
+      systemPromptOptions:
+        selectedTools === undefined
+          ? { sections: {} }
+          : { selectedTools, sections: {} },
     } as never,
     ctx as never,
   );
@@ -5701,7 +6999,7 @@ describe("rewind hint: session_start config wiring (#44)", () => {
       // Byte-exact pin: the anchors are named, so no `list` call is needed.
       assert.equal(
         pi.sendMessageCalls[0][0].content,
-        "[navigate_tree hint] Context is at 90.0% of 1.0M — 100.0k tokens left, within the 100.0k reserve. Persist what matters to files now, then rewind to the oldest appropriate anchor. Active anchors: 'start' 0.0% of 1.0M",
+        "[navigate_tree hint] Context is at 90.0% of 1.0M. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).\nActive anchors (root → leaf, % of 1.0M):\n   0.0%  start",
       );
     } finally {
       cleanupConfigFixture(fixture);
@@ -6034,7 +7332,7 @@ describe("rewind hint: turn_end handler (#44)", () => {
       assert.equal(pi.sendMessageCalls.length, 1);
       assert.equal(
         (pi.sendMessageCalls[0][0] as { content: string }).content,
-        "[navigate_tree hint] Context is at 105.0% of 1.0M — 0.0k tokens left, within the 100.0k reserve. Persist what matters to files now, then rewind to the oldest appropriate anchor. Active anchors: 'start' 0.0% of 1.0M",
+        "[navigate_tree hint] Context is at 105.0% of 1.0M. Persist what matters to files now. After the files are written, rewind to the oldest appropriate anchor in a call of its own (no other tool call in the same message or script).\nActive anchors (root → leaf, % of 1.0M):\n   0.0%  start",
       );
     } finally {
       cleanupConfigFixture(fixture);
@@ -6117,7 +7415,7 @@ describe("rewind hint: turn_end handler (#44)", () => {
       assert.deepEqual(pi.sendMessageCalls[1], [
         {
           customType: REWIND_HINT_CUSTOM_TYPE,
-          content: expectedHint(21, undefined, 800_000),
+          content: expectedHint(21),
           display: true,
         },
       ]);
@@ -6176,7 +7474,10 @@ describe("rewind hint: turn_end handler (#44)", () => {
       const text = String(
         (pi.sendMessageCalls[0][0] as { content: unknown }).content,
       );
-      assert.match(text, /Active anchors: 'start' [\d.]+% of 1\.0M$/);
+      assert.match(
+        text,
+        /\nActive anchors \(root → leaf, % of 1\.0M\):\n +[\d.]+% {2}start$/,
+      );
     } finally {
       cleanupConfigFixture(fixture);
     }
@@ -6186,9 +7487,12 @@ describe("rewind hint: turn_end handler (#44)", () => {
     const fixture = makeConfigFixture();
     try {
       writeGlobalConfig(fixture, ENABLED_CONFIG);
-      const { sm, pi, ctx } = setup();
       // `anchor:` is not a valid `rewindTo`, so the model must not be
-      // pointed at it.
+      // pointed at it. The auto start anchor (default X=0, #116) would
+      // label the leaf at this turn_end, so it is switched off here.
+      const { sm, pi, ctx } = setup({
+        env: { PI_NAVIGATE_TREE_START_ANCHOR: "0" },
+      });
       const t = appendTurn(sm, "u-empty", "a-empty");
       pi.pi.setLabel(t.assistantId, "anchor:");
       await runSessionStart(pi, ctx, fixture);
@@ -6464,7 +7768,9 @@ describe("rewind hint: turn_end handler (#44)", () => {
         { sessionManager: sm } as never,
       ) as { messages: unknown[] };
       assert.ok(
-        JSON.stringify(projected.messages).includes(text),
+        JSON.stringify(projected.messages).includes(
+          JSON.stringify(text).slice(1, -1),
+        ),
         "the rewind hint custom_message must survive the context projection",
       );
     } finally {
@@ -6552,11 +7858,91 @@ describe("rewind hint: suppressed on turns a rewind owns (#80)", () => {
         [
           {
             customType: REWIND_HINT_CUSTOM_TYPE,
-            content: expectedHint(95, "'start' 0.6% · 'end' 0.6% of 1.0M"),
+            content: expectedHint(
+              95,
+              "Active anchors (root → leaf, % of 1.0M):\n   0.6%  start\n   0.6%  end",
+            ),
             display: true,
           },
         ],
       ]);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("a landed rewind re-arms a spent crossing: a context still inside the reserve gets a fresh hint (#137)", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ rewindHintReserveTokens: 100_000 }),
+      );
+      const f = setup();
+      setupRewindable(f.sm, f.pi, { capture: true });
+      await runSessionStart(f.pi, f.ctx, fixture);
+      f.ctx.setContextUsage(usageAt(95));
+
+      // A normal turn spends the crossing; a second one stays silent.
+      for (const text of ["work", "more work"]) {
+        const turn = assistantMessage([{ type: "text", text }], "stop");
+        f.sm.appendMessage(turn as never);
+        await fireTurnEndAll(f.pi, f.ctx, turn);
+      }
+      assert.equal(hintCalls(f.pi).length, 1, "spent after the crossing");
+
+      await requestRewind(f);
+      await summaryTurn(f);
+      assert.equal(rewindMessages(f.pi)[0].message.details.status, "done");
+      assert.equal(hintCalls(f.pi).length, 1, "not on the completing turn");
+
+      // Still at 95% after the landing: the next normal turn fires again.
+      const next = assistantMessage([{ type: "text", text: "next" }], "stop");
+      f.sm.appendMessage(next as never);
+      await fireTurnEndAll(f.pi, f.ctx, next);
+      assert.equal(hintCalls(f.pi).length, 2, "re-armed by the landing");
+      // And once only: the re-armed crossing is spent again.
+      const after = assistantMessage([{ type: "text", text: "after" }], "stop");
+      f.sm.appendMessage(after as never);
+      await fireTurnEndAll(f.pi, f.ctx, after);
+      assert.equal(hintCalls(f.pi).length, 2);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("a rewind that fails does not re-arm a spent crossing (#137)", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ rewindHintReserveTokens: 100_000 }),
+      );
+      const f = setup();
+      setupRewindable(f.sm, f.pi, { capture: true });
+      await runSessionStart(f.pi, f.ctx, fixture);
+      f.ctx.setContextUsage(usageAt(95));
+      const turn = assistantMessage([{ type: "text", text: "work" }], "stop");
+      f.sm.appendMessage(turn as never);
+      await fireTurnEndAll(f.pi, f.ctx, turn);
+      assert.equal(hintCalls(f.pi).length, 1);
+
+      await requestRewind(f);
+      for (let i = 0; i < 3; i++) {
+        await summaryTurn(f, "Okay, summarizing now.", "stop", {
+          commit: true,
+        });
+      }
+      assert.deepEqual(
+        outcomeEntries(f.sm).map((o) => o.status),
+        ["failed"],
+        "the rewind ended without landing",
+      );
+      assert.equal(rewindMessages(f.pi).length, 0);
+      const next = assistantMessage([{ type: "text", text: "next" }], "stop");
+      f.sm.appendMessage(next as never);
+      await fireTurnEndAll(f.pi, f.ctx, next);
+      assert.equal(hintCalls(f.pi).length, 1, "still spent");
     } finally {
       cleanupConfigFixture(fixture);
     }
@@ -6630,9 +8016,9 @@ describe("rewind hint: per-model modelOverrides (#86)", () => {
       ctx.setContextUsage(usageAt(92));
       fireTurnEnd(pi, ctx);
       assert.equal(pi.sendMessageCalls.length, 1);
-      assert.match(
-        String((pi.sendMessageCalls[0][0] as { content: unknown }).content),
-        /within the 100\.0k reserve/,
+      assert.equal(
+        (pi.sendMessageCalls[0][0] as { content: unknown }).content,
+        expectedHint(92),
       );
     } finally {
       cleanupConfigFixture(fixture);
@@ -6652,9 +8038,9 @@ describe("rewind hint: per-model modelOverrides (#86)", () => {
       ctx.model = { api: "openai", provider: "x", id: "other" };
       fireTurnEnd(pi, ctx);
       assert.equal(pi.sendMessageCalls.length, 1);
-      assert.match(
-        String((pi.sendMessageCalls[0][0] as { content: unknown }).content),
-        /within the 100\.0k reserve/,
+      assert.equal(
+        (pi.sendMessageCalls[0][0] as { content: unknown }).content,
+        expectedHint(99),
       );
     } finally {
       cleanupConfigFixture(fixture);
@@ -6775,19 +8161,235 @@ describe("rewind hint: per-model modelOverrides (#86)", () => {
   });
 });
 
-describe("automatic start anchor (#55)", () => {
-  const ENV_KEY = "PI_NAVIGATE_TREE_START_ANCHOR";
-  let savedEnv: string | undefined;
+describe("rewind hint: fallback-provider alias providers (#151)", () => {
+  const BASE = "opencode-go";
+  const ALIAS = "opencode-go-2";
+  const DEEPSEEK = "deepseek-v4.1-flash";
+  const BASE_KEY = `${BASE}/${DEEPSEEK}`;
+  const ALIAS_KEY = `${ALIAS}/${DEEPSEEK}`;
 
-  beforeEach(() => {
-    savedEnv = process.env[ENV_KEY];
-    delete process.env[ENV_KEY];
+  /** A session whose live model is the alias provider's clone of DeepSeek. */
+  async function aliasSetup(config: unknown): Promise<{
+    fixture: ConfigFixture;
+    pi: FakePi;
+    ctx: FakeCtx;
+  }> {
+    const fixture = makeConfigFixture();
+    writeGlobalConfig(fixture, JSON.stringify(config));
+    const { sm, pi, ctx } = setup();
+    anchorStart(sm, pi);
+    ctx.model = {
+      api: "openai-responses",
+      provider: ALIAS,
+      id: DEEPSEEK,
+    };
+    await runSessionStart(pi, ctx, fixture);
+    return { fixture, pi, ctx };
+  }
+
+  it("subscribes at load and asks for the map on session_start", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      const { pi, ctx } = setup();
+      // Subscribed before any session event: pi has no replay, so a map
+      // emitted while this extension was unloaded is only reachable this way.
+      assert.deepEqual(pi.events.channels(), [ALIASES_EVENT]);
+      await runSessionStart(pi, ctx, fixture);
+      // One request, no payload (the contract's request event).
+      assert.deepEqual(pi.events.emitted, [[ALIASES_REQUEST_EVENT, undefined]]);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
   });
 
-  afterEach(() => {
-    if (savedEnv === undefined) delete process.env[ENV_KEY];
-    else process.env[ENV_KEY] = savedEnv;
-    savedEnv = undefined;
+  it("the session_start request round trip resolves the base entry", async () => {
+    // No `deliver` here: a stand-in producer answers the consumer's own
+    // `session_start` request over the bus, as pi-fallback-provider#26's
+    // phase-1 registration does, so the first turn already resolves the map.
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({
+          modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+        }),
+      );
+      const { sm, pi, ctx } = setup();
+      anchorStart(sm, pi);
+      ctx.model = { api: "openai-responses", provider: ALIAS, id: DEEPSEEK };
+      pi.pi.events.on(ALIASES_REQUEST_EVENT, () => {
+        pi.pi.events.emit(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      });
+      await runSessionStart(pi, ctx, fixture);
+      assert.deepEqual(pi.events.emitted, [
+        [ALIASES_REQUEST_EVENT, undefined],
+        [ALIASES_EVENT, { aliases: { [ALIAS]: BASE } }],
+      ]);
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("an alias provider resolves the base provider's entry", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      // 92% of 1M = 80k left: no base reserve exists, so a hint here can only
+      // come from the base-provider entry reached through the alias map.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+      assert.equal(
+        (pi.sendMessageCalls[0][0] as { content: unknown }).content,
+        expectedHint(92),
+      );
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("an exact alias key beats the base entry", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: {
+        [BASE_KEY]: { rewindHintReserveTokens: 100_000 },
+        [ALIAS_KEY]: { rewindHintReserveTokens: 50_000 },
+      },
+    });
+    try {
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      // 80k left: inside the 100k base entry, outside the 50k alias entry.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 0);
+      // 40k left: inside the alias entry.
+      ctx.setContextUsage(usageAt(96));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("without the alias map the exact-key rule is unchanged", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      // pi-fallback-provider absent (or too old to publish the map): the
+      // base-provider entry must not match the alias provider.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 0);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("a map update mid-session applies on the next turn", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      // Before the reply lands, the alias is not in the map.
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 0);
+      // The reply arrives between two turns: the next turn reads it.
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+      // A later sync re-emits the full map, so a removed alias stops
+      // resolving on the next turn (climbing out of the reserve re-arms the
+      // crossing first, so a second hint is possible at all).
+      ctx.setContextUsage(usageAt(10));
+      fireTurnEnd(pi, ctx);
+      pi.events.deliver(ALIASES_EVENT, { aliases: {} });
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("a malformed payload keeps the last good map", async () => {
+    const { fixture, pi, ctx } = await aliasSetup({
+      modelOverrides: { [BASE_KEY]: { rewindHintReserveTokens: 100_000 } },
+    });
+    try {
+      pi.events.deliver(ALIASES_EVENT, { aliases: { [ALIAS]: BASE } });
+      // None of these is the contract's shape: a bad emit must not silently
+      // drop alias resolution for the rest of the session.
+      for (const payload of [undefined, null, {}, { aliases: [] }, "x", 7]) {
+        pi.events.deliver(ALIASES_EVENT, payload);
+      }
+      ctx.setContextUsage(usageAt(92));
+      fireTurnEnd(pi, ctx);
+      assert.equal(pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+});
+
+describe("automatic start anchor (#55)", () => {
+  const ENV_KEY = "PI_NAVIGATE_TREE_START_ANCHOR";
+
+  it("the default export reads process.env at write time, even after a reassignment; an injected env ignores it (#118)", async () => {
+    // The one test that touches the real kill switch in process.env: it pins
+    // the production binding, so it sets and restores the variable itself.
+    const saved = process.env[ENV_KEY];
+    const fixture = makeConfigFixture();
+    try {
+      // Default export: the kill switch in process.env suppresses the write,
+      // and clearing it later applies without a new instance.
+      process.env[ENV_KEY] = "0";
+      const sm = SessionManager.inMemory("/tmp");
+      const pi = makeFakePi(sm);
+      navigateTreeDefault(pi.pi);
+      const ctx = makeCtx(sm);
+      await runSessionStart(pi, ctx, fixture);
+      const userId = sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "first prompt" }],
+      } as never);
+      fireMessageStart(pi, ctx, "assistant");
+      assert.equal(pi.setLabelCalls.length, 0, "process.env =0 must suppress");
+      // A wholesale reassignment is seen too: the lookup goes through the
+      // global on every write, never through a captured object.
+      delete process.env[ENV_KEY];
+      const original = process.env;
+      try {
+        process.env = { ...original, [ENV_KEY]: "0" };
+        fireMessageStart(pi, ctx, "assistant");
+        assert.equal(pi.setLabelCalls.length, 0, "reassigned =0 suppresses");
+      } finally {
+        process.env = original;
+      }
+      delete process.env[ENV_KEY];
+      fireMessageStart(pi, ctx, "assistant");
+      assert.deepEqual(pi.setLabelCalls, [[userId, START_ANCHOR_LABEL]]);
+
+      // Injected env: a caller-set process.env =0 does not leak in.
+      process.env[ENV_KEY] = "0";
+      const f = setup();
+      await runSessionStart(f.pi, f.ctx, fixture);
+      const userId2 = f.sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "first prompt" }],
+      } as never);
+      fireMessageStart(f.pi, f.ctx, "assistant");
+      assert.deepEqual(f.pi.setLabelCalls, [[userId2, START_ANCHOR_LABEL]]);
+    } finally {
+      if (saved === undefined) delete process.env[ENV_KEY];
+      else process.env[ENV_KEY] = saved;
+      cleanupConfigFixture(fixture);
+    }
   });
 
   it("registers exactly one agent_end handler", () => {
@@ -6797,9 +8399,92 @@ describe("automatic start anchor (#55)", () => {
     assert.equal(handlers.length, 1);
   });
 
-  it("defaults to X=2 with no config: silent write at the 2nd turn, no model message, no UI", async () => {
+  it("defaults to X=0 with no config (#116): labels the first user prompt at the first assistant message_start, silently", async () => {
     const fixture = makeConfigFixture();
     try {
+      const { sm, pi, ctx } = setup();
+      await runSessionStart(pi, ctx, fixture);
+      assert.deepEqual(ctx.notifyCalls, [], "absent config must not warn");
+      assert.equal(START_ANCHOR_DEFAULT_TURNS, 0);
+
+      const userId = sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "first prompt" }],
+      } as never);
+      // The user message's own message_start is not the trigger.
+      fireMessageStart(pi, ctx, "user");
+      assert.equal(pi.setLabelCalls.length, 0);
+      fireMessageStart(pi, ctx, "assistant");
+      assert.deepEqual(pi.setLabelCalls, [[userId, START_ANCHOR_LABEL]]);
+      assert.equal(
+        __testHooks.findLabeledEntry(sm, START_ANCHOR_LABEL),
+        userId,
+      );
+      // Once per session: later assistant messages and turns do not re-write.
+      appendTurn(sm, "u2", "a2");
+      fireMessageStart(pi, ctx, "assistant");
+      fireTurnEnd(pi, ctx, 0);
+      fireAgentEnd(pi, ctx);
+      assert.equal(pi.setLabelCalls.length, 1);
+      // Silent: label entry only — no model message, no UI.
+      assert.equal(pi.sendMessageCalls.length, 0);
+      assert.deepEqual(ctx.notifyCalls, []);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("X=0: turn_end backs up a missed message_start (labels the turn's tail)", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      const { sm, pi, ctx } = setup();
+      await runSessionStart(pi, ctx, fixture);
+      appendTurn(sm, "u1", "a1");
+      const leaf = sm.getLeafId();
+      fireTurnEnd(pi, ctx, 0);
+      assert.deepEqual(pi.setLabelCalls, [[leaf, START_ANCHOR_LABEL]]);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("X>0: the assistant message_start is a no-op", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(fixture, JSON.stringify({ anchorStartAfterTurns: 1 }));
+      const { sm, pi, ctx } = setup();
+      await runSessionStart(pi, ctx, fixture);
+      sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "first prompt" }],
+      } as never);
+      fireMessageStart(pi, ctx, "assistant");
+      assert.equal(pi.setLabelCalls.length, 0);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("X=0: the kill switch suppresses the message_start write", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      const { sm, pi, ctx } = setup({ env: { [ENV_KEY]: "0" } });
+      await runSessionStart(pi, ctx, fixture);
+      sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "first prompt" }],
+      } as never);
+      fireMessageStart(pi, ctx, "assistant");
+      assert.equal(pi.setLabelCalls.length, 0);
+    } finally {
+      cleanupConfigFixture(fixture);
+    }
+  });
+
+  it("X=2 when configured: silent write at the 2nd turn, no model message, no UI", async () => {
+    const fixture = makeConfigFixture();
+    try {
+      writeGlobalConfig(fixture, JSON.stringify({ anchorStartAfterTurns: 2 }));
       const { sm, pi, ctx } = setup();
       await runSessionStart(pi, ctx, fixture);
       assert.deepEqual(ctx.notifyCalls, [], "absent config must not warn");
@@ -7050,12 +8735,12 @@ describe("automatic start anchor (#55)", () => {
   it("kill switch is read at write time: =0 skips both triggers; unset retries", async () => {
     const fixture = makeConfigFixture();
     try {
-      const { sm, pi, ctx } = setup();
+      const { sm, pi, ctx, env } = setup();
       await runSessionStart(pi, ctx, fixture);
       appendTurn(sm, "u1", "a1");
       appendTurn(sm, "u2", "a2");
       const leaf = sm.getLeafId();
-      process.env[ENV_KEY] = "0";
+      env[ENV_KEY] = "0";
       fireTurnEnd(pi, ctx, 1);
       fireAgentEnd(pi, ctx);
       assert.equal(
@@ -7063,7 +8748,7 @@ describe("automatic start anchor (#55)", () => {
         0,
         "kill switch must suppress both triggers",
       );
-      delete process.env[ENV_KEY];
+      delete env[ENV_KEY];
       // A skipped settle left the session unsettled: the next trigger retries.
       fireAgentEnd(pi, ctx);
       assert.deepEqual(pi.setLabelCalls, [[leaf, START_ANCHOR_LABEL]]);
@@ -7425,5 +9110,4750 @@ describe("README: history-mirroring providers (#90)", () => {
       readme,
       /instruction message and its hidden re-sends \(#90\) are untested on history-mirroring providers/,
     );
+  });
+});
+
+describe("README: rewind-driven compaction naming (#101)", () => {
+  const readme = readFileSync(
+    new URL("../../README.md", import.meta.url),
+    "utf8",
+  );
+
+  it("says 'overflow recovery' only inside the quoted final error", () => {
+    const lines = readme
+      .split("\n")
+      .filter((line) => /overflow recovery/i.test(line));
+    assert.ok(lines.length > 0);
+    for (const line of lines) {
+      assert.ok(
+        line.startsWith(
+          "[navigate_tree] Context overflow recovery failed: <reason>.",
+        ),
+        line,
+      );
+    }
+  });
+
+  it("documents the either-or error and the D8 text byte-exact", () => {
+    assert.ok(readme.includes(REWIND_COMPACTION_OFF_TEXT));
+    assert.ok(readme.includes(buildRewindCompactionFailedText("<reason>")));
+    assert.ok(
+      readme.includes(
+        buildReserveOrderWarning(10000, 16384, "anthropic/claude-haiku-5-5"),
+      ),
+    );
+    assert.ok(readme.includes(buildWithheldNoticeText(19_000)));
+    assert.ok(
+      readme.includes(
+        buildForcedRewindText(
+          100_000,
+          2,
+          "Active anchors (root → leaf, % of 100k):\n   4.1%  start\n  12.0%  context-gathered",
+        ),
+      ),
+    );
+  });
+});
+
+// =============================================================================
+// Rewind-driven compaction (#101)
+//
+// The overflow turns are simulated: the overflowed assistant is appended as
+// pi persists it, then the boundaries fire in pi's order (`turn_end`,
+// `agent_end`, `agent_before_settle`, `agent_settled`). Window 100k, hint
+// reserve 20k, pi's compaction off with its default reserve (16384), so the
+// target is 83 616 tokens.
+// =============================================================================
+
+describe("rewind-driven compaction (#101)", () => {
+  const WINDOW = 100_000;
+  const BIG = "x".repeat(48_000); // ~12k tokens
+  const theme = { fg: (color: string, text: string) => `<${color}>${text}` };
+
+  interface Forced {
+    fixture: ConfigFixture;
+    sm: SessionManager;
+    pi: FakePi;
+    ctx: FakeCtx;
+    tool: CapturedTool;
+    /** The batch: the issuing assistant and its two big results (r1, r2). */
+    issuerId: string;
+    r1: string;
+    r2: string;
+  }
+
+  async function forcedSetup(
+    opts: {
+      config?: Record<string, unknown>;
+      piSettings?: Record<string, unknown>;
+      anchor?: boolean;
+      issuerTokens?: number;
+      /** Live model override, e.g. an alias provider (#151). */
+      model?: { provider: string; id: string };
+      /** Alias map already registered when the session starts (#151). */
+      aliases?: Record<string, string>;
+      /** Alias map a stand-in producer answers the session_start request with. */
+      answersRequest?: Record<string, string>;
+    } = {},
+  ): Promise<Forced> {
+    const fixture = makeConfigFixture();
+    writeGlobalConfig(
+      fixture,
+      JSON.stringify(opts.config ?? { rewindHintReserveTokens: 20_000 }),
+    );
+    if (opts.piSettings) writePiSettings(fixture, opts.piSettings);
+    const f = setup({ contextWindow: WINDOW });
+    (f.ctx.model as { maxTokens?: number }).maxTokens = 64_000;
+    if (opts.model) {
+      Object.assign(f.ctx.model as Record<string, unknown>, opts.model);
+    }
+    if (opts.aliases) {
+      f.pi.events.deliver(ALIASES_EVENT, { aliases: opts.aliases });
+    }
+    if (opts.answersRequest) {
+      const map = opts.answersRequest;
+      f.pi.pi.events.on(ALIASES_REQUEST_EVENT, () => {
+        f.pi.pi.events.emit(ALIASES_EVENT, { aliases: map });
+      });
+    }
+    f.ctx.cwd = fixture.projectDir;
+    await runSessionStart(f.pi, f.ctx, fixture);
+    const t = appendTurn(f.sm, "u1", "a1", 5_000);
+    if (opts.anchor ?? true) f.pi.pi.setLabel(t.assistantId, "anchor:start");
+    appendTurn(f.sm, "u2", "a2", 20_000);
+    const issuer = appendToolCallAssistant(
+      f.sm,
+      [
+        { id: "r1", name: "read", arguments: { path: "a" } },
+        { id: "r2", name: "read", arguments: { path: "b" } },
+      ],
+      opts.issuerTokens ?? 60_000,
+    );
+    const r1 = appendToolResult(f.sm, "r1", "read", BIG);
+    const r2 = appendToolResult(f.sm, "r2", "read", BIG);
+    return { fixture, ...f, issuerId: issuer.id, r1, r2 };
+  }
+
+  function errorOverflow(sm: SessionManager, provider = "claude") {
+    const message = {
+      ...assistantMessage([], "error", 0),
+      provider,
+      errorMessage: "prompt is too long: 106000 tokens > 100000 maximum",
+    };
+    return { id: sm.appendMessage(message as never), message };
+  }
+
+  /** pi's order after an error turn: turn_end, agent_end, before_settle. */
+  async function runErrorEnd(
+    f: Pick<Forced, "pi" | "ctx">,
+    message: unknown,
+    cont = false,
+  ) {
+    const turn = await fireTurnEndAll(f.pi, f.ctx, message);
+    for (const h of f.pi.onCalls.get("agent_end") ?? []) {
+      h({ type: "agent_end", messages: [message] } as never, f.ctx as never);
+    }
+    const settle = await fireAgentBeforeSettle(f.pi, f.ctx, {
+      outcome: "error",
+      continue: cont,
+    });
+    return { turn, settle };
+  }
+
+  function forcedDrafts(result: BoundaryResult) {
+    return result.entries.filter((d) => d.customType === REWIND_CUSTOM_TYPE);
+  }
+
+  function textAttempt(f: Forced, text = "I will rewind soon.") {
+    const message = assistantMessage([{ type: "text", text }], "stop", 100);
+    f.sm.appendMessage(message as never);
+    return fireTurnEndAll(f.pi, f.ctx, message);
+  }
+
+  const D5_ONE = `[navigate_tree] Context overflowed the window (100k): 1 tool result was withheld. Rewind now — only navigate_tree rewind is allowed until it lands.
+Active anchors (root → leaf, % of 100k):
+   5.0%  start`;
+
+  it("texts are byte-exact (D4, D5, D8, D9, D10, gate)", () => {
+    assert.equal(
+      buildWithheldNoticeText(19_000),
+      "[navigate_tree] Output withheld: adding it overflowed the context window (~19k tokens). The call ran; only its output was dropped. Rewind first, then re-run it if you still need the output.",
+    );
+    assert.equal(buildWithheldNoticeText(200), buildWithheldNoticeText(1_000));
+    assert.equal(
+      buildForcedRewindText(100_000, 2, "TABLE"),
+      "[navigate_tree] Context overflowed the window (100k): 2 tool results were withheld. Rewind now — only navigate_tree rewind is allowed until it lands.\nTABLE",
+    );
+    assert.match(
+      buildForcedRewindText(100_000, 0, "T"),
+      /: no tool results were withheld\. /,
+    );
+    assert.equal(
+      buildRewindCompactionFailedText(COMPACTION_FAILED_NO_REWIND),
+      "[navigate_tree] Context overflow recovery failed: no rewind after 3 attempts. The session is at the context limit; rewind manually with /tree, /compact, or start a new session.",
+    );
+    assert.equal(
+      REWIND_COMPACTION_OFF_TEXT,
+      "navigate_tree: the rewind hint and rewind-driven compaction are off because pi's auto-compaction is on. Disable compaction.enabled or remove rewindHintReserveTokens.",
+    );
+    assert.equal(
+      buildReserveOrderWarning(10_000, 16_384, "anthropic/claude-haiku-5-5"),
+      "rewindHintReserveTokens (10000) is below pi's compaction.reserveTokens (16384) for anthropic/claude-haiku-5-5: rewind-driven compaction may fire before the hint, giving the model no time to prepare and persist what matters to files.",
+    );
+    assert.equal(
+      FORCED_REWIND_BLOCK_REASON,
+      "navigate_tree: blocked: only rewind is allowed until the forced rewind lands.",
+    );
+  });
+
+  it("explicit error: nothing at turn_end, recovery at agent_before_settle in the same run", async () => {
+    const f = await forcedSetup();
+    try {
+      const err = errorOverflow(f.sm);
+      const { turn, settle } = await runErrorEnd(f, err.message);
+      assert.deepEqual(turn.entries, []);
+      assert.equal(settle.continue, true);
+      const edits = settle.entries.filter((d) => d.type === "context_edit");
+      assert.deepEqual(
+        edits.map((d) => [d.targetId, d.replacement === null]),
+        [
+          [err.id, true],
+          [f.r2, false],
+        ],
+        "the error is hidden, then only the newest result is withheld",
+      );
+      assert.deepEqual(edits[1].replacement, {
+        content: [
+          {
+            type: "text",
+            text: "[navigate_tree] Output withheld: adding it overflowed the context window (~12k tokens). The call ran; only its output was dropped. Rewind first, then re-run it if you still need the output.",
+          },
+        ],
+      });
+      const [d5] = forcedDrafts(settle);
+      assert.equal(d5.content, D5_ONE);
+      assert.equal(d5.display, true);
+      assert.deepEqual(d5.details, {
+        status: "forced",
+        withheld: 1,
+        contextWindow: WINDOW,
+      });
+      // The tool call stays; the result keeps its toolCallId.
+      const wire = fireContext(f.pi, f.ctx);
+      const r2 = wire.find((m) => m.toolCallId === "r2");
+      assert.ok(r2);
+      assert.match(JSON.stringify(r2.content), /Output withheld/);
+      assert.ok(!wire.some((m) => m.stopReason === "error"));
+      // No start anchor at the limit.
+      assert.equal(f.sm.getLabel(err.id), undefined);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("squeezed length: recovered at turn_end, the reply and its failed calls hidden", async () => {
+    const f = await forcedSetup();
+    try {
+      const message = {
+        ...assistantMessage(
+          [{ type: "toolCall", id: "w1", name: "write", arguments: {} }],
+          "length",
+          0,
+        ),
+        usage: { ...usageOf(99_000), output: 100 },
+      };
+      const id = f.sm.appendMessage(message as never);
+      const failed = appendToolResult(f.sm, "w1", "write", "truncated");
+      const turn = await fireTurnEndAll(f.pi, f.ctx, message, {
+        turnIndex: 1,
+      });
+      assert.equal(turn.continue, true);
+      const edits = turn.entries.filter((d) => d.type === "context_edit");
+      assert.deepEqual(
+        edits.map((d) => [d.targetId, d.replacement === null]),
+        [
+          [id, true],
+          [failed, true],
+          [f.r2, false],
+        ],
+      );
+      assert.equal(forcedDrafts(turn)[0].content, D5_ONE);
+      // Rewind-owned: no start anchor on the overflowed turn (X = 2).
+      assert.equal(f.sm.getLabel(id), undefined);
+      assert.equal(f.pi.sendMessageCalls.length, 0, "no hint");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("an alias-only modelOverrides entry turns it on for the alias provider (#151)", async () => {
+    // The live model is an alias provider id (pi-fallback-provider clones the
+    // base catalog as `opencode-go-2`); the entry is keyed by the base
+    // provider, so only the published alias map makes it match.
+    const aliasModel = {
+      provider: "opencode-go-2",
+      id: "deepseek-v4.1-flash",
+    };
+    const aliasConfig = {
+      modelOverrides: {
+        "opencode-go/deepseek-v4.1-flash": { rewindHintReserveTokens: 20_000 },
+      },
+    };
+    function aliasOverflow(f: Forced) {
+      Object.assign(f.ctx.model as Record<string, unknown>, aliasModel);
+      const message = {
+        ...assistantMessage([], "error", 0),
+        provider: aliasModel.provider,
+        model: aliasModel.id,
+        errorMessage: "prompt is too long: 106000 tokens > 100000 maximum",
+      };
+      return { id: f.sm.appendMessage(message as never), message };
+    }
+    // No map: the base-provider entry does not match, so the run is not
+    // rescued (exactly the behavior before #151).
+    const f = await forcedSetup({ config: aliasConfig });
+    try {
+      const { message } = aliasOverflow(f);
+      const { settle } = await runErrorEnd(f, message);
+      assert.deepEqual(settle.entries, []);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+    // With the map, the same entry applies to the alias model.
+    const g = await forcedSetup({ config: aliasConfig });
+    try {
+      g.pi.events.deliver("pi-fallback-provider:aliases", {
+        aliases: { [aliasModel.provider]: "opencode-go" },
+      });
+      const { message } = aliasOverflow(g);
+      const { settle } = await runErrorEnd(g, message);
+      assert.equal(settle.continue, true);
+      assert.equal(forcedDrafts(settle)[0].details.status, "forced");
+    } finally {
+      cleanupConfigFixture(g.fixture);
+    }
+  });
+
+  it("pi compaction on: the overflowed reply gets no start anchor (#101, D14)", async () => {
+    // Pi compaction is on: rewind-driven compaction stands down, so the
+    // overflowed turn is not rewind-owned. It must still not be anchored.
+    const f = await forcedSetup({
+      anchor: false,
+      piSettings: { compaction: { enabled: true } },
+    });
+    try {
+      const message = {
+        ...assistantMessage([{ type: "text", text: "done" }], "stop", 0),
+        usage: { ...usageOf(105_000), input: 105_000 },
+      };
+      const id = f.sm.appendMessage(message as never);
+      await fireTurnEndAll(f.pi, f.ctx, message, { turnIndex: 1 });
+      assert.equal(f.sm.getLabel(id), undefined);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("silent stop overflow: the reply stays visible, results withheld until the estimate fits", async () => {
+    const f = await forcedSetup();
+    try {
+      const message = {
+        ...assistantMessage([{ type: "text", text: "done" }], "stop", 0),
+        usage: { ...usageOf(105_000), input: 105_000 },
+      };
+      const id = f.sm.appendMessage(message as never);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, message);
+      assert.equal(turn.continue, true);
+      const edits = turn.entries.filter((d) => d.type === "context_edit");
+      assert.deepEqual(
+        edits.map((d) => d.targetId),
+        [f.r2, f.r1],
+      );
+      assert.ok(!hiddenIds(f.sm).has(id));
+      assert.match(forcedDrafts(turn)[0].content, /: 2 tool results were/);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  /**
+   * #101 walk fix: the withholding walk crosses older turns. T1's two big
+   * results sit before the newest usage (T2, `newestTokens`); T2 issued a
+   * tiny call (its result is the newest) plus the rewind's own navigate_tree
+   * call, which must never be withheld. The error reply overflowed.
+   */
+  async function crossTurnSetup(newestTokens: number) {
+    const f = await forcedSetup({ issuerTokens: 60_000 });
+    appendToolCallAssistant(
+      f.sm,
+      [
+        { id: "t3", name: "read", arguments: { path: "c" } },
+        { id: "n1", name: "navigate_tree", arguments: { action: "rewind" } },
+      ],
+      newestTokens,
+    );
+    const r3 = appendToolResult(f.sm, "t3", "read", "ok");
+    const nav = appendToolResult(f.sm, "n1", "navigate_tree", "accepted");
+    return { f, r3, nav };
+  }
+
+  function withheldTargets(entries: BoundaryResult["entries"]) {
+    return entries
+      .filter((d) => d.type === "context_edit" && d.replacement !== null)
+      .map((d) => d.targetId);
+  }
+
+  it("the live shape: the newest result, then the older turn's results, newest first (#101)", async () => {
+    const { f, r3, nav } = await crossTurnSetup(99_300);
+    try {
+      const err = errorOverflow(f.sm);
+      const { settle } = await runErrorEnd(f, err.message);
+      assert.deepEqual(
+        withheldTargets(settle.entries),
+        [r3, f.r2, f.r1],
+        "the walk does not stop at T2's assistant; T1's results are withheld after T2's",
+      );
+      assert.ok(!withheldTargets(settle.entries).includes(nav));
+      const [d5] = forcedDrafts(settle);
+      assert.deepEqual(d5.details, {
+        status: "forced",
+        withheld: 3,
+        contextWindow: WINDOW,
+      });
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("stops once the estimate fits: the older turn's second result is kept (#101)", async () => {
+    const { f, r3 } = await crossTurnSetup(90_000);
+    try {
+      const err = errorOverflow(f.sm);
+      const { settle } = await runErrorEnd(f, err.message);
+      assert.deepEqual(withheldTargets(settle.entries), [r3, f.r2]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("a real count above the estimate scales the newest tail only; older results leave the baseline (#101, A)", async () => {
+    const f = await forcedSetup({ issuerTokens: 60_000 });
+    try {
+      appendToolCallAssistant(
+        f.sm,
+        [{ id: "t3", name: "read", arguments: { path: "c" } }],
+        99_300,
+      );
+      const r3 = appendToolResult(f.sm, "t3", "read", "x".repeat(4_000));
+      // Real 101k vs baseline 99.3k over a ~1k tail: ratio ~1.7 on the tail.
+      const message = {
+        ...assistantMessage([], "length", 0),
+        usage: { ...usageOf(101_000), input: 101_000 },
+      };
+      f.sm.appendMessage(message as never);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, message);
+      assert.deepEqual(withheldTargets(turn.entries), [r3, f.r2, f.r1]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("the walk stops where the projection does: nothing above the cut is withheld, and a plan that still cannot fit ends with D8 (#101, #107, #112)", async () => {
+    const f = await forcedSetup({ issuerTokens: 60_000 });
+    try {
+      const next = f.sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "next" }],
+      } as never);
+      f.sm.appendCompaction("COMPACTED", next, 20_000);
+      appendToolCallAssistant(
+        f.sm,
+        [{ id: "t3", name: "read", arguments: { path: "c" } }],
+        99_300,
+      );
+      const r3 = appendToolResult(f.sm, "t3", "read", "ok");
+      const err = errorOverflow(f.sm);
+      // The walk crosses the compaction entry (an entry type is not a stop,
+      // #112) and reaches r3; r1 and r2 are above the cut and carry no
+      // position in the projection, so they are skipped, not withheld.
+      const plan = __testHooks.planWithhold(f.sm, err.id, [], WINDOW - 16_384);
+      assert.deepEqual(
+        plan.drafts.flatMap((d) => ("targetId" in d ? [d.targetId] : [])),
+        [r3],
+      );
+      // 99.3k of baseline cannot be withheld away, so the fresh path cannot
+      // produce a forced message with output room (#107, round 3): it ends
+      // with the D8 row instead of sending one pi would clamp to 1 token.
+      assert.equal(plan.fits, false);
+      const { settle } = await runErrorEnd(f, err.message);
+      assert.equal(settle.continue, false);
+      assert.deepEqual(withheldTargets(settle.entries), []);
+      assert.equal(forcedDrafts(settle).length, 1);
+      assert.equal(
+        forcedDrafts(settle)[0].content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_STILL_OVER),
+      );
+      assert.deepEqual(forcedDrafts(settle)[0].details, {
+        status: "failed",
+        reason: COMPACTION_FAILED_STILL_OVER,
+      });
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  /** The post-withhold estimate: the projection without hidden entries, tail scaled by `ratio`. */
+  function scaledEstimate(sm: SessionManager, ratio: number): number {
+    const hidden = hiddenIds(sm);
+    const messages = sm
+      .buildSessionProjection()
+      .entries.filter((e) => !hidden.has(e.sourceEntry.id))
+      .flatMap((e) => e.messages)
+      .filter((m) => m.role !== "system");
+    const { baseline, tail } = splitContextEstimate(messages);
+    return baseline + ratio * tail;
+  }
+
+  /**
+   * #101, A: the issuer's usage is the baseline (71k) and the two results are
+   * a 24k tail. The estimate (95k) withholds one result (83k fits 83.6k). The
+   * overflowed request's real input (107k = 71k + 1.5 x 24k) scales the tail
+   * by 1.5, so both results are withheld.
+   */
+  describe("real-usage ratio on the withheld tail (#101, A)", () => {
+    const TARGET = WINDOW - 16_384;
+
+    it("a real count 1.5x the estimate withholds more, and the scaled estimate fits", async () => {
+      const f = await forcedSetup({ issuerTokens: 71_000 });
+      try {
+        const message = {
+          ...assistantMessage([], "length", 0),
+          usage: { ...usageOf(107_000), input: 107_000 },
+        };
+        f.sm.appendMessage(message as never);
+        const turn = await fireTurnEndAll(f.pi, f.ctx, message, {
+          turnIndex: 1,
+        });
+        const edits = turn.entries.flatMap((d) =>
+          d.type === "context_edit" &&
+          d.targetId !== undefined &&
+          d.replacement != null
+            ? [{ targetId: d.targetId, replacement: d.replacement }]
+            : [],
+        );
+        assert.deepEqual(
+          edits.map((d) => d.targetId),
+          [f.r2, f.r1],
+        );
+        assert.match(forcedDrafts(turn)[0].content, /: 2 tool results were/);
+        for (const d of edits) {
+          f.sm.appendContextEdit(d.targetId, d.replacement as never);
+        }
+        assert.ok(scaledEstimate(f.sm, 1.5) <= TARGET);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("a real count below the estimate is clamped to ratio 1", async () => {
+      // Real 83k: the raw ratio is 0.5. Unclamped, the estimate would fit with
+      // no withholding at all; clamped, it stays at 95k and both results go
+      // (the clamp view, chars/3.5, needs both anyway — #107, round 3).
+      const f = await forcedSetup({ issuerTokens: 71_000 });
+      try {
+        const message = {
+          ...assistantMessage([], "length", 0),
+          usage: { ...usageOf(83_000), input: 83_000 },
+        };
+        f.sm.appendMessage(message as never);
+        const turn = await fireTurnEndAll(f.pi, f.ctx, message, {
+          turnIndex: 1,
+        });
+        const edits = turn.entries.filter(
+          (d) => d.type === "context_edit" && d.replacement !== null,
+        );
+        assert.deepEqual(
+          edits.map((d) => d.targetId),
+          [f.r2, f.r1],
+        );
+        assert.match(forcedDrafts(turn)[0].content, /: 2 tool results were/);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("no usage on the overflowed reply keeps the estimate (ratio 1)", async () => {
+      const f = await forcedSetup({ issuerTokens: 71_000 });
+      try {
+        const message = assistantMessage([], "length", 0);
+        f.sm.appendMessage(message as never);
+        const turn = await fireTurnEndAll(f.pi, f.ctx, message, {
+          turnIndex: 1,
+        });
+        const edits = turn.entries.filter(
+          (d) => d.type === "context_edit" && d.replacement !== null,
+        );
+        assert.deepEqual(
+          edits.map((d) => d.targetId),
+          [f.r2, f.r1],
+        );
+        assert.match(forcedDrafts(turn)[0].content, /: 2 tool results were/);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+  });
+
+  it("does not trigger: another model, a non-overflow error, compaction on, another extension's continue", async () => {
+    // Another model.
+    {
+      const f = await forcedSetup();
+      try {
+        const err = errorOverflow(f.sm, "other");
+        const { settle } = await runErrorEnd(f, err.message);
+        assert.deepEqual(settle.entries, []);
+        assert.equal(fireToolCall(f.pi, f.ctx), undefined);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    }
+    // A rate limit is not an overflow.
+    {
+      const f = await forcedSetup();
+      try {
+        const message = {
+          ...assistantMessage([], "error", 0),
+          errorMessage: "rate limit exceeded",
+        };
+        f.sm.appendMessage(message as never);
+        const { settle } = await runErrorEnd(f, message);
+        assert.deepEqual(settle.entries, []);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    }
+    // pi's compaction on (pi's default): pi owns the overflow.
+    {
+      const f = await forcedSetup({ piSettings: {} });
+      try {
+        const err = errorOverflow(f.sm);
+        const { settle } = await runErrorEnd(f, err.message);
+        assert.deepEqual(settle.entries, []);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    }
+    // No hint reserve: off.
+    {
+      const f = await forcedSetup({ config: {} });
+      try {
+        const err = errorOverflow(f.sm);
+        const { settle } = await runErrorEnd(f, err.message);
+        assert.deepEqual(settle.entries, []);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    }
+    // Another extension already continues (e.g. a fallback provider).
+    {
+      const f = await forcedSetup();
+      try {
+        const err = errorOverflow(f.sm);
+        const { settle } = await runErrorEnd(f, err.message, true);
+        assert.deepEqual(settle.entries, []);
+        assert.equal(settle.continue, true);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    }
+  });
+
+  it("S4: a per-model compaction reserve sets the target (nothing withheld under it)", async () => {
+    const f = await forcedSetup({
+      piSettings: {
+        compaction: {
+          enabled: false,
+          modelOverrides: {
+            "claude/claude-sonnet-4-5": { reserveTokens: 2_000 },
+          },
+        },
+      },
+    });
+    try {
+      const err = errorOverflow(f.sm);
+      const { settle } = await runErrorEnd(f, err.message);
+      assert.equal(settle.continue, true);
+      assert.match(
+        forcedDrafts(settle)[0].content,
+        /: no tool results were withheld\. /,
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("gate: only a direct rewind passes; blocked calls terminate the batch", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const blocked = {
+        block: true,
+        reason: FORCED_REWIND_BLOCK_REASON,
+        terminate: true,
+      };
+      assert.deepEqual(
+        fireToolCall(f.pi, f.ctx, "read", { path: "x" }),
+        blocked,
+      );
+      assert.deepEqual(
+        fireToolCall(f.pi, f.ctx, TOOL_NAME, { action: "list" }),
+        blocked,
+      );
+      assert.deepEqual(
+        fireToolCall(f.pi, f.ctx, TOOL_NAME, { action: "anchor", name: "x" }),
+        blocked,
+      );
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, TOOL_NAME, { action: "rewind" }),
+        undefined,
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("attempts are hidden and re-sent; the third ends with D8 and lifts the gate", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const before = JSON.stringify(fireContext(f.pi, f.ctx));
+      const a1 = await textAttempt(f);
+      assert.equal(a1.continue, true);
+      assert.deepEqual(forcedDrafts(a1), []);
+      assert.equal(JSON.stringify(fireContext(f.pi, f.ctx)), before);
+      // A refused rewind is not an attempt and stays visible (D7).
+      const refusal = appendToolCallAssistant(f.sm, [
+        {
+          id: "bad",
+          name: TOOL_NAME,
+          arguments: { ...REWIND_ARGS, rewindTo: "nope" },
+        },
+      ]);
+      const refused = await f.tool.execute(
+        "bad",
+        { ...REWIND_ARGS, rewindTo: "nope" },
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      appendToolResult(
+        f.sm,
+        "bad",
+        TOOL_NAME,
+        refused.content[0].text,
+        refused.details,
+      );
+      const r = await fireTurnEndAll(f.pi, f.ctx, refusal.message);
+      assert.deepEqual(r.entries, []);
+      assert.ok(!hiddenIds(f.sm).has(refusal.id));
+      const a2 = await textAttempt(f);
+      assert.equal(a2.continue, true);
+      const a3 = await textAttempt(f);
+      assert.equal(a3.continue, false);
+      assert.equal(
+        forcedDrafts(a3)[0].content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_NO_REWIND),
+      );
+      assert.deepEqual(forcedDrafts(a3)[0].details, {
+        status: "failed",
+        reason: COMPACTION_FAILED_NO_REWIND,
+      });
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "gate lifted");
+      await fireAgentSettled(f.pi, f.ctx);
+      assert.equal(f.pi.sendMessageCalls.length, 0, "no second D8 row");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("the run continuing after a D8 on a turn with tool calls never starts a second forced rewind", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      await textAttempt(f);
+      await textAttempt(f);
+      // Attempt 3 calls a tool: the gate blocks it with `terminate`, so pi
+      // ends the batch; a queued steer could still continue the loop.
+      assert.equal(
+        (fireToolCall(f.pi, f.ctx) as { terminate?: boolean }).terminate,
+        true,
+      );
+      const a3 = await toolCallAttempt(f, ["tc-x"]);
+      assert.equal(a3.boundary.continue, false);
+      assert.equal(forcedDrafts(a3.boundary).length, 1);
+      // pi continues anyway (a steer): the next turn overflows again. Its
+      // usage is 70k, inside the withhold target, so the next run's forced
+      // rewind can actually fit (a 99k baseline cannot be withheld away, and
+      // since #107, round 3 a plan that cannot fit ends with D8 instead).
+      const message = {
+        ...assistantMessage([], "length", 0),
+        usage: { ...usageOf(70_000), output: 10 },
+      };
+      const id = f.sm.appendMessage(message as never);
+      const again = await fireTurnEndAll(f.pi, f.ctx, message, {
+        turnIndex: 5,
+      });
+      assert.deepEqual(again.entries, [], "no second D5, no second D8");
+      assert.equal(
+        f.sm.getLabel(id),
+        undefined,
+        "no start anchor at the limit",
+      );
+      // Settled: the next run gets a fresh forced rewind.
+      await fireAgentSettled(f.pi, f.ctx);
+      const { settle } = await runErrorEnd(f, errorOverflow(f.sm).message);
+      assert.equal(settle.continue, true);
+      assert.equal(forcedDrafts(settle)[0].details.status, "forced");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("a landed rewind lifts the gate (D7); the next overflow is a fresh one (D15)", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      await requestRewind(f);
+      const summary = await summaryTurn(f, SUMMARY_TEXT, "stop", {
+        commit: true,
+      });
+      assert.equal(summary.boundary.continue, true);
+      assert.equal(forcedDrafts(summary.boundary)[0].details.status, "done");
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  /** A pi-codemode nested call: the gate sees its `parentToolCallId` (#103). */
+  function fireNested(
+    f: Forced,
+    toolCallId: string,
+    parentId: string,
+    toolName: string,
+    input: Record<string, unknown>,
+  ): unknown {
+    const handlers = f.pi.onCalls.get("tool_call");
+    assert.ok(handlers, "factory must register a tool_call handler");
+    return handlers[0](
+      {
+        type: "tool_call",
+        toolCallId,
+        parentToolCallId: parentId,
+        toolName,
+        input,
+      } as never,
+      f.ctx as never,
+    );
+  }
+
+  /** The host's nested `tool_result` for a pi-codemode call (#103, C). */
+  function fireNestedResult(
+    f: Forced,
+    toolCallId: string,
+    parentId: string,
+    toolName: string,
+    result: { details?: unknown },
+  ): void {
+    const handlers = f.pi.onCalls.get("tool_result");
+    assert.ok(handlers, "factory must register a tool_result handler");
+    handlers[0](
+      {
+        type: "tool_result",
+        toolCallId,
+        parentToolCallId: parentId,
+        toolName,
+        details: result.details,
+        isError: false,
+      } as never,
+      f.ctx as never,
+    );
+  }
+
+  const CODE = 'await navigate_tree({ action: "rewind" })';
+
+  /** requestRewind through a codemode script whose first nested call rewinds (#103). */
+  async function codemodeRewind(f: Forced, codeId = "tc-code") {
+    const call = appendToolCallAssistant(f.sm, [
+      { id: codeId, name: "codemode", arguments: { code: CODE } },
+    ]);
+    assert.equal(
+      fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+      undefined,
+    );
+    const nestedId = `${codeId}/1`;
+    assert.equal(
+      fireNested(f, nestedId, codeId, TOOL_NAME, REWIND_ARGS),
+      undefined,
+    );
+    const result = await f.tool.execute(
+      nestedId,
+      REWIND_ARGS,
+      undefined,
+      undefined,
+      f.ctx,
+    );
+    appendToolResult(f.sm, codeId, "codemode", result.content[0].text);
+    const turn = await fireTurnEndAll(f.pi, f.ctx, call.message);
+    return { result, turn };
+  }
+
+  it("codemode (#103): under a forced rewind the top-level codemode call passes; nested non-rewind calls are blocked", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+        undefined,
+      );
+      const blocked = {
+        block: true,
+        reason: FORCED_REWIND_BLOCK_REASON,
+        terminate: true,
+      };
+      assert.deepEqual(
+        fireNested(f, "tc-code/1", "tc-code", "read", { path: "x" }),
+        blocked,
+      );
+      assert.deepEqual(
+        fireNested(f, "tc-code/2", "tc-code", TOOL_NAME, { action: "list" }),
+        blocked,
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103): a forced rewind issued by a script's first nested call lands like a direct one", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const { result, turn } = await codemodeRewind(f);
+      assert.notEqual(result.content[0].text, SOLO_REWIND_REFUSAL);
+      assert.equal(
+        summaryRequestDraftOf(f.pi).customType,
+        SUMMARY_REQUEST_CUSTOM_TYPE,
+      );
+      assert.equal(turn.continue, true);
+      const summary = await summaryTurn(f, SUMMARY_TEXT, "stop", {
+        commit: true,
+      });
+      assert.equal(summary.boundary.continue, true);
+      assert.equal(forcedDrafts(summary.boundary)[0].details.status, "done");
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "gate lifted");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103): a voluntary rewind through a script lands as done, like a direct one", async () => {
+    const f = await forcedSetup();
+    try {
+      await codemodeRewind(f);
+      const summary = await summaryTurn(f, SUMMARY_TEXT, "stop", {
+        commit: true,
+      });
+      assert.equal(summary.boundary.continue, true);
+      assert.equal(forcedDrafts(summary.boundary)[0].details.status, "done");
+      // A clean landing writes no outcome entry (only failed / aborted endings do).
+      assert.equal(outcomeEntries(f.sm).length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#169): a nested call after an accepted rewind cancels the rewind and runs", async () => {
+    const f = await forcedSetup();
+    try {
+      const call = appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      const result = await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.match(result.content[0].text, /accepted/);
+      // The script's next call runs instead of being swallowed, and so does
+      // every call after it: the rewind is cancelled, not left pending.
+      assert.equal(
+        fireNested(f, "tc-code/2", "tc-code", "read", { path: "x" }),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/3", "tc-code", "bash", { command: "true" }),
+        undefined,
+      );
+      // A nested call of another codemode call is still blocked (#90).
+      assert.deepEqual(
+        fireNested(f, "tc-other/1", "tc-other", "read", { path: "x" }),
+        { block: true, reason: SUMMARY_PENDING_BLOCK_REASON },
+      );
+      appendToolResult(f.sm, "tc-code", "codemode", result.content[0].text);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, call.message);
+      assert.equal(turn.continue, true, "the run continues after the ending");
+      assert.deepEqual(
+        (turn.entries ?? []).filter((e) => e.type === "custom_message"),
+        [],
+        "no summary instruction: nothing would be summarised",
+      );
+      const outcome = outcomeEntries(f.sm);
+      assert.equal(outcome.length, 1);
+      assert.equal(outcome[0].status, "failed");
+      assert.equal(outcome[0].reason, SIBLING_CANCELLED_REASON);
+      assert.equal(outcome[0].text, SIBLING_CANCELLED_TEXT);
+      assert.equal(outcome[0].toolCallId, "tc-code");
+      // The rewind's tool result now reads as the cancellation, as an error.
+      const sent = fireContext(f.pi, f.ctx);
+      const sentResult = sent.find(
+        (m) => m.role === "toolResult" && m.toolCallId === "tc-code",
+      );
+      assert.ok(sentResult);
+      assert.equal(sentResult.isError, true);
+      assert.deepEqual(sentResult.content, [
+        { type: "text", text: SIBLING_CANCELLED_TEXT },
+      ]);
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "nothing pending");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#169): a settle after the cancellation keeps the cancellation reason", async () => {
+    const f = await forcedSetup();
+    try {
+      const call = appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/2", "tc-code", "read", { path: "x" }),
+        undefined,
+      );
+      appendToolResult(f.sm, "tc-code", "codemode", "Script completed");
+      await fireTurnEndAll(f.pi, f.ctx, call.message, { commit: false });
+      // The run ends before the turn's boundary applies the ending: the
+      // generic "run ended" reason must not replace the cancellation.
+      const settled = await fireAgentBeforeSettle(f.pi, f.ctx);
+      assert.equal(settled.continue, true);
+      const outcome = outcomeEntries(f.sm);
+      assert.equal(outcome.length, 1);
+      assert.equal(outcome[0].reason, SIBLING_CANCELLED_REASON);
+      assert.equal(outcome[0].text, SIBLING_CANCELLED_TEXT);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#169): under a forced rewind a call after the rewind stays blocked", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const call = appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      const result = await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.match(result.content[0].text, /accepted/);
+      // The context is over budget: only the rewind may run (#101, D6).
+      assert.deepEqual(
+        fireNested(f, "tc-code/2", "tc-code", "read", { path: "x" }),
+        {
+          block: true,
+          reason: SUMMARY_PENDING_BLOCK_REASON,
+          terminate: true,
+        },
+      );
+      appendToolResult(f.sm, "tc-code", "codemode", result.content[0].text);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, call.message);
+      const requests = (turn.entries ?? []).filter(
+        (e) =>
+          e.type === "custom_message" &&
+          e.customType === SUMMARY_REQUEST_CUSTOM_TYPE,
+      );
+      assert.equal(requests.length, 1, "the rewind still asks for its summary");
+      assert.equal(outcomeEntries(f.sm).length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103): a script's rewind in a message with other calls is refused by the solo rule", async () => {
+    const f = await forcedSetup();
+    try {
+      appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+        { id: "tc-read", name: "read", arguments: { path: "x" } },
+      ]);
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      const result = await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.equal(result.content[0].text, SOLO_REWIND_REFUSAL);
+      assert.equal(outcomeEntries(f.sm).length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103, C): refused nested rewinds under forced are not failed attempts", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const BAD =
+        'await navigate_tree({ action: "rewind", rewindTo: "Bad Name", newLabel: "end" })';
+      const BAD_ARGS = { ...REWIND_ARGS, rewindTo: "Bad Name" };
+      const refusedScript = async (id: string) => {
+        const call = appendToolCallAssistant(f.sm, [
+          { id, name: "codemode", arguments: { code: BAD } },
+        ]);
+        assert.equal(
+          fireNested(f, `${id}/1`, id, TOOL_NAME, BAD_ARGS),
+          undefined,
+        );
+        const r = await f.tool.execute(
+          `${id}/1`,
+          BAD_ARGS,
+          undefined,
+          undefined,
+          f.ctx,
+        );
+        assert.match(r.content[0].text, /kebab-case/);
+        fireNestedResult(f, `${id}/1`, id, TOOL_NAME, r);
+        appendToolResult(f.sm, id, "codemode", "script output");
+        const boundary = await fireTurnEndAll(f.pi, f.ctx, call.message);
+        return { call, boundary };
+      };
+      for (const id of ["c1", "c2", "c3"]) {
+        const { call, boundary } = await refusedScript(id);
+        assert.deepEqual(boundary.entries, []);
+        assert.ok(
+          !hiddenIds(f.sm).has(call.id),
+          "a refused nested rewind stays visible (D7)",
+        );
+      }
+      // Three refusals counted nothing: the next real attempts are 1, 2, 3.
+      assert.equal((await textAttempt(f)).continue, true);
+      assert.equal((await textAttempt(f)).continue, true);
+      assert.equal((await textAttempt(f)).continue, false);
+      assert.equal(outcomeEntries(f.sm).length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103, C): a nested rewind blocked behind a sibling is not a failed forced attempt", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const call = appendToolCallAssistant(f.sm, [
+        { id: "c2", name: "codemode", arguments: { code: CODE } },
+      ]);
+      fireNested(f, "c2/1", "c2", "read", { path: "x" });
+      assert.deepEqual(fireNested(f, "c2/2", "c2", TOOL_NAME, REWIND_ARGS), {
+        block: true,
+        reason: NESTED_REWIND_REFUSAL,
+      });
+      appendToolResult(f.sm, "c2", "codemode", "script output");
+      const out = await fireTurnEndAll(f.pi, f.ctx, call.message);
+      assert.deepEqual(
+        out.entries,
+        [],
+        "a refused nested rewind is not a failed attempt (D7)",
+      );
+      assert.equal(outcomeEntries(f.sm).length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103, F): agent_settled forgets a cut-off codemode call's nested entries", async () => {
+    const f = await forcedSetup();
+    try {
+      appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+        undefined,
+      );
+      // A nested read cut off by an abort: no tool_result follows.
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", "read", { path: "x" }),
+        undefined,
+      );
+      await fireAgentSettled(f.pi, f.ctx, true);
+      // Pi ids are unique, so reusing the parent id only shows the counts were
+      // cleared: a stale count would refuse this rewind as a sibling.
+      assert.equal(
+        fireNested(f, "tc-code/2", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103, D): a nested rewind with a sibling nested call in its script is refused like a batch", async () => {
+    const f = await forcedSetup();
+    try {
+      appendToolCallAssistant(f.sm, [
+        { id: "tc-code", name: "codemode", arguments: { code: CODE } },
+      ]);
+      assert.equal(
+        fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/1", "tc-code", TOOL_NAME, REWIND_ARGS),
+        undefined,
+      );
+      assert.equal(
+        fireNested(f, "tc-code/2", "tc-code", "read", { path: "x" }),
+        undefined,
+      );
+      const result = await f.tool.execute(
+        "tc-code/1",
+        REWIND_ARGS,
+        undefined,
+        undefined,
+        f.ctx,
+      );
+      assert.equal(result.content[0].text, SOLO_REWIND_REFUSAL);
+      assert.equal((result.details as { refusal?: unknown }).refusal, true);
+      assert.equal(outcomeEntries(f.sm).length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("codemode (#103): a script with no rewind is a failed forced attempt; the third ends with D8", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const attempt = async (id: string) => {
+        const call = appendToolCallAssistant(f.sm, [
+          { id, name: "codemode", arguments: { code: CODE } },
+        ]);
+        assert.equal(
+          fireToolCall(f.pi, f.ctx, "codemode", { code: CODE }),
+          undefined,
+        );
+        assert.deepEqual(fireNested(f, `${id}/1`, id, "read", { path: "x" }), {
+          block: true,
+          reason: FORCED_REWIND_BLOCK_REASON,
+          terminate: true,
+        });
+        appendToolResult(f.sm, id, "codemode", "blocked");
+        return fireTurnEndAll(f.pi, f.ctx, call.message);
+      };
+      const a1 = await attempt("c1");
+      assert.equal(a1.continue, true);
+      assert.deepEqual(forcedDrafts(a1), []);
+      assert.equal((await attempt("c2")).continue, true);
+      const a3 = await attempt("c3");
+      assert.equal(a3.continue, false);
+      assert.deepEqual(forcedDrafts(a3)[0].details, {
+        status: "failed",
+        reason: COMPACTION_FAILED_NO_REWIND,
+      });
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("three failed summaries during a forced rewind: #93 ending plus D8, the run ends", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      await requestRewind(f);
+      assert.deepEqual(fireToolCall(f.pi, f.ctx), {
+        block: true,
+        reason: SUMMARY_PENDING_BLOCK_REASON,
+        terminate: true,
+      });
+      await summaryTurn(f, "no summary", "stop", { commit: true });
+      await summaryTurn(f, "no summary", "stop", { commit: true });
+      const last = await summaryTurn(f, "no summary", "stop", { commit: true });
+      assert.equal(last.boundary.continue, false);
+      assert.equal(outcomeEntries(f.sm).length, 1);
+      assert.equal(
+        forcedDrafts(last.boundary).at(-1)?.content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_NO_REWIND),
+      );
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D8: a forced rewind's failed ending re-applied at agent_before_settle keeps the gate (#101)", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      await requestRewind(f);
+      await summaryTurn(f, "no summary", "stop", { commit: true });
+      await summaryTurn(f, "no summary", "stop", { commit: true });
+      // Attempt 3 exhausts the attempts; pi drops its turn_end list.
+      await summaryTurn(f, "no summary", "stop", { commit: false });
+      assert.equal(outcomeEntries(f.sm).length, 0, "pi dropped the list");
+      const settle = await fireAgentBeforeSettle(f.pi, f.ctx);
+      assert.equal(outcomeEntries(f.sm).length, 1, "the ending is re-applied");
+      assert.equal(settle.continue, false, "D8 gate, no continue");
+      assert.equal(
+        forcedDrafts(settle).at(-1)?.content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_NO_REWIND),
+      );
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "the gate is lifted");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D7 (fix 7): a failed summary that is not the third keeps the gate and continues", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      await requestRewind(f);
+      // The anchor goes missing before the summary turn: not an exhausted attempt.
+      const start = f.sm
+        .getBranch()
+        .find((e) => f.sm.getLabel(e.id) === START_ANCHOR_LABEL);
+      assert.ok(start);
+      f.pi.pi.setLabel(start.id, undefined);
+      const { boundary } = await summaryTurn(f, SUMMARY_TEXT, "stop", {
+        commit: true,
+      });
+      assert.equal(
+        outcomeEntries(f.sm)[0].text,
+        "Summarization failed: 'start' is no longer on the active branch. Nothing was collapsed. Try again.",
+      );
+      assert.deepEqual(forcedDrafts(boundary), [], "no D8 row");
+      assert.equal(boundary.continue, true, "the run continues");
+      assert.notEqual(fireToolCall(f.pi, f.ctx), undefined, "the gate stays");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("session_shutdown (fix 8): the forced rewind is dropped with the session", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      assert.ok(fireToolCall(f.pi, f.ctx), "the gate is up");
+      const handlers = f.pi.onCalls.get("session_shutdown") ?? [];
+      assert.ok(
+        handlers.length > 0,
+        "a session_shutdown handler is registered",
+      );
+      for (const h of handlers) {
+        await h(
+          { type: "session_shutdown", reason: "quit" } as never,
+          f.ctx as never,
+        );
+      }
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "the gate is gone");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("S6: a second overflow during the forced rewind ends it", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const second = errorOverflow(f.sm);
+      const { settle } = await runErrorEnd(f, second.message);
+      assert.equal(settle.continue, false);
+      assert.equal(
+        forcedDrafts(settle)[0].content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_OVERFLOWED_AGAIN),
+      );
+      assert.ok(hiddenIds(f.sm).has(second.id));
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("S6 during the summary turn (D13): #93 failed ending plus D8", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      await requestRewind(f);
+      const { settle } = await runErrorEnd(f, errorOverflow(f.sm).message);
+      assert.equal(settle.continue, false);
+      assert.equal(
+        outcomeEntries(f.sm)[0].reason,
+        COMPACTION_FAILED_OVERFLOWED_AGAIN,
+      );
+      assert.equal(
+        forcedDrafts(settle).at(-1)?.content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_OVERFLOWED_AGAIN),
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D14: no anchor ends right away, and no start anchor lands on the overflow", async () => {
+    const f = await forcedSetup({ anchor: false });
+    try {
+      const err = errorOverflow(f.sm);
+      const { settle } = await runErrorEnd(f, err.message);
+      assert.equal(settle.continue, false);
+      assert.equal(
+        forcedDrafts(settle)[0].content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_NO_ANCHOR),
+      );
+      assert.ok(
+        !f.sm
+          .getBranch()
+          .some((e) => f.sm.getLabel(e.id) === START_ANCHOR_LABEL),
+      );
+      await fireAgentSettled(f.pi, f.ctx);
+      // The next run that does not overflow writes `start`.
+      appendTurn(f.sm, "u", "a", 100);
+      fireAgentEnd(f.pi, f.ctx);
+      assert.ok(
+        f.sm
+          .getBranch()
+          .some((e) => f.sm.getLabel(e.id) === START_ANCHOR_LABEL),
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D16 (fix 6): agent_settled reads Esc from the last reply, not only the event flag", async () => {
+    // pi < 1.1.0 sends no `aborted` on agent_settled: the reply carries it.
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      f.sm.appendMessage(assistantMessage([], "aborted", 0) as never);
+      await fireAgentSettled(f.pi, f.ctx, false);
+      assert.deepEqual(f.pi.sendMessageCalls, [
+        [
+          {
+            customType: REWIND_CUSTOM_TYPE,
+            content: buildRewindCompactionFailedText(COMPACTION_FAILED_ABORTED),
+            display: true,
+            details: { status: "failed", reason: COMPACTION_FAILED_ABORTED },
+          },
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D16: a run that settles mid-gate lifts it with one D8 row (aborted, or ended)", async () => {
+    for (const [aborted, reason] of [
+      [true, COMPACTION_FAILED_ABORTED],
+      [false, COMPACTION_FAILED_RUN_ENDED],
+    ] as const) {
+      const f = await forcedSetup();
+      try {
+        await runErrorEnd(f, errorOverflow(f.sm).message);
+        await fireAgentSettled(f.pi, f.ctx, aborted);
+        assert.deepEqual(f.pi.sendMessageCalls, [
+          [
+            {
+              customType: REWIND_CUSTOM_TYPE,
+              content: buildRewindCompactionFailedText(reason),
+              display: true,
+              details: { status: "failed", reason },
+            },
+          ],
+        ]);
+        assert.equal(fireToolCall(f.pi, f.ctx), undefined);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    }
+  });
+
+  it("D16: Esc on a forced attempt hides it and ends the gate with one D8 row (#101)", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      assert.notEqual(fireToolCall(f.pi, f.ctx), undefined, "the gate is up");
+      const message = assistantMessage(
+        [{ type: "text", text: "partial" }],
+        "aborted",
+        100,
+      );
+      const id = f.sm.appendMessage(message as never);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, message);
+      assert.equal(turn.continue, false);
+      assert.ok(hiddenIds(f.sm).has(id), "the aborted attempt is hidden");
+      assert.deepEqual(
+        forcedDrafts(turn).map((d) => d.details),
+        [{ status: "failed", reason: COMPACTION_FAILED_ABORTED }],
+      );
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "the gate is lifted");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D16: Esc between turns (agent_before_settle, aborted) ends a forced rewind with one D8 row (#101)", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      const settle = await fireAgentBeforeSettle(f.pi, f.ctx, {
+        outcome: "aborted",
+      });
+      assert.equal(settle.continue, false);
+      assert.deepEqual(
+        forcedDrafts(settle).map((d) => d.details),
+        [{ status: "failed", reason: COMPACTION_FAILED_ABORTED }],
+      );
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined, "the gate is lifted");
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D16: Esc with a pending rewind keeps the aborted ending and adds one D8 row (#101)", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      await requestRewind(f, REWIND_ARGS, "tc-rewind", 90_000);
+      const message = assistantMessage([], "aborted", 100);
+      f.sm.appendMessage(message as never);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, message);
+      assert.equal(turn.continue, false);
+      assert.equal(outcomeEntries(f.sm)[0].status, "aborted");
+      assert.deepEqual(
+        forcedDrafts(turn).map((d) => d.details),
+        [{ status: "failed", reason: COMPACTION_FAILED_ABORTED }],
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D11: a pending rewind's summary request overflows — withhold before the call, re-send", async () => {
+    const f = await forcedSetup();
+    try {
+      await requestRewind(f, REWIND_ARGS, "tc-rewind", 90_000);
+      const before = fireContext(f.pi, f.ctx).length;
+      const err = errorOverflow(f.sm);
+      const { settle } = await runErrorEnd(f, err.message);
+      assert.equal(settle.continue, true);
+      assert.deepEqual(
+        forcedDrafts(settle),
+        [],
+        "no D5: the request is re-sent",
+      );
+      const edits = settle.entries.filter((d) => d.type === "context_edit");
+      assert.deepEqual(
+        edits.map((d) => [d.targetId, d.replacement === null]),
+        [
+          [err.id, true],
+          [f.r2, false],
+        ],
+      );
+      const wire = fireContext(f.pi, f.ctx);
+      assert.equal(wire.length, before, "the frozen request, withheld");
+      assert.equal(wire.at(-1)?.customType, SUMMARY_REQUEST_CUSTOM_TYPE);
+      // The summary lands.
+      const done = await summaryTurn(f, SUMMARY_TEXT, "stop", { commit: true });
+      assert.equal(forcedDrafts(done.boundary)[0].details.status, "done");
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D11: nothing to withhold on a squeezed summary — still over: D8, no #93 re-send (the D11 check runs first)", async () => {
+    const f = await forcedSetup();
+    try {
+      await requestRewind(f, REWIND_ARGS, "tc-rewind", 200_000);
+      // Everything the rewind could withhold is already withheld, so the plan
+      // has nothing left and the tail stays over the target.
+      f.sm.appendContextEdit(f.r1, null);
+      f.sm.appendContextEdit(f.r2, null);
+      const message = {
+        ...assistantMessage([{ type: "text", text: "## Goal" }], "length", 0),
+        usage: { ...usageOf(200_000), output: 100 },
+      };
+      const id = f.sm.appendMessage(message as never);
+      const turn = await fireTurnEndAll(f.pi, f.ctx, message);
+      assert.equal(
+        turn.continue,
+        false,
+        "D8 ends the rewind: a squeezed summary is not re-sent",
+      );
+      assert.ok(hiddenIds(f.sm).has(id));
+      assert.equal(outcomeEntries(f.sm).length, 1);
+      assert.equal(
+        outcomeEntries(f.sm)[0].reason,
+        COMPACTION_FAILED_STILL_OVER,
+      );
+      // #93's cut-off re-send would keep the rewind pending (calls blocked).
+      assert.equal(fireToolCall(f.pi, f.ctx), undefined);
+      assert.equal(
+        forcedDrafts(turn).at(-1)?.content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_STILL_OVER),
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D11: still over the limit after withholding — #93 failed ending plus D8", async () => {
+    const f = await forcedSetup();
+    try {
+      await requestRewind(f, REWIND_ARGS, "tc-rewind", 200_000);
+      const { settle } = await runErrorEnd(f, errorOverflow(f.sm).message);
+      assert.equal(settle.continue, false);
+      assert.equal(
+        outcomeEntries(f.sm)[0].reason,
+        COMPACTION_FAILED_STILL_OVER,
+      );
+      assert.equal(
+        forcedDrafts(settle).at(-1)?.content,
+        buildRewindCompactionFailedText(COMPACTION_FAILED_STILL_OVER),
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D17: the hint stays quiet during the forced rewind", async () => {
+    const f = await forcedSetup();
+    try {
+      await runErrorEnd(f, errorOverflow(f.sm).message);
+      f.ctx.setContextUsage(usageAt(95, WINDOW));
+      fireTurnEnd(f.pi, f.ctx);
+      assert.equal(f.pi.sendMessageCalls.length, 0);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D9: compaction on → TUI error once per crossing, no hint; headless silent; re-read per crossing", async () => {
+    const f = await forcedSetup({
+      piSettings: { compaction: { enabled: true } },
+    });
+    try {
+      f.ctx.setContextUsage(usageAt(90, WINDOW));
+      fireTurnEnd(f.pi, f.ctx);
+      fireTurnEnd(f.pi, f.ctx);
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [REWIND_COMPACTION_OFF_TEXT, "error"],
+      ]);
+      assert.equal(f.pi.sendMessageCalls.length, 0);
+      // Settings change between crossings: the next crossing hints.
+      writePiSettings(f.fixture, { compaction: { enabled: false } });
+      f.ctx.setContextUsage(usageAt(10, WINDOW));
+      fireTurnEnd(f.pi, f.ctx);
+      f.ctx.setContextUsage(usageAt(90, WINDOW));
+      fireTurnEnd(f.pi, f.ctx);
+      assert.equal(f.pi.sendMessageCalls.length, 1);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+    const g = await forcedSetup({ piSettings: {} });
+    try {
+      g.ctx.hasUI = false;
+      g.ctx.setContextUsage(usageAt(90, WINDOW));
+      fireTurnEnd(g.pi, g.ctx);
+      assert.deepEqual(g.ctx.notifyCalls, []);
+      assert.equal(g.pi.sendMessageCalls.length, 0);
+    } finally {
+      cleanupConfigFixture(g.fixture);
+    }
+  });
+
+  it("D9: project settings count only when the project is trusted", async () => {
+    for (const trusted of [false, true]) {
+      const fixture = makeConfigFixture();
+      try {
+        writeGlobalConfig(
+          fixture,
+          JSON.stringify({ rewindHintReserveTokens: 20_000 }),
+        );
+        writeProjectPiSettings(fixture, { compaction: { enabled: true } });
+        const f = setup({ contextWindow: WINDOW });
+        f.ctx.cwd = fixture.projectDir;
+        f.ctx.isProjectTrusted = () => trusted;
+        await runSessionStart(f.pi, f.ctx, fixture);
+        anchorStart(f.sm, f.pi);
+        f.ctx.setContextUsage(usageAt(90, WINDOW));
+        fireTurnEnd(f.pi, f.ctx);
+        assert.equal(f.pi.sendMessageCalls.length, trusted ? 0 : 1);
+        assert.equal(f.ctx.notifyCalls.length, trusted ? 1 : 0);
+      } finally {
+        cleanupConfigFixture(fixture);
+      }
+    }
+  });
+
+  it("D9 (S3): the live session's compaction setting decides, not the disk (#101)", async () => {
+    for (const live of [true, false]) {
+      // The disk says the opposite of the session's in-memory settings.
+      const f = await forcedSetup({
+        piSettings: { compaction: { enabled: !live } },
+      });
+      try {
+        const session = {
+          sessionManager: f.sm,
+          settingsManager: SettingsManager.inMemory({
+            compaction: { enabled: live },
+          }),
+        };
+        __testHooks.captureSession(session as unknown as AgentSession);
+        f.ctx.setContextUsage(usageAt(90, WINDOW));
+        fireTurnEnd(f.pi, f.ctx);
+        assert.equal(
+          f.pi.sendMessageCalls.length,
+          live ? 0 : 1,
+          `live=${live}`,
+        );
+        assert.equal(f.ctx.notifyCalls.length, live ? 1 : 0, `live=${live}`);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    }
+  });
+
+  it("D10: warns per model when the hint reserve is below pi's, only with compaction off", async () => {
+    const f = await forcedSetup({
+      config: {
+        rewindHintReserveTokens: 10_000,
+        modelOverrides: { "openai/gpt-x": { rewindHintReserveTokens: 50_000 } },
+      },
+      piSettings: {
+        compaction: {
+          enabled: false,
+          modelOverrides: { "openai/gpt-x": { reserveTokens: 60_000 } },
+        },
+      },
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(10_000, 16_384, "claude/claude-sonnet-4-5"),
+          "warning",
+        ],
+        [buildReserveOrderWarning(50_000, 60_000, "openai/gpt-x"), "warning"],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+    const g = await forcedSetup({
+      config: { rewindHintReserveTokens: 10_000 },
+      piSettings: {},
+    });
+    try {
+      assert.deepEqual(g.ctx.notifyCalls, [], "compaction on: D9's case");
+    } finally {
+      cleanupConfigFixture(g.fixture);
+    }
+  });
+
+  it("D10 (fix 9): one model's invalid pi reserve does not skip the others", async () => {
+    const f = await forcedSetup({
+      config: {
+        rewindHintReserveTokens: 10_000,
+        modelOverrides: {
+          "openai/bad": { rewindHintReserveTokens: 50_000 },
+          "openai/gpt-x": { rewindHintReserveTokens: 50_000 },
+        },
+      },
+      piSettings: {
+        compaction: {
+          enabled: false,
+          modelOverrides: {
+            "openai/bad": { reserveTokens: "x" },
+            "openai/gpt-x": { reserveTokens: 60_000 },
+          },
+        },
+      },
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(10_000, 16_384, "claude/claude-sonnet-4-5"),
+          "warning",
+        ],
+        [buildReserveOrderWarning(50_000, 60_000, "openai/gpt-x"), "warning"],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D10 (#151): an alias provider's base entry warns once, not per provider id", async () => {
+    const model = { provider: "opencode-go-2", id: "deepseek-v4.1-flash" };
+    const aliases = { "opencode-go-2": "opencode-go" };
+    // Only the base key is configured: the live alias model resolves it, and
+    // that is one reserve, so one row — the one naming the key the user wrote.
+    const f = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+        },
+      },
+      model,
+      aliases,
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+    // The same value on both keys is still two keys the user wrote: two rows.
+    const same = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+          "opencode-go-2/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+        },
+      },
+      model,
+      aliases,
+    });
+    try {
+      assert.deepEqual(same.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(same.fixture);
+    }
+    // Both keys configured with their own values: each keeps its own row.
+    const g = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+          "opencode-go-2/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 12_000,
+          },
+        },
+      },
+      model,
+      aliases,
+    });
+    try {
+      assert.deepEqual(g.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            12_000,
+            16_384,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(g.fixture);
+    }
+  });
+
+  it("D10 (#151): a differing per-provider pi reserve keeps both rows", async () => {
+    // The alias map arrives only through the session_start request round trip
+    // (no pre-delivered map), so an emit ordered after the warnings leaves
+    // both rows out. pi's own per-model reserve for the alias provider is
+    // higher than the base provider's, so the alias row and the base row say
+    // different things and neither may be dropped.
+    const f = await forcedSetup({
+      config: {
+        modelOverrides: {
+          "opencode-go/deepseek-v4.1-flash": {
+            rewindHintReserveTokens: 10_000,
+          },
+        },
+      },
+      piSettings: {
+        compaction: {
+          enabled: false,
+          modelOverrides: {
+            "opencode-go-2/deepseek-v4.1-flash": { reserveTokens: 20_000 },
+          },
+        },
+      },
+      model: { provider: "opencode-go-2", id: "deepseek-v4.1-flash" },
+      answersRequest: { "opencode-go-2": "opencode-go" },
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            10_000,
+            20_000,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            10_000,
+            16_384,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("D10 (#151): a pi-only per-model reserve keeps both rows", async () => {
+    // Neither model is a hint entry: both keys reached the loop through pi's
+    // own `compaction.modelOverrides`, so the alias row inherits no base hint
+    // entry and must not be collapsed into the base row (r4 of the review).
+    const f = await forcedSetup({
+      config: { rewindHintReserveTokens: 20_000 },
+      piSettings: {
+        compaction: {
+          enabled: false,
+          modelOverrides: {
+            "opencode-go/deepseek-v4.1-flash": { reserveTokens: 30_000 },
+            "opencode-go-2/deepseek-v4.1-flash": { reserveTokens: 30_000 },
+          },
+        },
+      },
+      model: { provider: "opencode-go-2", id: "deepseek-v4.1-flash" },
+      aliases: { "opencode-go-2": "opencode-go" },
+    });
+    try {
+      assert.deepEqual(f.ctx.notifyCalls, [
+        [
+          buildReserveOrderWarning(
+            20_000,
+            30_000,
+            "opencode-go-2/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+        [
+          buildReserveOrderWarning(
+            20_000,
+            30_000,
+            "opencode-go/deepseek-v4.1-flash",
+          ),
+          "warning",
+        ],
+      ]);
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  it("renders D8 as one error-styled row; the forced message keeps pi's default box", async () => {
+    const f = await forcedSetup();
+    try {
+      const renderer = f.pi.messageRenderers.get(REWIND_CUSTOM_TYPE) as (
+        ...a: unknown[]
+      ) => { render(w: number): string[] } | undefined;
+      assert.ok(renderer);
+      const text = buildRewindCompactionFailedText(COMPACTION_FAILED_NO_ANCHOR);
+      const row = renderer(
+        {
+          role: "custom",
+          customType: REWIND_CUSTOM_TYPE,
+          content: text,
+          display: true,
+          details: { status: "failed" },
+        },
+        { expanded: false, outputPad: 1 },
+        theme,
+      );
+      assert.deepEqual(row?.render(1000), [` <error>${text}`]);
+      assert.equal(
+        renderer(
+          {
+            role: "custom",
+            customType: REWIND_CUSTOM_TYPE,
+            content: "x",
+            display: true,
+            details: { status: "forced" },
+          },
+          { expanded: false, outputPad: 1 },
+          theme,
+        ),
+        undefined,
+      );
+    } finally {
+      cleanupConfigFixture(f.fixture);
+    }
+  });
+
+  /**
+   * #107: the forced summary turn's output room. What rides on the planner's
+   * baseline assistant is the post-withhold PREFIX, never the plan's whole
+   * total: pi's `estimateContextTokens` anchors on the newest non-zero
+   * assistant usage and then adds its own chars/3.5 estimate for every
+   * message after it, so a total there counts the withheld tail twice.
+   *
+   * Only a plan with a real count (`overflowRequestTokens`, #101 A) may replace a
+   * usage at all: without one the estimate is uncalibrated and #101's own
+   * fallback — zero the stale usages, let pi pick an older exact one — stays
+   * in charge.
+   */
+  describe("forced summary turn output room (#107)", () => {
+    const TARGET = WINDOW - 16_384;
+
+    function assistantUsages(
+      messages: Array<Record<string, unknown>>,
+    ): number[] {
+      return messages.flatMap((m) =>
+        m.role === "assistant"
+          ? [(m.usage as { totalTokens: number }).totalTokens]
+          : [],
+      );
+    }
+
+    function sessionAssistantUsages(sm: SessionManager): number[] {
+      return assistantUsages(sm.buildSessionContext().messages as never);
+    }
+
+    /**
+     * A `length` overflow carrying the provider's real count in the parts,
+     * as `overflowRequestTokens` reads it (#101, A) — the only shape that
+     * gives the planner a real number to work from (#107).
+     */
+    function lengthOverflow(sm: SessionManager, real: number) {
+      const message = {
+        ...assistantMessage([], "length", 0),
+        usage: { ...usageOf(real), input: real },
+      };
+      return { id: sm.appendMessage(message as never), message };
+    }
+
+    /**
+     * The plan the boundary will make, from the same state it sees. The
+     * failed attempt is already hidden (`failedIds`), which is what the
+     * boundary passes.
+     */
+    function planFor(
+      sm: SessionManager,
+      failedId: string,
+      real?: number,
+      instructionEntryId?: string,
+    ) {
+      return __testHooks.planWithhold(
+        sm,
+        failedId,
+        [failedId],
+        TARGET,
+        instructionEntryId,
+        real,
+      );
+    }
+
+    /**
+     * pi-ai's own estimate on the `context` wire, as the agent loop sends it:
+     * `convertToLlm` turns custom messages into user messages, and pi stamps
+     * every persisted message (the fixtures' user messages carry no
+     * timestamp).
+     */
+    async function piEstimate(wire: Array<Record<string, unknown>>) {
+      const at = Date.now();
+      const llm = wire.map((m) => ({
+        ...(m.role === "custom"
+          ? {
+              role: "user",
+              content: [{ type: "text", text: m.content as string }],
+            }
+          : m),
+        timestamp: at,
+      }));
+      return piAiEstimateContextTokens(llm);
+    }
+
+    /**
+     * forcedSetup plus two turns before the overflow: T1's results are
+     * withheld, so A2 and A3 — produced after they existed, before the edits
+     * applied — are both stale, and A3 (99.3k) is the newest of them.
+     */
+    async function forcedStaleSetup() {
+      const f = await forcedSetup();
+      appendToolCallAssistant(
+        f.sm,
+        [{ id: "m1", name: "read", arguments: { path: "c" } }],
+        70_000,
+      );
+      appendToolResult(f.sm, "m1", "read", "mid");
+      appendToolCallAssistant(
+        f.sm,
+        [{ id: "t3", name: "read", arguments: { path: "d" } }],
+        99_300,
+      );
+      appendToolResult(f.sm, "t3", "read", BIG);
+      return f;
+    }
+
+    it("the prefix lands on the planner's entry; older stale ones are zeroed", async () => {
+      const f = await forcedStaleSetup();
+      try {
+        const overflow = lengthOverflow(f.sm, 111_000);
+        const plan = planFor(f.sm, overflow.id, 111_000);
+        const { turn } = await runErrorEnd(f, overflow.message);
+        assert.equal(turn.continue, true, "the forced rewind starts");
+        const wire = fireContext(f.pi, f.ctx);
+        const usages = assistantUsages(wire);
+        assert.deepEqual(
+          usages.slice(0, 4),
+          [5_000, 20_000, 60_000, 0],
+          "exact usages stay; the older stale assistant is zeroed",
+        );
+        assert.ok(
+          plan.baselineTokens !== undefined && plan.estimateTokens > 0,
+          "a real count yields both plan numbers",
+        );
+        assert.ok(
+          plan.baselineTokens < plan.estimateTokens,
+          "the prefix is not the whole post-withhold total",
+        );
+        assert.equal(
+          usages[4],
+          plan.baselineTokens,
+          "the planner's entry (`overrideEntryId`) carries the prefix",
+        );
+        assert.ok(
+          usages[4] > 0 && usages[4] < 99_300,
+          `the prefix is below the stale usage it replaces, got ${usages[4]}`,
+        );
+        assert.deepEqual(
+          sessionAssistantUsages(f.sm),
+          [5_000, 20_000, 60_000, 70_000, 99_300],
+          "the session's own messages are untouched",
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("pi-ai's final estimate lands on the plan's total, leaving the intended room", async () => {
+      const f = await forcedStaleSetup();
+      try {
+        const overflow = lengthOverflow(f.sm, 111_000);
+        const plan = planFor(f.sm, overflow.id, 111_000);
+        await runErrorEnd(f, overflow.message);
+        const wire = fireContext(f.pi, f.ctx);
+        const estimate = await piEstimate(wire);
+        assert.equal(
+          estimate.usageTokens,
+          plan.baselineTokens,
+          "the wire carries the prefix",
+        );
+        assert.equal(
+          estimate.tokens,
+          estimate.usageTokens + estimate.trailingTokens,
+        );
+        assert.ok(
+          estimate.trailingTokens > 0,
+          "pi re-adds the messages after the baseline itself",
+        );
+        // The double count is gone: prefix + pi's own tail is the plan's own
+        // total, up to the chars/3.5-vs-chars/4 gap and the forced message
+        // (which the plan ran before).
+        const delta = Math.abs(estimate.tokens - plan.estimateTokens);
+        assert.ok(
+          delta <= plan.estimateTokens * 0.02,
+          `pi's final estimate ${estimate.tokens} lands on the planner's ${plan.estimateTokens} (delta ${delta})`,
+        );
+        const budget = WINDOW - estimate.tokens - 4096;
+        assert.ok(
+          budget >= 4_096,
+          `the forced turn must have output room, got ${budget}`,
+        );
+        assert.ok(
+          budget <= WINDOW - plan.estimateTokens - 4096,
+          `never more room than the planner fitted: ${budget} <= ${WINDOW - plan.estimateTokens - 4096}`,
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("a big message the walk cannot withhold no longer costs the output room (double count)", async () => {
+      // The pi-api finding: a 80k-char user message after the newest usage is
+      // not a tool result, so the walk cannot touch it; it has to come off the
+      // *baseline* instead (r1, r2 = 12k each are before A3's 84k usage).
+      const f = await forcedSetup();
+      try {
+        appendTurn(f.sm, "u3", "a3", 84_000);
+        f.sm.appendMessage({
+          role: "user",
+          content: [{ type: "text", text: "p".repeat(80_000) }],
+        } as never);
+        const overflow = lengthOverflow(f.sm, 90_000);
+        const plan = planFor(f.sm, overflow.id, 90_000);
+        assert.equal(
+          plan.withheld,
+          2,
+          "both results go, so the walk does everything it can",
+        );
+        assert.ok(plan.fits, "the plan fits the withhold target");
+        assert.ok(
+          plan.baselineTokens !== undefined && plan.baselineTokens < 61_000,
+          `both results come off the prefix, got ${plan.baselineTokens}`,
+        );
+        const { turn } = await runErrorEnd(f, overflow.message);
+        assert.equal(turn.continue, true, "the forced rewind starts");
+        const wire = fireContext(f.pi, f.ctx);
+        const usages = assistantUsages(wire);
+        assert.equal(
+          usages.at(-1),
+          plan.baselineTokens,
+          "the wire carries the prefix, not the plan's total",
+        );
+        assert.ok(
+          (usages.at(-1) ?? 0) < 84_000,
+          "and not the stale 84k usage it replaces",
+        );
+        const estimate = await piEstimate(wire);
+        assert.equal(estimate.usageTokens, plan.baselineTokens);
+        const budget = WINDOW - estimate.tokens - 4096;
+        const intended = WINDOW - plan.estimateTokens - 4096;
+        assert.ok(
+          budget > 1,
+          `the forced turn must not be starved, got ${budget}`,
+        );
+        assert.ok(budget >= 4_096, `a workable output budget, got ${budget}`);
+        assert.ok(
+          budget <= intended,
+          `pi's chars/3.5 tail never buys more room than the planner fitted: ${budget} <= ${intended}`,
+        );
+        assert.ok(
+          intended - budget < 4_096,
+          `the intended room (${intended}) less pi's tail gap, got ${budget}`,
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("no real count: the record stores no override and #101's zeroing stays", async () => {
+      // The plan's fallback item: an explicit-error overflow carries no
+      // provider count, so the plan's estimate is uncalibrated and must not
+      // replace a usage — the wire is #101's projection, byte for byte.
+      const f = await forcedStaleSetup();
+      try {
+        const err = errorOverflow(f.sm);
+        const plan = planFor(f.sm, err.id);
+        assert.equal(
+          plan.baselineTokens,
+          undefined,
+          "no real count, no prefix",
+        );
+        assert.equal(plan.overrideEntryId, undefined);
+        const { settle } = await runErrorEnd(f, err.message);
+        assert.equal(settle.continue, true);
+        const record = __testHooks.forcedRecord(f.pi.pi, f.sm.getSessionId());
+        assert.ok(record && !record.ended, "the forced rewind is pending");
+        assert.equal(record.baselineTokens, undefined);
+        assert.equal(record.overrideEntryId, undefined);
+        const wire = assistantUsages(fireContext(f.pi, f.ctx));
+        assert.deepEqual(
+          wire,
+          [5_000, 20_000, 60_000, 0, 0],
+          "the stale assistants stay zeroed: no chars-based number is written",
+        );
+        assert.deepEqual(
+          wire,
+          assistantUsages(__testHooks.buildContextMessages(f.sm) as never),
+          "the forced record changes nothing on the wire",
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("the D11 frozen view — no context_edit in the request — still gets it, with usable output room", async () => {
+      const f = await forcedSetup();
+      try {
+        // 99k: the rewind call's own usage overflows once the summary
+        // instruction is appended. Everything the plan can withhold (r1, r2)
+        // sits before it, so the plan's baseline is that usage.
+        await requestRewind(f, REWIND_ARGS, "tc-rewind", 99_000);
+        const overflow = lengthOverflow(f.sm, 99_000);
+        const { turn } = await runErrorEnd(f, overflow.message);
+        assert.equal(turn.continue, true, "the frozen request is re-sent");
+        const wire = fireContext(f.pi, f.ctx);
+        assert.equal(
+          wire.at(-1)?.customType,
+          SUMMARY_REQUEST_CUSTOM_TYPE,
+          "the frozen request ends at its instruction",
+        );
+        const usages = assistantUsages(wire);
+        assert.deepEqual(usages.slice(0, 3), [5_000, 20_000, 60_000]);
+        // No stale flag in this view — its context_edits land after the
+        // instruction, so the slice drops them. The override must still land.
+        assert.ok(
+          usages.every((u) => u > 0),
+          `no assistant is zeroed in the frozen view: ${usages.join()}`,
+        );
+        assert.equal(usages.length, 4);
+        // This lands via `overrideEntryId`: the planner's entry is still in
+        // the frozen view, so `overrideTargetIndex` finds it by id. The
+        // id-not-in-view fallback (F1) is pinned on its own in "no
+        // context_edits: an entry id outside the view falls back to the
+        // newest usage in it".
+        assert.ok(
+          usages[3] > 0 && usages[3] < 99_000,
+          `the planner's entry carries the prefix by id, got ${usages[3]}`,
+        );
+        const estimate = await piEstimate(wire);
+        assert.equal(estimate.usageTokens, usages[3]);
+        const budget = WINDOW - estimate.tokens - 4096;
+        assert.ok(
+          budget >= 4_096,
+          `the re-sent summary must have output room, got ${budget}`,
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    /** One withheld target, two assistants produced between it and its edit. */
+    function staleContext() {
+      const { sm } = setup();
+      appendTurn(sm, "u1", "a1", 10);
+      const result = appendToolResult(sm, "c1", "read", "x".repeat(40_000));
+      appendTurn(sm, "u2", "a2", 90_000);
+      appendTurn(sm, "u3", "a3", 95_000);
+      sm.appendContextEdit(result, {
+        content: [{ type: "text", text: "[navigate_tree] Output withheld" }],
+      } as never);
+      return { sm, result };
+    }
+
+    it("no override: every stale assistant stays zeroed", () => {
+      const { sm } = staleContext();
+      const projected = __testHooks.buildContextMessages(sm);
+      assert.deepEqual(assistantUsages(projected as never), [10, 0, 0]);
+      assert.deepEqual(sessionAssistantUsages(sm), [10, 90_000, 95_000]);
+    });
+
+    it("no context_edits: an entry id outside the view falls back to the newest usage in it (F1)", () => {
+      const { sm } = setup();
+      appendTurn(sm, "u1", "a1", 100);
+      appendTurn(sm, "u2", "a2", 90_000);
+      const plain = __testHooks.buildContextMessages(sm);
+      assert.deepEqual(assistantUsages(plain as never), [100, 90_000]);
+      const overridden = __testHooks.buildContextMessages(sm, undefined, {
+        tokens: 40_000,
+        entryId: "not-in-this-view",
+      });
+      assert.deepEqual(assistantUsages(overridden as never), [100, 40_000]);
+    });
+
+    it("an override scoped to a later assistant does not move off the given entry (F2)", () => {
+      const { sm } = setup();
+      appendTurn(sm, "u1", "a1", 5_000);
+      const older = appendToolResult(sm, "old", "read", "y".repeat(4_000));
+      appendTurn(sm, "u2", "a2", 20_000);
+      const planner = appendTurn(sm, "u3", "a3", 60_000);
+      appendTurn(sm, "u4", "a4", 92_000);
+      // Another context-editing extension hides an older entry while the
+      // forced record is pending: a3 and the newer, exact a4 turn stale.
+      sm.appendContextEdit(older, null);
+      const plain = assistantUsages(
+        __testHooks.buildContextMessages(sm) as never,
+      );
+      assert.deepEqual(plain, [5_000, 0, 0, 0], "stale ones are zeroed");
+      const scoped = assistantUsages(
+        __testHooks.buildContextMessages(sm, undefined, {
+          tokens: 75_490,
+          entryId: planner.assistantId,
+        }) as never,
+      );
+      assert.deepEqual(
+        scoped,
+        [5_000, 0, 75_490, 0],
+        "the prefix stays on the planner's entry",
+      );
+      assert.deepEqual(
+        scoped.filter((_, i) => i !== 2),
+        plain.filter((_, i) => i !== 2),
+        "no other assistant's usage shrinks",
+      );
+    });
+
+    it("planWithhold's estimate decreases as results are withheld; only a real count yields a prefix", () => {
+      const { sm } = setup();
+      appendTurn(sm, "u1", "a1", 5_000);
+      const issuer = appendToolCallAssistant(
+        sm,
+        [
+          { id: "r1", name: "read", arguments: { path: "a" } },
+          { id: "r2", name: "read", arguments: { path: "b" } },
+          { id: "r3", name: "read", arguments: { path: "c" } },
+        ],
+        60_000,
+      );
+      appendToolResult(sm, "r1", "read", BIG);
+      appendToolResult(sm, "r2", "read", BIG);
+      appendToolResult(sm, "r3", "read", BIG);
+      const errId = sm.appendMessage(
+        assistantMessage([], "length", 0) as never,
+      );
+      // 60k baseline + 36k of results (chars/4) / 41k (pi's chars/3.5, the
+      // clamp view, #107 round 3): one result off fits a 90k target, two a
+      // 74k one.
+      const loose = __testHooks.planWithhold(sm, errId, [], 90_000);
+      const tight = __testHooks.planWithhold(sm, errId, [], 74_000);
+      assert.equal(loose.withheld, 1);
+      assert.equal(tight.withheld, 2);
+      assert.ok(loose.fits && tight.fits);
+      assert.ok(loose.estimateTokens <= 90_000);
+      assert.ok(tight.estimateTokens <= 74_000);
+      assert.ok(
+        tight.estimateTokens < loose.estimateTokens,
+        `more withheld, smaller estimate: ${tight.estimateTokens} < ${loose.estimateTokens}`,
+      );
+      // No real count: no prefix, no override target — #101's zeroing stays.
+      assert.equal(loose.baselineTokens, undefined);
+      assert.equal(loose.overrideEntryId, undefined);
+      // With the overflowed request's real count the prefix is the baseline
+      // less the withheld savings, and it stays below the plan's total.
+      const looseReal = __testHooks.planWithhold(
+        sm,
+        errId,
+        [],
+        85_000,
+        undefined,
+        84_000,
+      );
+      assert.equal(
+        looseReal.overrideEntryId,
+        issuer.id,
+        "the 60k baseline's entry owns the override",
+      );
+      assert.equal(
+        looseReal.baselineTokens,
+        60_000,
+        "no saving landed above the baseline",
+      );
+      assert.ok(
+        (looseReal.baselineTokens ?? 0) < looseReal.estimateTokens,
+        "the prefix is not the plan's total",
+      );
+    });
+
+    /**
+     * The D8 scope. A forced rewind that ends with the final error hands pi no
+     * override: `compactionFailed` drops the plan's numbers from the record,
+     * and the read refuses an ended record. The two are redundant — either
+     * alone keeps the wire clean — and each has its own pin: this test covers
+     * the record's contents plus the wire, and "an ended record that still
+     * holds the numbers is ignored" injects the dropped numbers back to pin
+     * the `!ended` read alone.
+     */
+    it("a forced rewind ended by D8 hands no override and drops the plan's numbers", async () => {
+      const f = await forcedStaleSetup();
+      try {
+        const sessionId = f.sm.getSessionId();
+        const overflow = lengthOverflow(f.sm, 111_000);
+        await runErrorEnd(f, overflow.message);
+        const planned = __testHooks.forcedRecord(f.pi.pi, sessionId);
+        assert.ok(planned, "the forced rewind is pending");
+        const { baselineTokens, overrideEntryId } = planned;
+        assert.ok(
+          baselineTokens !== undefined && overrideEntryId !== undefined,
+          `a pending record carries the plan's numbers: ${JSON.stringify(planned)}`,
+        );
+        const pending = assistantUsages(fireContext(f.pi, f.ctx));
+        assert.ok(
+          pending.includes(baselineTokens),
+          `the pending record's prefix is in force: ${pending.join()}`,
+        );
+        // S6: a second overflow ends the rewind with D8, in the same run.
+        const { settle } = await runErrorEnd(f, errorOverflow(f.sm).message);
+        assert.equal(settle.continue, false);
+        const ended = __testHooks.forcedRecord(f.pi.pi, sessionId);
+        assert.equal(ended?.ended, true, "D8 marks the record ended");
+        assert.equal(
+          ended?.baselineTokens,
+          undefined,
+          "D8 drops the prefix from the record",
+        );
+        assert.equal(
+          ended?.overrideEntryId,
+          undefined,
+          "D8 drops the baseline entry from the record",
+        );
+        // No pending rewind either: the view is not frozen, and no assistant
+        // is re-sized from a plan the run already gave up on.
+        const sessionUsages = sessionAssistantUsages(f.sm);
+        const wire = assistantUsages(fireContext(f.pi, f.ctx));
+        assert.deepEqual(
+          wire,
+          assistantUsages(__testHooks.buildContextMessages(f.sm) as never),
+          "an ended record adds no override: each assistant keeps its own usage",
+        );
+        assert.ok(
+          !wire.includes(baselineTokens),
+          `no assistant carries the prefix: ${wire.join()}`,
+        );
+        assert.deepEqual(
+          sessionAssistantUsages(f.sm),
+          sessionUsages,
+          "the session's own messages are untouched",
+        );
+        const sent = f.pi.sendMessageCalls.length;
+        await fireAgentSettled(f.pi, f.ctx);
+        assert.equal(
+          __testHooks.forcedRecord(f.pi.pi, sessionId),
+          undefined,
+          "agent_settled clears the ended record",
+        );
+        assert.equal(
+          f.pi.sendMessageCalls.length,
+          sent,
+          "an ended record does not report itself a second time",
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("an ended record that still holds the numbers is ignored (!ended read)", async () => {
+      // `compactionFailed` drops the plan's numbers, so only an injected
+      // record can carry them past D8. The read refuses it either way: the
+      // same run must not re-send a size it just gave up on.
+      const f = await forcedStaleSetup();
+      try {
+        const sessionId = f.sm.getSessionId();
+        const newest = f.sm
+          .buildSessionContext()
+          .messages.flatMap((m) => (m.role === "assistant" ? [m] : []));
+        const target = newest.at(-1) as { usage?: { totalTokens?: number } };
+        assert.ok((target.usage?.totalTokens ?? 0) > 0);
+        __testHooks.setForcedRecord(f.pi.pi, sessionId, {
+          attempts: 0,
+          ended: true,
+          baselineTokens: 42_424,
+          overrideEntryId: "injected",
+        });
+        const wire = assistantUsages(fireContext(f.pi, f.ctx));
+        assert.ok(
+          !wire.includes(42_424),
+          `an ended record's prefix stays off the wire: ${wire.join()}`,
+        );
+        assert.deepEqual(
+          wire,
+          assistantUsages(__testHooks.buildContextMessages(f.sm) as never),
+          "an ended record changes nothing on the wire",
+        );
+        // Positive control for the same shape: pending, it does apply.
+        __testHooks.setForcedRecord(f.pi.pi, sessionId, {
+          attempts: 0,
+          baselineTokens: 42_424,
+          overrideEntryId: "injected",
+        });
+        assert.ok(
+          assistantUsages(fireContext(f.pi, f.ctx)).includes(42_424),
+          "a pending record's prefix is in force",
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    /**
+     * The live A/B (#107, arm B) at the 40k window / 12k reserve calibration:
+     * target 28 000, a 3 125-token baseline, and two 49 748-char results —
+     * 24 874 tokens by chars/4, so the calibrated view (27 999) sits just
+     * inside the target and the old planner withheld NOTHING, while pi's
+     * chars/3.5 sees 28 428 for the same tail and clamped the very next
+     * request from a 31 553-token prefix.
+     */
+    async function armBSetup() {
+      const fixture = makeConfigFixture();
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ rewindHintReserveTokens: 16_000 }),
+      );
+      writePiSettings(fixture, {
+        compaction: { enabled: false, reserveTokens: 12_000 },
+      });
+      const f = setup({ contextWindow: 40_000 });
+      (f.ctx.model as { maxTokens?: number }).maxTokens = 8_000;
+      f.ctx.cwd = fixture.projectDir;
+      await runSessionStart(f.pi, f.ctx, fixture);
+      const t = appendTurn(f.sm, "u1", "a1", 3_125);
+      f.pi.pi.setLabel(t.assistantId, "anchor:start");
+      const issuer = appendToolCallAssistant(
+        f.sm,
+        [
+          { id: "b1", name: "read", arguments: { path: "a" } },
+          { id: "b2", name: "read", arguments: { path: "b" } },
+        ],
+        3_125,
+      );
+      // English-ish filler: a 4-chars-per-token estimate over-counts prose,
+      // which is what put the provider's real count under the chars/4 view.
+      const sentence =
+        "The quick brown fox jumps over the lazy dog again and again. ";
+      const english = (chars: number) =>
+        sentence.repeat(Math.ceil(chars / sentence.length)).slice(0, chars);
+      const r1 = appendToolResult(f.sm, "b1", "read", english(49_748));
+      const r2 = appendToolResult(f.sm, "b2", "read", english(49_748));
+      return { fixture, ...f, issuerId: issuer.id, r1, r2 };
+    }
+
+    it("arm B: the withhold must fit pi's clamp view, not only the calibrated one", async () => {
+      const f = await armBSetup();
+      try {
+        const target = 40_000 - 12_000;
+        // Before the plan: the calibrated view (the old planner's fit basis,
+        // ratio 1) is just inside the target, while pi's chars/3.5 view is
+        // over it — the arm-B shape, where the old planner withheld nothing
+        // and pi still had 4 351 output tokens' worth of context too much.
+        const calibrated = scaledEstimate(f.sm, 1);
+        assert.ok(
+          calibrated <= target,
+          `the old fit basis is inside the target: ${calibrated} <= ${target}`,
+        );
+        const before = await piEstimate(
+          __testHooks.buildContextMessages(f.sm) as never,
+        );
+        assert.ok(
+          before.tokens > target,
+          `pi sees more than the target: ${before.tokens} > ${target}`,
+        );
+        const oldBudget = 40_000 - before.tokens - 4096;
+        assert.ok(
+          oldBudget < 1_000 + 4_096,
+          `the old wire gave far less than the 12k reserve promises (${12_000 - 4_096}), got ${oldBudget}`,
+        );
+        const overflow = lengthOverflow(f.sm, target);
+        // `planFor` hardcodes the 100k describe's target; this window is 40k.
+        const plan = __testHooks.planWithhold(
+          f.sm,
+          overflow.id,
+          [overflow.id],
+          target,
+          undefined,
+          target,
+        );
+        assert.equal(plan.fits, true, "the plan fits both views");
+        assert.equal(plan.withheld, 1, "the clamp view withholds one more");
+        const { turn } = await runErrorEnd(f, overflow.message);
+        assert.equal(turn.continue, true, "the forced rewind starts");
+        const wire = fireContext(f.pi, f.ctx);
+        const estimate = await piEstimate(wire);
+        assert.equal(
+          estimate.usageTokens,
+          3_125,
+          "the written prefix is the small baseline: both results are after it",
+        );
+        assert.ok(
+          estimate.tokens <= target,
+          `pi's clamp view fits the target: ${estimate.tokens} <= ${target}`,
+        );
+        const budget = 40_000 - estimate.tokens - 4096;
+        assert.ok(
+          budget >= 2_000,
+          `the forced turn keeps real output room, got ${budget}`,
+        );
+        assert.ok(
+          budget >= 12_000 - 4096 - 1_000,
+          `and about the reserve minus the 4096 safety margin, got ${budget}`,
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("a tail the walk cannot withhold ends the fresh path with D8, not a starved message", async () => {
+      // A 320k-char user message is 80k chars/4 tokens: no tool result can
+      // make room for it, so the plan cannot fit. Sending the forced message
+      // anyway would only be clamped to one output token again (#107).
+      const f = await forcedSetup();
+      try {
+        appendTurn(f.sm, "u3", "a3", 84_000);
+        f.sm.appendMessage({
+          role: "user",
+          content: [{ type: "text", text: "p".repeat(320_000) }],
+        } as never);
+        const overflow = lengthOverflow(f.sm, 420_000);
+        const plan = planFor(f.sm, overflow.id, 420_000);
+        assert.equal(plan.fits, false, "nothing can make room for it");
+        const { turn } = await runErrorEnd(f, overflow.message);
+        assert.equal(turn.continue, false, "the run ends");
+        const rows = forcedDrafts(turn);
+        assert.equal(rows.length, 1, "no forced message, one D8 row");
+        assert.equal(
+          rows[0].content,
+          buildRewindCompactionFailedText(COMPACTION_FAILED_STILL_OVER),
+        );
+        assert.deepEqual(rows[0].details, {
+          status: "failed",
+          reason: COMPACTION_FAILED_STILL_OVER,
+        });
+        assert.deepEqual(
+          turn.entries.filter((d) => d.type === "context_edit"),
+          [
+            {
+              type: "context_edit",
+              targetId: overflow.id,
+              replacement: null,
+            },
+          ],
+          "the failed attempt is still hidden",
+        );
+        assert.equal(
+          fireToolCall(f.pi, f.ctx),
+          undefined,
+          "the gate is lifted (the record is ended)",
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("a user message the walk cannot withhold: the clamp view alone refuses the fresh plan (#107)", async () => {
+      // Target 83 616. The newest usage is 1 000 and the tail is ONE 320k
+      // user message, which the walk never withholds: the calibrated view
+      // (chars/4) is 1 000 + 80 000 = 81 000 and fits, while pi's clamp view
+      // (chars/3.5) is 1 000 + 91 429 = 92 429 and does not. Only the clamp
+      // disjunct of `fits` can refuse this plan; without it the fresh path
+      // sends a forced message pi clamps to 3.5k of the promised 16k reserve.
+      const fixture = makeConfigFixture();
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ rewindHintReserveTokens: 20_000 }),
+      );
+      const { sm, pi, ctx } = setup({ contextWindow: WINDOW });
+      (ctx.model as { maxTokens?: number }).maxTokens = 64_000;
+      ctx.cwd = fixture.projectDir;
+      await runSessionStart(pi, ctx, fixture);
+      try {
+        const t = appendTurn(sm, "u1", "a1", 1_000);
+        pi.pi.setLabel(t.assistantId, "anchor:start");
+        sm.appendMessage({
+          role: "user",
+          content: [{ type: "text", text: "p".repeat(320_000) }],
+        } as never);
+        const overflow = lengthOverflow(sm, 81_000);
+        const plan = planFor(sm, overflow.id, 81_000);
+        assert.equal(plan.withheld, 0, "a user message is not withholdable");
+        assert.equal(
+          plan.estimateTokens,
+          81_000,
+          "the calibrated view is 1 000 + 320k chars/4",
+        );
+        assert.ok(
+          plan.estimateTokens <= TARGET,
+          `the calibrated view fits: ${plan.estimateTokens} <= ${TARGET}`,
+        );
+        assert.equal(
+          plan.fits,
+          false,
+          "the clamp view does not: the fresh path must not send",
+        );
+        const { turn } = await runErrorEnd({ pi, ctx }, overflow.message);
+        assert.equal(turn.continue, false, "the run ends");
+        const rows = forcedDrafts(turn);
+        assert.equal(rows.length, 1, "no forced message, one D8 row");
+        assert.equal(
+          rows[0].content,
+          buildRewindCompactionFailedText(COMPACTION_FAILED_STILL_OVER),
+        );
+        assert.deepEqual(rows[0].details, {
+          status: "failed",
+          reason: COMPACTION_FAILED_STILL_OVER,
+        });
+      } finally {
+        cleanupConfigFixture(fixture);
+      }
+    });
+
+    it("an entry with no position is skipped, not a stop (#112)", async () => {
+      // A failed summary attempt hides its own results as well as its reply
+      // (#90), so the newest tool result can carry no position while older
+      // ones must still be reachable. Stopping there instead of skipping would
+      // draft nothing at all.
+      const f = await backgroundReady();
+      try {
+        const anchor = appendTurn(f.sm, "u1", "a1", 5_000);
+        f.pi.pi.setLabel(anchor.assistantId, "anchor:start");
+        f.sm.branchWithSummary(anchor.assistantId, "## Goal\ncollapsed work");
+        const b = addBatch(f.sm);
+        const plan = __testHooks.planWithhold(
+          f.sm,
+          b.overflow.id,
+          [b.overflow.id, b.r2],
+          TARGET,
+          undefined,
+          120_000,
+        );
+        assert.deepEqual(
+          targets(plan),
+          [b.r1, f.o3],
+          "r2 is hidden, so the walk skips it and keeps going",
+        );
+        assert.equal(plan.fits, true);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    /**
+     * #112. The walk used to end on an entry TYPE — a compaction or a
+     * `branch_summary` — on the assumption that either is a context boundary.
+     * Neither is a reliable boundary, and the projection already is one:
+     *
+     * - a `branch_summary` is an ordinary message on the path, so the anchor's
+     *   kept background above it is still sent and still counted;
+     * - a `compaction` CUTS with `firstKeptEntryId`, which sits ABOVE the
+     *   compaction entry, so the kept range is projected too; pi also cuts at a
+     *   tool-call assistant while keeping that call's results.
+     *
+     * A live 400k session died on the first: five branch summaries put 153k
+     * tokens of tool results behind the newest one, and the 11k still reachable
+     * above it could not free the 26k the plan needed.
+     *
+     * Shapes here: two batches of big results as background — the earlier one
+     * (c1, behind its own assistant call) is what the compaction case CUTS, and
+     * the later one (o0..o3, behind a second call) is what it KEEPS — then a
+     * boundary, then a batch whose own two results are not enough: 90k baseline
+     * + a 24k tail (chars/4) against an 83 616 target, so the plan needs one
+     * background result after both fresh ones.
+     */
+    async function backgroundReady() {
+      const fixture = makeConfigFixture();
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ rewindHintReserveTokens: 20_000 }),
+      );
+      const { sm, pi, ctx } = setup({ contextWindow: WINDOW });
+      (ctx.model as { maxTokens?: number }).maxTokens = 64_000;
+      ctx.cwd = fixture.projectDir;
+      await runSessionStart(pi, ctx, fixture);
+      appendTurn(sm, "u0", "a0", 5_000);
+      // The cut candidate: a batch the compaction's cut removes entirely.
+      const cutCall = appendToolCallAssistant(
+        sm,
+        [{ id: "c1", name: "read" }],
+        5_000,
+      );
+      const c1 = appendToolResult(sm, "c1", "read", BIG);
+      // The kept batch, preceded by the assistant call pi can actually cut at:
+      // `isCutPointMessage` never returns true for a tool result, so a
+      // compaction's `firstKeptEntryId` is a call like this one, and its results
+      // (o0..o3) follow it into the projection.
+      const keptCall = appendToolCallAssistant(
+        sm,
+        [
+          { id: "o0", name: "read" },
+          { id: "o1", name: "read" },
+          { id: "o2", name: "read" },
+          { id: "o3", name: "read" },
+        ],
+        5_000,
+      );
+      const o0 = appendToolResult(sm, "o0", "read", BIG);
+      const o1 = appendToolResult(sm, "o1", "read", BIG);
+      const o2 = appendToolResult(sm, "o2", "read", BIG);
+      const o3 = appendToolResult(sm, "o3", "read", BIG);
+      return {
+        fixture,
+        sm,
+        pi,
+        ctx,
+        cutCallId: cutCall.id,
+        keptCallId: keptCall.id,
+        c1,
+        o0,
+        o1,
+        o2,
+        o3,
+      };
+    }
+
+    /** The post-boundary work plus the batch that overflows. */
+    function addBatch(sm: SessionManager) {
+      appendTurn(sm, "u2", "a2", 20_000);
+      const issuer = appendToolCallAssistant(
+        sm,
+        [
+          { id: "r1", name: "read" },
+          { id: "r2", name: "read" },
+        ],
+        90_000,
+      );
+      const r1 = appendToolResult(sm, "r1", "read", BIG);
+      const r2 = appendToolResult(sm, "r2", "read", BIG);
+      const overflow = lengthOverflow(sm, 120_000);
+      return { issuerId: issuer.id, r1, r2, overflow };
+    }
+
+    const targets = (plan: ReturnType<typeof planFor>) =>
+      plan.drafts.map((d) => (d.type === "context_edit" ? d.targetId : ""));
+
+    it("the walk crosses a branch_summary and withholds the kept background (#112)", async () => {
+      const f = await backgroundReady();
+      try {
+        const anchor = appendTurn(f.sm, "u1", "a1", 5_000);
+        f.pi.pi.setLabel(anchor.assistantId, "anchor:start");
+        f.sm.branchWithSummary(anchor.assistantId, "## Goal\ncollapsed work");
+        const b = addBatch(f.sm);
+        const plan = planFor(f.sm, b.overflow.id, 120_000);
+        assert.deepEqual(
+          targets(plan),
+          [b.r2, b.r1, f.o3],
+          "newest first, across the summary: both fresh results, then the newest background result",
+        );
+        assert.equal(plan.withheld, 3);
+        assert.equal(plan.fits, true, "the background closes the last 12k");
+        assert.ok(plan.estimateTokens <= TARGET);
+        const { turn } = await runErrorEnd(
+          { pi: f.pi, ctx: f.ctx },
+          b.overflow.message,
+        );
+        assert.equal(turn.continue, true, "the forced rewind starts");
+        assert.match(
+          forcedDrafts(turn)[0].content,
+          /: 3 tool results were withheld\./,
+        );
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("the walk crosses more than one branch_summary (#112)", async () => {
+      // Five summaries is the live shape; two is enough to kill the "cross only
+      // the newest one" non-fix, which the rest of the suite lets through.
+      const f = await backgroundReady();
+      try {
+        const a1 = appendTurn(f.sm, "u1", "a1", 5_000);
+        f.pi.pi.setLabel(a1.assistantId, "anchor:start");
+        f.sm.branchWithSummary(a1.assistantId, "## Goal\nfirst segment");
+        const a2 = appendTurn(f.sm, "u2", "a2", 5_000);
+        f.sm.branchWithSummary(a2.assistantId, "## Goal\nsecond segment");
+        const b = addBatch(f.sm);
+        const plan = planFor(f.sm, b.overflow.id, 120_000);
+        assert.deepEqual(
+          targets(plan),
+          [b.r2, b.r1, f.o3],
+          "both summaries crossed, newest result first",
+        );
+        assert.equal(plan.fits, true);
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("a compaction's kept region stays withholdable, and what it cut is skipped (#112)", async () => {
+      const f = await backgroundReady();
+      try {
+        // pi cuts at an assistant call, keeping that call's results: the kept
+        // region here is the kept batch (o0..o3) and the cut region is the
+        // earlier batch (c1 and its call).
+        f.sm.appendCompaction("compacted", f.keptCallId, 1_000);
+        const b = addBatch(f.sm);
+        const projected = new Set(
+          f.sm.buildSessionProjection().entries.map((e) => e.sourceEntry.id),
+        );
+        assert.equal(projected.has(f.o0), true, "the kept batch is projected");
+        assert.equal(
+          projected.has(f.c1),
+          false,
+          "the batch the cut removed is not",
+        );
+        assert.equal(
+          projected.has(f.cutCallId),
+          false,
+          "nor is the assistant call that issued it",
+        );
+        const plan = planFor(f.sm, b.overflow.id, 120_000);
+        assert.deepEqual(
+          targets(plan),
+          [b.r2, b.r1, f.o3],
+          "the walk crosses the compaction into its kept region",
+        );
+        assert.equal(plan.fits, true);
+        // The guard's own assertion: at a target the walk can only chase by
+        // consuming the whole kept region, the cut result must still never be
+        // drafted. Without the position guard the walk reaches c1 and reports
+        // a false fit.
+        const deep = __testHooks.planWithhold(
+          f.sm,
+          b.overflow.id,
+          [b.overflow.id],
+          40_000,
+          undefined,
+          120_000,
+        );
+        assert.deepEqual(
+          targets(deep),
+          [b.r2, b.r1, f.o3, f.o2, f.o1, f.o0],
+          "every kept result, newest first, and never the cut one",
+        );
+        assert.equal(deep.fits, false, "the kept region runs out before 40k");
+      } finally {
+        cleanupConfigFixture(f.fixture);
+      }
+    });
+
+    it("the fallback skips an aborted or errored assistant, like pi's usage predicate", () => {
+      const { sm } = setup();
+      appendTurn(sm, "u1", "a1", 5_000);
+      appendTurn(sm, "u2", "a2", 20_000);
+      // pi ignores these replies' usage entirely, so a number written there
+      // would be invisible to the clamp.
+      const abortedId = sm.appendMessage(
+        assistantMessage(
+          [{ type: "text", text: "cut" }],
+          "aborted",
+          90_000,
+        ) as never,
+      );
+      sm.appendMessage(
+        assistantMessage(
+          [{ type: "text", text: "oops" }],
+          "error",
+          95_000,
+        ) as never,
+      );
+      const override = { tokens: 40_000, entryId: "not-in-this-view" };
+      assert.deepEqual(
+        assistantUsages(
+          __testHooks.buildContextMessages(sm, undefined, override) as never,
+        ),
+        [5_000, 40_000, 90_000, 95_000],
+        "the newest VISIBLE assistant carries it",
+      );
+      // The entry-scoped lookup applies the same predicate: an entry that
+      // holds only an aborted reply falls through to the visible one.
+      assert.deepEqual(
+        assistantUsages(
+          __testHooks.buildContextMessages(sm, undefined, {
+            tokens: 40_000,
+            entryId: abortedId,
+          }) as never,
+        ),
+        [5_000, 40_000, 90_000, 95_000],
+      );
+    });
+  });
+});
+
+// =============================================================================
+// Anchor estimates from a measured reply below the anchor (#138)
+// =============================================================================
+
+describe("anchor estimates from a measured reply below the anchor (#138)", () => {
+  /** A summary whose chars/4 estimate dwarfs the done-message gap. */
+  const LONG_SUMMARY = `${SUMMARY_TEXT}\n\n## Critical Context\n${"- abc1234 path/to/file.ts #42\n".repeat(700)}`;
+
+  /** An assistant reply whose request sent `real` context tokens. */
+  function replyWithRealContext(text: string, real: number): AssistantTurn {
+    const message = assistantMessage([{ type: "text", text }], "stop");
+    return {
+      ...message,
+      usage: {
+        ...usageOf(0),
+        input: 3,
+        cacheRead: real - 3,
+        output: 500,
+        totalTokens: real + 500,
+      },
+    };
+  }
+
+  async function landRewind(
+    f: ReturnType<typeof setup>,
+    summary = LONG_SUMMARY,
+  ): Promise<string> {
+    setupRewindable(f.sm, f.pi, { capture: true });
+    await requestRewind(f);
+    await summaryTurn(f, summary);
+    const done = rewindMessages(f.pi)[0].message.details;
+    assert.equal(done.status, "done");
+    return done.summaryId as string;
+  }
+
+  /** The percentage `list` prints for the `end` anchor. */
+  function endPct(text: string): string | undefined {
+    return /^\s*(\S+%)\s+end\b/m.exec(text)?.[1];
+  }
+
+  /** chars/4 of `msgs.slice(from)` — the estimator's own units. */
+  function tailOf(msgs: readonly unknown[], from: number): number {
+    let total = 0;
+    for (const m of msgs.slice(from)) {
+      total += estimateTokens(m as never);
+    }
+    return total;
+  }
+
+  /** The entry that owns a message object appended to the session. */
+  function entryOf(f: ReturnType<typeof setup>, message: unknown) {
+    const entry = f.sm
+      .getEntries()
+      .find((e) => e.type === "message" && e.message === message);
+    assert.ok(entry, "reply entry");
+    return entry;
+  }
+
+  async function listText(f: ReturnType<typeof setup>): Promise<string> {
+    const listed = await f.tool.execute(
+      "tc-list",
+      { action: "list" },
+      undefined,
+      undefined,
+      f.ctx,
+    );
+    return listed.content[0].text;
+  }
+
+  it("stacked summaries: list prints the anchor at the real count of the reply below it, minus the gap", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    const real = kept.baseline + Math.round(kept.tail * 1.85);
+    // A sizable message between the anchor and the reply: the gap the real
+    // count is corrected by must be visible at the printed precision.
+    f.sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "u".repeat(16_000) }],
+    } as never);
+    const next = replyWithRealContext("continuing", real);
+    f.sm.appendMessage(next as never);
+    await fireTurnEndAll(f.pi, f.ctx, next);
+    // Move the leaf elsewhere: the measured reply leaves the active branch
+    // but stays in the session file — the stacked-rewind situation.
+    f.sm.branch(summaryId);
+    appendTurn(f.sm, "u-side", "a-side", 100);
+    const listed = await listText(f);
+    const entries = f.sm.getEntries();
+    const replyEntry = entryOf(f, next);
+    assert.ok(replyEntry.parentId);
+    const atReplyParent = buildSessionContext(
+      entries,
+      replyEntry.parentId,
+    ).messages;
+    const atEnd = buildSessionContext(entries, summaryId).messages;
+    // The candidate: real(request below the anchor) - chars/4 of the gap
+    // between the anchor and that request (the done message).
+    const expected = real - tailOf(atReplyParent, atEnd.length);
+    assert.equal(endPct(listed), formatPct1(expected, 1_000_000));
+  });
+
+  it("a system entry in the gap is not subtracted — pi sends the system prompt once", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    const real = kept.baseline + Math.round(kept.tail * 1.85);
+    // pi records a system entry after a landing; the real request folds it
+    // into the system prompt it already counts.
+    f.sm.appendMessage({
+      role: "system",
+      content: "",
+      sections: { preamble: "s".repeat(40_000) },
+      toolsAdded: [],
+      toolsRemoved: [],
+    } as never);
+    const next = replyWithRealContext("continuing", real);
+    f.sm.appendMessage(next as never);
+    await fireTurnEndAll(f.pi, f.ctx, next);
+    f.sm.branch(summaryId);
+    appendTurn(f.sm, "u-side", "a-side", 100);
+    const listed = await listText(f);
+    const entries = f.sm.getEntries();
+    const replyEntry = entryOf(f, next);
+    assert.ok(replyEntry.parentId);
+    const atReplyParent = buildSessionContext(
+      entries,
+      replyEntry.parentId,
+    ).messages;
+    const atEnd = buildSessionContext(entries, summaryId).messages;
+    assert.ok(
+      atReplyParent.some((m) => (m as { role?: string }).role === "system"),
+      "the system entry is in the projected gap",
+    );
+    const nonSystem = atReplyParent.filter(
+      (m, i) => i < atEnd.length || (m as { role?: string }).role !== "system",
+    );
+    const expected = real - tailOf(nonSystem, atEnd.length);
+    assert.equal(endPct(listed), formatPct1(expected, 1_000_000));
+  });
+
+  for (const kind of ["compaction", "context_edit"] as const) {
+    it(`a reply past a ${kind} below the anchor is not a measurement`, async () => {
+      const f = setup();
+      const summaryId = await landRewind(f);
+      const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+      // A tiny real count past the rewrite: used, it would read far below
+      // the classic estimate.
+      if (kind === "compaction") {
+        f.sm.appendCompaction("compacted", null, 1000);
+      } else {
+        // Drop a message above the anchor from the reply's context.
+        const above = f.sm
+          .getBranch()
+          .find(
+            (e) =>
+              e.type === "message" &&
+              (e.message as { role?: string }).role === "user",
+          );
+        assert.ok(above, "a user message above the anchor");
+        f.sm.appendContextEdit(above.id, null);
+      }
+      const next = replyWithRealContext("continuing", kept.baseline + 10);
+      f.sm.appendMessage(next as never);
+      await fireTurnEndAll(f.pi, f.ctx, next);
+      f.sm.branch(summaryId);
+      appendTurn(f.sm, "u-side", "a-side", 100);
+      const listed = await listText(f);
+      const atEnd = buildSessionContext(f.sm.getEntries(), summaryId).messages;
+      assert.equal(
+        endPct(listed),
+        formatPct1(estimateContextTokens(atEnd), 1_000_000),
+      );
+    });
+  }
+
+  it("a same-model reply below another model's reply still counts", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    const real = kept.baseline + Math.round(kept.tail * 1.85);
+    const other = { ...replyWithRealContext("other", real), model: "x" };
+    f.sm.appendMessage(other as never);
+    await fireTurnEndAll(f.pi, f.ctx, other);
+    const next = replyWithRealContext("continuing", real + 50);
+    f.sm.appendMessage(next as never);
+    await fireTurnEndAll(f.pi, f.ctx, next);
+    f.sm.branch(summaryId);
+    appendTurn(f.sm, "u-side", "a-side", 100);
+    const listed = await listText(f);
+    const entries = f.sm.getEntries();
+    const replyEntry = entryOf(f, next);
+    assert.ok(replyEntry.parentId);
+    const atReplyParent = buildSessionContext(
+      entries,
+      replyEntry.parentId,
+    ).messages;
+    const atEnd = buildSessionContext(entries, summaryId).messages;
+    const expected = real + 50 - tailOf(atReplyParent, atEnd.length);
+    assert.equal(endPct(listed), formatPct1(expected, 1_000_000));
+  });
+
+  it("among several replies below the anchor, the smallest gap wins", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    const real = kept.baseline + Math.round(kept.tail * 1.85);
+    const doneLeaf = f.sm.getLeafId();
+    assert.ok(doneLeaf);
+    // Path 1: a large message, then a reply that reads far too high.
+    f.sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "u".repeat(8_000) }],
+    } as never);
+    const far = replyWithRealContext("far", real + 400_000);
+    f.sm.appendMessage(far as never);
+    // Path 2: the reply right after the landing.
+    f.sm.branch(doneLeaf);
+    const near = replyWithRealContext("near", real);
+    f.sm.appendMessage(near as never);
+    f.sm.branch(summaryId);
+    appendTurn(f.sm, "u-side", "a-side", 100);
+    const listed = await listText(f);
+    const entries = f.sm.getEntries();
+    const nearEntry = entryOf(f, near);
+    assert.ok(nearEntry.parentId);
+    const atReplyParent = buildSessionContext(
+      entries,
+      nearEntry.parentId,
+    ).messages;
+    const atEnd = buildSessionContext(entries, summaryId).messages;
+    const expected = real - tailOf(atReplyParent, atEnd.length);
+    assert.equal(endPct(listed), formatPct1(expected, 1_000_000));
+  });
+
+  it("a reply deeper than the search bound is not found", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    for (let i = 0; i < 30; i++) {
+      f.sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "u" }],
+      } as never);
+    }
+    const deep = replyWithRealContext("deep", kept.baseline + 10);
+    f.sm.appendMessage(deep as never);
+    f.sm.branch(summaryId);
+    appendTurn(f.sm, "u-side", "a-side", 100);
+    const listed = await listText(f);
+    const atEnd = buildSessionContext(f.sm.getEntries(), summaryId).messages;
+    assert.equal(
+      endPct(listed),
+      formatPct1(estimateContextTokens(atEnd), 1_000_000),
+    );
+  });
+
+  it("a reply from another model id is ignored — tokenizers differ", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    const real = kept.baseline + Math.round(kept.tail * 1.85);
+    const next = { ...replyWithRealContext("continuing", real), model: "x" };
+    f.sm.appendMessage(next as never);
+    await fireTurnEndAll(f.pi, f.ctx, next);
+    f.sm.branch(summaryId);
+    appendTurn(f.sm, "u-side", "a-side", 100);
+    const listed = await listText(f);
+    const atEnd = buildSessionContext(f.sm.getEntries(), summaryId).messages;
+    assert.equal(
+      endPct(listed),
+      formatPct1(estimateContextTokens(atEnd), 1_000_000),
+    );
+  });
+
+  it("a provider alias still counts — same model id, different provider", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    const real = kept.baseline + Math.round(kept.tail * 1.85);
+    const next = {
+      ...replyWithRealContext("continuing", real),
+      provider: "other-provider",
+    };
+    f.sm.appendMessage(next as never);
+    await fireTurnEndAll(f.pi, f.ctx, next);
+    f.sm.branch(summaryId);
+    appendTurn(f.sm, "u-side", "a-side", 100);
+    const listed = await listText(f);
+    const entries = f.sm.getEntries();
+    const replyEntry = entryOf(f, next);
+    assert.ok(replyEntry.parentId);
+    const atReplyParent = buildSessionContext(
+      entries,
+      replyEntry.parentId,
+    ).messages;
+    const atEnd = buildSessionContext(entries, summaryId).messages;
+    const expected = real - tailOf(atReplyParent, atEnd.length);
+    assert.equal(endPct(listed), formatPct1(expected, 1_000_000));
+  });
+
+  for (const stopReason of ["aborted", "error"] as const) {
+    it(`an ${stopReason} reply is not a measurement`, async () => {
+      const f = setup();
+      const summaryId = await landRewind(f);
+      const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+      const real = kept.baseline + Math.round(kept.tail * 1.85);
+      const next = {
+        ...replyWithRealContext("continuing", real),
+        stopReason,
+      };
+      f.sm.appendMessage(next as never);
+      await fireTurnEndAll(f.pi, f.ctx, next);
+      f.sm.branch(summaryId);
+      appendTurn(f.sm, "u-side", "a-side", 100);
+      const listed = await listText(f);
+      const atEnd = buildSessionContext(f.sm.getEntries(), summaryId).messages;
+      assert.equal(
+        endPct(listed),
+        formatPct1(estimateContextTokens(atEnd), 1_000_000),
+      );
+    });
+  }
+
+  it("the landing readout reuses the real count below the target plus chars/4 of what landed since", async () => {
+    const f = setup();
+    const summaryId = await landRewind(f);
+    const kept = splitContextEstimate(f.sm.buildSessionContext().messages);
+    const real = kept.baseline + Math.round(kept.tail * 1.85);
+    const next = replyWithRealContext("continuing", real);
+    f.sm.appendMessage(next as never);
+    await fireTurnEndAll(f.pi, f.ctx, next);
+    // Work on the kept chain so the next rewind clears the savings floor.
+    appendTurn(f.sm, "u-big", "a-big", 150_000);
+    await requestRewind(
+      f,
+      { ...REWIND_ARGS, rewindTo: "end", newLabel: "end2" },
+      "tc-rewind-2",
+    );
+    await summaryTurn(f, SUMMARY_TEXT);
+    const done = rewindMessages(f.pi).at(-1)?.message;
+    assert.ok(done);
+    assert.equal(done.details.status, "done");
+    // afterTokens: real count of the reply below 'end' minus the gap to its
+    // request (the first rewind's done message) plus chars/4 of the new
+    // summary — the measured reply the abandoned branch left behind.
+    const entries = f.sm.getEntries();
+    const summary2Id = done.details.summaryId as string;
+    const replyEntry = entryOf(f, next);
+    assert.ok(replyEntry.parentId);
+    const atReplyParent = buildSessionContext(
+      entries,
+      replyEntry.parentId,
+    ).messages;
+    const atEnd = buildSessionContext(entries, summaryId).messages;
+    const atLeaf = buildSessionContext(entries, summary2Id).messages;
+    const expected =
+      real - tailOf(atReplyParent, atEnd.length) + tailOf(atLeaf, atEnd.length);
+    const delta = /context \S+ → (\S+) of/.exec(done.content);
+    assert.equal(delta?.[1], formatPct1(expected, 1_000_000));
+  });
+
+  it("a reply whose gaps estimate as much as the classic tail is not used", async () => {
+    const f = setup();
+    const { anchorId } = setupRewindable(f.sm, f.pi, { capture: true });
+    // A measured reply straight off the anchor: the anchor is the classic
+    // baseline, so its gap equals the whole tail — never an improvement.
+    const leaf = f.sm.getLeafId();
+    assert.ok(leaf);
+    f.sm.branch(anchorId);
+    const side = replyWithRealContext("side", 999_999);
+    f.sm.appendMessage(side as never);
+    f.sm.branch(leaf);
+    await requestRewind(f);
+    await summaryTurn(f, LONG_SUMMARY);
+    const done = rewindMessages(f.pi)[0].message.details;
+    assert.equal(done.status, "done");
+    const summaryId = done.summaryId as string;
+    const listed = await listText(f);
+    const atEnd = buildSessionContext(f.sm.getEntries(), summaryId).messages;
+    assert.equal(
+      endPct(listed),
+      formatPct1(estimateContextTokens(atEnd), 1_000_000),
+    );
+  });
+});
+
+// =============================================================================
+// #97 — a rewind to an anchor keeps the anchor's whole turn
+// =============================================================================
+
+describe("rewind keeps the anchor's whole turn (#97)", () => {
+  type Fixture = ReturnType<typeof setup>;
+  type Call = { id: string; name: string; arguments?: Record<string, unknown> };
+
+  /**
+   * One assistant turn whose `anchorCallId` sets anchor 'mark' (a direct
+   * call, a batched one, or a nested codemode call), then a result per call
+   * in order, as pi appends them after the batch ran.
+   */
+  async function anchorTurn(
+    f: Fixture,
+    calls: Call[],
+    anchorCallId: string,
+    resultText: (call: Call, anchorText: string) => string,
+  ): Promise<{ assistantId: string; resultIds: string[] }> {
+    const { id: assistantId } = appendToolCallAssistant(f.sm, calls, 6_000);
+    const anchored = await f.tool.execute(
+      anchorCallId,
+      { action: "anchor", name: "mark" },
+      undefined,
+      undefined,
+      f.ctx,
+    );
+    assert.equal(anchored.isError, undefined);
+    assert.equal(f.sm.getLabel(assistantId), "anchor:mark");
+    const anchorText = anchored.content[0].text as string;
+    const resultIds = calls.map((call) =>
+      appendToolResult(f.sm, call.id, call.name, resultText(call, anchorText)),
+    );
+    return { assistantId, resultIds };
+  }
+
+  /** Every tool call the model would see has its result: no synthetic fill. */
+  function assertNoOrphanedCalls(sm: SessionManager): void {
+    const calls: string[] = [];
+    const results = new Set<string>();
+    for (const m of sm.buildSessionContext().messages as Array<{
+      role: string;
+      content?: unknown;
+      toolCallId?: string;
+    }>) {
+      if (m.role === "toolResult" && m.toolCallId) results.add(m.toolCallId);
+      if (m.role === "assistant" && Array.isArray(m.content)) {
+        for (const b of m.content as Array<{ type?: string; id?: string }>) {
+          if (b.type === "toolCall" && b.id) calls.push(b.id);
+        }
+      }
+    }
+    for (const id of calls)
+      assert.ok(results.has(id), `call ${id} has a result`);
+  }
+
+  async function rewindToMark(f: Fixture) {
+    for (const [i, tokens] of [30_000, 60_000, 90_000].entries()) {
+      appendTurn(f.sm, `u${i + 2}`, `a${i + 2}`, tokens);
+    }
+    const { result } = await requestRewind(f, {
+      ...REWIND_ARGS,
+      rewindTo: "mark",
+    });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    await summaryTurn(f);
+    const done = rewindMessages(f.pi).at(-1);
+    assert.equal(done?.message.details.status, "done");
+    const summary = f.sm.getEntry(done?.message.details.summaryId as string);
+    assert.ok(summary && summary.type === "branch_summary");
+    return { result, summary };
+  }
+
+  it("a solo anchor: the summary parents on the anchor's result, which stays on the branch", async () => {
+    const f = setup();
+    const t = await anchorTurn(
+      f,
+      [
+        {
+          id: "tc-anchor",
+          name: TOOL_NAME,
+          arguments: { action: "anchor", name: "mark" },
+        },
+      ],
+      "tc-anchor",
+      (_c, anchorText) => anchorText,
+    );
+    const { result, summary } = await rewindToMark(f);
+    assert.equal(summary.parentId, t.resultIds[0]);
+    assert.equal(
+      result.details.targetId,
+      t.assistantId,
+      "targetId stays the labeled entry",
+    );
+    const branchIds = f.sm.getBranch().map((e) => e.id);
+    assert.ok(branchIds.includes(t.assistantId));
+    assert.ok(branchIds.includes(t.resultIds[0]));
+    assertNoOrphanedCalls(f.sm);
+  });
+
+  it("an anchor batched with other calls: the whole message's results are kept, before and after it", async () => {
+    const f = setup();
+    const t = await anchorTurn(
+      f,
+      [
+        {
+          id: "tc-before",
+          name: "bash",
+          arguments: { command: "echo before" },
+        },
+        {
+          id: "tc-anchor",
+          name: TOOL_NAME,
+          arguments: { action: "anchor", name: "mark" },
+        },
+        { id: "tc-after", name: "bash", arguments: { command: "echo after" } },
+      ],
+      "tc-anchor",
+      (c, anchorText) => (c.id === "tc-anchor" ? anchorText : c.id),
+    );
+    // A label written between two results does not end the turn.
+    f.pi.pi.setLabel(t.resultIds[0], "note");
+    const { summary } = await rewindToMark(f);
+    assert.equal(summary.parentId, t.resultIds[2]);
+    const branchIds = f.sm.getBranch().map((e) => e.id);
+    for (const id of t.resultIds) assert.ok(branchIds.includes(id));
+    assertNoOrphanedCalls(f.sm);
+  });
+
+  it("an anchor nested in a codemode script: the whole script result is kept", async () => {
+    const f = setup();
+    const t = await anchorTurn(
+      f,
+      [
+        {
+          id: "tc-cm",
+          name: "codemode",
+          arguments: { code: "anchor; echo something else" },
+        },
+      ],
+      "tc-cm/1",
+      () => "Script completed\nsomething else",
+    );
+    const { summary } = await rewindToMark(f);
+    assert.equal(summary.parentId, t.resultIds[0]);
+    assertNoOrphanedCalls(f.sm);
+  });
+
+  it("{first} numbers the first collapsed message after the anchor's turn", async () => {
+    const f = setup();
+    await anchorTurn(
+      f,
+      [
+        {
+          id: "tc-anchor",
+          name: TOOL_NAME,
+          arguments: { action: "anchor", name: "mark" },
+        },
+      ],
+      "tc-anchor",
+      (_c, anchorText) => anchorText,
+    );
+    for (const [i, tokens] of [30_000, 60_000, 90_000].entries()) {
+      appendTurn(f.sm, `u${i + 2}`, `a${i + 2}`, tokens);
+    }
+    const { result } = await requestRewind(f, {
+      ...REWIND_ARGS,
+      rewindTo: "mark",
+    });
+    // assistant (anchor call) = 1, its result = 2: the collapsed segment
+    // starts at the user message after them.
+    assert.equal(result.details.first, 3);
+  });
+
+  it("anchorBranchPoint falls back to the labeled entry", () => {
+    const f = setup();
+    const t1 = appendTurn(f.sm, "u1", "a1", 100);
+    // A text-only assistant and a user message are their own turn end.
+    assert.equal(
+      anchorBranchPoint(f.sm.getBranch(), t1.assistantId),
+      t1.assistantId,
+    );
+    assert.equal(anchorBranchPoint(f.sm.getBranch(), t1.userId), t1.userId);
+    // A turn whose results are not all there yet (a script that anchors and
+    // rewinds in one call) keeps today's cut.
+    const { id } = appendToolCallAssistant(f.sm, [
+      { id: "tc-a", name: "bash" },
+      { id: "tc-b", name: "bash" },
+    ]);
+    appendToolResult(f.sm, "tc-a", "bash", "a");
+    assert.equal(anchorBranchPoint(f.sm.getBranch(), id), id);
+    // ...also when a later message follows the partial results.
+    appendTurn(f.sm, "u2", "a2", 100);
+    assert.equal(anchorBranchPoint(f.sm.getBranch(), id), id);
+    // An id off the branch is returned as is.
+    assert.equal(anchorBranchPoint(f.sm.getBranch(), "missing"), "missing");
+  });
+
+  it("anchor tables measure the context at the end of the anchor's turn", async () => {
+    const f = setup({ contextWindow: 100_000 });
+    const big = "x".repeat(160_000);
+    const t = await anchorTurn(
+      f,
+      [
+        {
+          id: "tc-anchor",
+          name: TOOL_NAME,
+          arguments: { action: "anchor", name: "mark" },
+        },
+        { id: "tc-big", name: "bash", arguments: { command: "cat big" } },
+      ],
+      "tc-anchor",
+      (c, anchorText) => (c.id === "tc-big" ? big : anchorText),
+    );
+    appendTurn(f.sm, "u2", "a2", 60_000);
+    const listed = await f.tool.execute(
+      "tc-list",
+      { action: "list" },
+      undefined,
+      undefined,
+      f.ctx,
+    );
+    const entries = f.sm.getEntries();
+    const byId = new Map(entries.map((e) => [e.id, e]));
+    const at = (id: string) =>
+      formatPct1(
+        estimateAtEntry(entries, id, byId, "claude-sonnet-4-5"),
+        100_000,
+      );
+    const atTurnEnd = at(t.resultIds[1]);
+    assert.notEqual(
+      atTurnEnd,
+      at(t.assistantId),
+      "the big result moves the estimate",
+    );
+    const row = String(listed.content[0].text)
+      .split("\n")
+      .find((line) => /\bmark\b/.test(line));
+    assert.ok(row, "list shows mark");
+    assert.ok(row.includes(atTurnEnd), `row ${row} shows ${atTurnEnd}`);
+  });
+});
+
+// =============================================================================
+// idle rewind (#153)
+// =============================================================================
+
+interface FakeTimer {
+  fn: () => void;
+  at: number;
+  cleared: boolean;
+  ran: boolean;
+}
+
+const MINUTE = 60_000;
+
+/** Opus 5.5 prices, $/M (#157). */
+const OPUS_COST = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
+
+/**
+ * Default idle-harness context (#157): 200k at the leaf, 6k at `start`, so
+ * the rewind pays for itself at Opus prices.
+ */
+const IDLE_TOKEN_COUNTS = [6_000, 100_000, 150_000, 200_000];
+
+function idleHarness(
+  opts: {
+    hasUI?: boolean;
+    maxBackgroundWait?: number;
+    settings?: Record<string, unknown> | null;
+    loadFails?: boolean;
+    rewindable?: boolean;
+    tokenCounts?: number[];
+    /** The model's price table; `null` for a model without one. */
+    cost?: Record<string, number> | null;
+  } = {},
+) {
+  const sm = SessionManager.inMemory("/tmp");
+  const pi = makeFakePi(sm);
+  const state = {
+    clock: 10 * MINUTE,
+    timers: [] as FakeTimer[],
+    items: [] as unknown[],
+    snapshotThrows: false,
+    snapshots: 0,
+    idle: true,
+    pendingMessages: false,
+    maxBackgroundWait: opts.maxBackgroundWait ?? 30,
+  };
+  const settings =
+    opts.settings === undefined ? { cacheWarming: "idle" } : opts.settings;
+  if (settings !== null) {
+    (pi.pi as unknown as { getSettings: () => unknown }).getSettings = () =>
+      settings;
+  }
+  const api: BackgroundWorkApi = {
+    readBackgroundWorkPolicy: () => ({
+      policy: { maxBackgroundWait: state.maxBackgroundWait },
+    }),
+    snapshotBackgroundWork: () => {
+      state.snapshots++;
+      if (state.snapshotThrows) throw new Error("provider broke");
+      return { items: state.items };
+    },
+    sessionIdentityForms: (s) => [s.getSessionId()],
+  };
+  createNavigateTreeExtension(pi.pi, () => undefined, {
+    loadBackgroundWork: async () => (opts.loadFails ? undefined : api),
+    setTimer: (fn, ms) => {
+      const timer: FakeTimer = {
+        fn,
+        at: state.clock + ms,
+        cleared: false,
+        ran: false,
+      };
+      state.timers.push(timer);
+      return timer;
+    },
+    clearTimer: (handle) => {
+      (handle as FakeTimer).cleared = true;
+    },
+    now: () => state.clock,
+  });
+  const tool = pi.registered[0];
+  const ctx = makeCtx(sm, { hasUI: opts.hasUI ?? true });
+  if (ctx.model && opts.cost !== null) {
+    ctx.model.cost = opts.cost ?? OPUS_COST;
+  }
+  Object.assign(ctx, {
+    isIdle: () => state.idle,
+    hasPendingMessages: () => state.pendingMessages,
+  });
+  if (opts.rewindable ?? true) {
+    setupRewindable(sm, pi, {
+      capture: true,
+      // `settings: null` is the fixture with no pi settings at all: no
+      // `getSettings` and no session manager either.
+      settings: settings === null ? undefined : settings,
+      tokenCounts: opts.tokenCounts ?? IDLE_TOKEN_COUNTS,
+    });
+  }
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const fire = async (event: string, payload: Record<string, unknown> = {}) => {
+    for (const handler of pi.onCalls.get(event) ?? []) {
+      await handler({ type: event, ...payload } as never, ctx as never);
+    }
+    await flush();
+  };
+  const advance = async (ms: number) => {
+    const target = state.clock + ms;
+    for (;;) {
+      const due = state.timers
+        .filter((t) => !t.cleared && !t.ran && t.at <= target)
+        .sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      state.clock = due.at;
+      due.ran = true;
+      due.fn();
+      await flush();
+    }
+    state.clock = target;
+  };
+  /** A run: request start (busy), then settle (idle). */
+  const run = async (requestToSettleMs = 5_000) => {
+    state.idle = false;
+    await fire("agent_start");
+    await fire("before_provider_request", { payload: {} });
+    state.clock += requestToSettleMs;
+    state.idle = true;
+    await fire("agent_settled");
+  };
+  const idleSends = () =>
+    pi.sendMessageCalls.filter(
+      (args) =>
+        (args[0] as { customType?: string }).customType ===
+        IDLE_REWIND_CUSTOM_TYPE,
+    );
+  const liveTimers = () => state.timers.filter((t) => !t.cleared && !t.ran);
+  return {
+    sm,
+    pi,
+    ctx,
+    tool,
+    state,
+    fire,
+    advance,
+    run,
+    idleSends,
+    liveTimers,
+  };
+}
+
+describe("idle rewind (#153)", () => {
+  it("sends the idle message maxBackgroundWait after the last request started, after a second check", async () => {
+    const h = idleHarness();
+    await h.run(5_000);
+    // Due 30m after the request, i.e. 30m − 5s after the settle.
+    await h.advance(30 * MINUTE - 5_000 - 1);
+    assert.equal(h.idleSends().length, 0);
+    await h.advance(1);
+    assert.equal(h.idleSends().length, 0, "the second check is still due");
+    assert.equal(h.state.snapshots, 1);
+    await h.advance(IDLE_REWIND_CONFIRM_DELAY_MS);
+    assert.equal(h.state.snapshots, 2);
+    const sends = h.idleSends();
+    assert.equal(sends.length, 1);
+    const [message, options] = sends[0] as [
+      {
+        customType: string;
+        content: string;
+        display: boolean;
+        details: unknown;
+      },
+      unknown,
+    ];
+    assert.deepEqual(options, { triggerTurn: true });
+    assert.equal(message.display, true);
+    const details = message.details as {
+      maxBackgroundWait: number;
+      economics: Record<string, unknown>;
+    };
+    assert.equal(details.maxBackgroundWait, 30);
+    // The gate's numbers (#157): 200k at the leaf, 6k kept, Opus prices.
+    assert.equal(details.economics.promptTokens, 200_000);
+    assert.equal(details.economics.afterTokens, 7_200);
+    assert.equal(details.economics.fire, true);
+    assert.ok(
+      message.content.startsWith(
+        "[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.\nActive anchors (root → leaf, % of 1.0M):\n",
+      ),
+      message.content,
+    );
+    assert.match(message.content, /% {2}start$/m);
+  });
+
+  it("counts from the settle when no request was seen", async () => {
+    const h = idleHarness();
+    await h.fire("agent_settled");
+    await h.advance(30 * MINUTE - 1);
+    assert.equal(h.state.snapshots, 0);
+    await h.advance(1 + IDLE_REWIND_CONFIRM_DELAY_MS);
+    assert.equal(h.idleSends().length, 1);
+  });
+
+  it("ignores requests sent while idle (cache warms)", async () => {
+    const h = idleHarness();
+    await h.run(0);
+    await h.advance(10 * MINUTE);
+    // A warm replays the request while idle: it must not move the clock.
+    await h.fire("before_provider_request", { payload: {} });
+    await h.advance(20 * MINUTE + IDLE_REWIND_CONFIRM_DELAY_MS);
+    assert.equal(h.idleSends().length, 1);
+  });
+
+  it("a new run or input cancels the stretch", async () => {
+    for (const event of ["agent_start", "input"]) {
+      const h = idleHarness();
+      await h.run();
+      await h.advance(10 * MINUTE);
+      await h.fire(event, { source: "interactive", text: "hi" });
+      await h.advance(60 * MINUTE);
+      assert.equal(h.idleSends().length, 0, event);
+      assert.equal(h.state.snapshots, 0, event);
+    }
+  });
+
+  it("pending background work, a throwing snapshot, a busy agent or queued messages skip the stretch without re-arming", async () => {
+    const cases: Array<
+      [string, (s: ReturnType<typeof idleHarness>["state"]) => void]
+    > = [
+      [
+        "items",
+        (s) => {
+          s.items = [{ id: "x", sessionId: "s" }];
+        },
+      ],
+      [
+        "throws",
+        (s) => {
+          s.snapshotThrows = true;
+        },
+      ],
+      [
+        "busy",
+        (s) => {
+          s.idle = false;
+        },
+      ],
+      [
+        "queued",
+        (s) => {
+          s.pendingMessages = true;
+        },
+      ],
+    ];
+    for (const [name, spoil] of cases) {
+      const h = idleHarness();
+      await h.run();
+      await h.advance(30 * MINUTE - 5_000);
+      // First check passed; spoil the second one.
+      spoil(h.state);
+      await h.advance(IDLE_REWIND_CONFIRM_DELAY_MS);
+      assert.equal(h.idleSends().length, 0, name);
+      assert.equal(h.liveTimers().length, 0, name);
+      // Spoiled before the first check.
+      const g = idleHarness();
+      await g.run();
+      spoil(g.state);
+      await g.advance(60 * MINUTE);
+      assert.equal(g.idleSends().length, 0, name);
+      assert.equal(g.liveTimers().length, 0, name);
+    }
+  });
+
+  it("fires once per stretch: its own turn does not re-arm; only the user's input does", async () => {
+    const h = idleHarness();
+    await h.run();
+    await h.advance(30 * MINUTE);
+    assert.equal(h.idleSends().length, 1);
+    // The turn the message started settles: no timer.
+    await h.run();
+    assert.equal(h.liveTimers().length, 0);
+    // An extension's input is not the user's.
+    await h.fire("input", { source: "extension", text: "wake" });
+    await h.run();
+    assert.equal(h.liveTimers().length, 0);
+    await h.fire("input", { source: "interactive", text: "back" });
+    await h.run();
+    assert.equal(h.liveTimers().length, 1);
+    await h.advance(30 * MINUTE);
+    assert.equal(h.idleSends().length, 2);
+  });
+
+  it("needs an anchor and a rewind the min-savings floor accepts", async () => {
+    const none = idleHarness({ rewindable: false });
+    appendTurn(none.sm, "u1", "a1", 50_000);
+    await none.run();
+    await none.advance(60 * MINUTE);
+    assert.equal(none.idleSends().length, 0);
+    // Everything after the only anchor is below the floor.
+    const small = idleHarness({ tokenCounts: [6_000, 6_100, 6_200, 6_300] });
+    await small.run();
+    await small.advance(60 * MINUTE);
+    assert.equal(small.idleSends().length, 0);
+  });
+
+  it("an anchor counted by another model's larger tokenizer does not block it (#154)", async () => {
+    // The anchor's reply counted 200k, the live ones 150k: before − target
+    // is negative, but 400k characters (~100k tokens) were collapsed.
+    const h = idleHarness({
+      tokenCounts: [200_000, 150_000, 150_100, 150_200],
+    });
+    appendTurn(h.sm, "u9", "x".repeat(400_000), 150_300);
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 1);
+  });
+
+  describe("expected-savings gate (#157)", () => {
+    /** A reply whose provider usage measured this prompt. */
+    const appendMeasured = (
+      sm: SessionManager,
+      usage: { input: number; cacheRead: number; cacheWrite: number },
+      stopReason = "endTurn",
+    ) => {
+      sm.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "u" }],
+      } as never);
+      return sm.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: "a" }],
+        api: "anthropic",
+        provider: "claude",
+        model: "claude-sonnet-4-5",
+        stopReason,
+        timestamp: Date.now(),
+        usage: {
+          ...usage,
+          output: 10,
+          totalTokens: usage.input + usage.cacheRead + usage.cacheWrite + 10,
+          cost: ZERO_COST,
+        },
+      } as never);
+    };
+    const fires = async (h: ReturnType<typeof idleHarness>) => {
+      await h.run();
+      await h.advance(60 * MINUTE);
+      return h.idleSends().length;
+    };
+
+    it("fires on a large context at Opus prices", async () => {
+      assert.equal(await fires(idleHarness()), 1);
+    });
+
+    it("skips a context too small to pay, past the token floor", async () => {
+      // 12k at the leaf, 6k at start: 6k clears the 4k floor, not $0.01.
+      const h = idleHarness({ tokenCounts: [6_000, 8_000, 10_000, 12_000] });
+      assert.equal(await fires(h), 0);
+    });
+
+    it("skips a model without prices, or with zero prices", async () => {
+      assert.equal(await fires(idleHarness({ cost: null })), 0);
+      const free = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      assert.equal(await fires(idleHarness({ cost: free })), 0);
+    });
+
+    it("prices the miss at input when the model has no cache-write price", async () => {
+      const h = idleHarness({ cost: { ...OPUS_COST, cacheWrite: 0 } });
+      assert.equal(await fires(h), 1);
+    });
+
+    it("reads prices from the current model (model switch)", async () => {
+      const h = idleHarness();
+      // A model ~80x cheaper than Opus at this 200k context: the same
+      // rewind no longer pays (it would from ~478k).
+      if (h.ctx.model) {
+        h.ctx.model.cost = {
+          input: 0.05,
+          output: 0.2,
+          cacheRead: 0.005,
+          cacheWrite: 0.05,
+        };
+      }
+      assert.equal(await fires(h), 0);
+    });
+
+    it("fires on a cheap model the $0.05 floor skipped (#171)", async () => {
+      // deepseek-v4.1-flash on the mistral provider: $0.3/M input, no
+      // cache-write price. 200k at the leaf is 100k short of pi's old floor.
+      const h = idleHarness({
+        cost: { input: 0.3, output: 1.2, cacheRead: 0.007, cacheWrite: 0 },
+      });
+      assert.equal(await fires(h), 1);
+    });
+
+    it("uses the last reply's measured prompt over the estimate", async () => {
+      const small = idleHarness();
+      appendMeasured(small.sm, {
+        input: 5,
+        cacheRead: 25_000,
+        cacheWrite: 1_000,
+      });
+      assert.equal(await fires(small), 0);
+      const large = idleHarness();
+      appendMeasured(large.sm, {
+        input: 5,
+        cacheRead: 195_000,
+        cacheWrite: 1_000,
+      });
+      assert.equal(await fires(large), 1);
+    });
+  });
+
+  it("stays off while the tool is inactive", async () => {
+    const h = idleHarness();
+    await fireBeforeAgentStart(h.pi, h.ctx as never, ["read"]);
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 0);
+  });
+
+  it("without the background-work package it never fires", async () => {
+    const h = idleHarness({ loadFails: true });
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 0);
+    assert.equal(h.state.timers.length, 0);
+  });
+
+  it("uses maxBackgroundWait as read at the settle", async () => {
+    const h = idleHarness({ maxBackgroundWait: 2 });
+    await h.run(0);
+    await h.advance(2 * MINUTE + IDLE_REWIND_CONFIRM_DELAY_MS);
+    const [message] = h.idleSends()[0] as [
+      { content: string; details: unknown },
+    ];
+    assert.ok(message.content.includes("No activity for 2m "));
+    assert.equal(
+      (message.details as { maxBackgroundWait: number }).maxBackgroundWait,
+      2,
+    );
+  });
+
+  describe("modes", () => {
+    let fixture: ConfigFixture | undefined;
+    afterEach(() => {
+      if (fixture) cleanupConfigFixture(fixture);
+      fixture = undefined;
+    });
+    const withMode = async (mode: unknown, hasUI: boolean) => {
+      const h = idleHarness({ hasUI });
+      fixture = makeConfigFixture();
+      writeGlobalConfig(
+        fixture,
+        JSON.stringify({ idleRewindAfterBackgroundWait: mode }),
+      );
+      Object.assign(h.ctx, { cwd: fixture.projectDir });
+      await runSessionStart(h.pi, h.ctx, fixture);
+      if (fixture) cleanupConfigFixture(fixture);
+      fixture = undefined;
+      await h.run();
+      await h.advance(60 * MINUTE);
+      return h.idleSends().length;
+    };
+
+    it("ui (the default) fires only with a UI", async () => {
+      assert.equal(await withMode("ui", true), 1);
+      assert.equal(await withMode("ui", false), 0);
+      assert.equal(await withMode(true, false), 0);
+      const headless = idleHarness({ hasUI: false });
+      await headless.run();
+      await headless.advance(60 * MINUTE);
+      assert.equal(headless.idleSends().length, 0);
+    });
+
+    it("always fires headless too", async () => {
+      assert.equal(await withMode("always", false), 1);
+    });
+
+    it("off never fires", async () => {
+      assert.equal(await withMode("off", true), 0);
+      assert.equal(await withMode(false, true), 0);
+    });
+  });
+
+  describe("cold-cache warning", () => {
+    it("warns once when cacheWarming is not idle, and still sends", async () => {
+      const h = idleHarness({ settings: { cacheWarming: "streaming" } });
+      await h.run();
+      await h.run();
+      const warnings = h.ctx.notifyCalls.filter(
+        ([, type]) => type === "warning",
+      );
+      assert.deepEqual(warnings, [
+        [
+          'navigate_tree: the idle rewind fires after maxBackgroundWait (30m), but pi\'s cacheWarming is "streaming", not "idle": the prompt cache expires a few minutes after the last reply, so the rewind may miss it.',
+          "warning",
+        ],
+      ]);
+      await h.advance(60 * MINUTE);
+      assert.equal(h.idleSends().length, 1);
+    });
+
+    it("warns when maxBackgroundWait is past pi's idle warming window", async () => {
+      const h = idleHarness({ maxBackgroundWait: 45 });
+      await h.run();
+      assert.deepEqual(h.ctx.notifyCalls, [
+        [
+          "navigate_tree: the idle rewind fires after maxBackgroundWait (45m), but pi keeps the prompt cache warm for only 30m after the last request, so the rewind may miss it.",
+          "warning",
+        ],
+      ]);
+    });
+
+    it("follows pi's own default when the settings never set cacheWarming (#179)", async () => {
+      // The fault: an absent key was read as "streaming", so every session
+      // without the key carried a warning that pi's default disproves ("idle"
+      // from pi 1.5.1; pc's pi is 1.11.0). The expectation is pi's own getter,
+      // never this extension's code, so a wrong default cannot hide here; and
+      // it is pi's *default for the pi that runs*, so the case stays true on a
+      // pi whose default is still "streaming" (before 1.5.1, where it is).
+      const piDefault = SettingsManager.inMemory({}).getCacheWarmingMode();
+      for (const settings of [{}, { cacheWarming: "sometimes" }]) {
+        const h = idleHarness({ settings });
+        await h.run();
+        assert.deepEqual(
+          h.ctx.notifyCalls,
+          piDefault === "idle"
+            ? []
+            : [[buildIdleRewindWarning(30, piDefault), "warning"]],
+          `pi's own default is "${piDefault}"`,
+        );
+      }
+    });
+
+    it('warns when cacheWarming is "off": pi keeps no cache to miss', async () => {
+      const h = idleHarness({ settings: { cacheWarming: "off" } });
+      await h.run();
+      assert.deepEqual(h.ctx.notifyCalls, [
+        [
+          'navigate_tree: the idle rewind fires after maxBackgroundWait (30m), but pi\'s cacheWarming is "off", not "idle": the prompt cache expires a few minutes after the last reply, so the rewind may miss it.',
+          "warning",
+        ],
+      ]);
+    });
+
+    it("is silent at 30m with idle warming, without a UI, or with no pi settings at all", async () => {
+      const ok = idleHarness();
+      await ok.run();
+      assert.deepEqual(ok.ctx.notifyCalls, []);
+      // No pi settings at all: nothing knows the mode, so nothing is said
+      // (#179 reads them from the session's own manager).
+      const old = idleHarness({ settings: null });
+      await old.run();
+      assert.deepEqual(old.ctx.notifyCalls, []);
+    });
+  });
+
+  describe("cache-miss note", () => {
+    it("is appended before the message with the gate's missAvoided, when notices are on (#157)", async () => {
+      const h = idleHarness({
+        settings: { cacheWarming: "idle", notices: { cacheMisses: true } },
+      });
+      await h.run();
+      // pi's own estimate no longer feeds the note.
+      await h.fire("cache_warming_decision", { missCost: 0.5, warmCost: 0.04 });
+      await h.advance(60 * MINUTE);
+      // 5 $/M × (200k − 7.2k) = $0.964.
+      assert.deepEqual(h.pi.appendEntryCalls, [
+        [
+          IDLE_REWIND_NOTE_TYPE,
+          {
+            text: "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply (~$0.96)",
+          },
+        ],
+      ]);
+      const [message] = h.idleSends()[0] as [
+        { details: { economics: { missAvoided: number } } },
+      ];
+      assert.ok(Math.abs(message.details.economics.missAvoided - 0.964) < 1e-9);
+      assert.equal(h.idleSends().length, 1);
+      const noteIndex = h.sm
+        .getEntries()
+        .findIndex(
+          (e) => e.type === "custom" && e.customType === IDLE_REWIND_NOTE_TYPE,
+        );
+      assert.ok(noteIndex >= 0);
+    });
+
+    it("reads the legacy showCacheMissNotices setting", async () => {
+      const h = idleHarness({
+        settings: { cacheWarming: "idle", showCacheMissNotices: true },
+      });
+      await h.run();
+      await h.advance(60 * MINUTE);
+      assert.equal(h.pi.appendEntryCalls.length, 1);
+      assert.equal(h.idleSends().length, 1);
+    });
+
+    it("is not written with notices off", async () => {
+      const off = idleHarness();
+      await off.run();
+      await off.advance(60 * MINUTE);
+      assert.equal(off.idleSends().length, 1);
+      assert.deepEqual(off.pi.appendEntryCalls, []);
+    });
+
+    it("renders as one dim row, like pi's info status (#163)", () => {
+      const h = idleHarness();
+      const renderer = h.pi.entryRenderers.get(IDLE_REWIND_NOTE_TYPE) as
+        | ((
+            entry: unknown,
+            options: unknown,
+            theme: unknown,
+          ) =>
+            | {
+                render(width: number): string[];
+              }
+            | undefined)
+        | undefined;
+      assert.ok(renderer);
+      const theme = {
+        fg: (color: string, text: string) => `<${color}>${text}`,
+      };
+      const lines = renderer(
+        { data: { text: "navigate_tree: note" } },
+        {},
+        theme,
+      )?.render(80);
+      assert.deepEqual(lines, [" <dim>navigate_tree: note"]);
+      assert.equal(renderer({ data: {} }, {}, theme), undefined);
+    });
+  });
+
+  it("a rewind the idle message started ends its done message with the idle line", async () => {
+    const h = idleHarness();
+    await h.run();
+    await h.advance(60 * MINUTE);
+    assert.equal(h.idleSends().length, 1);
+    await requestRewind(h);
+    await summaryTurn(h);
+    const messages = rewindMessages(h.pi);
+    const done = messages[messages.length - 1].message.content;
+    assert.ok(done.endsWith(`\n\n${IDLE_REWIND_DONE_TEXT}`), done);
+    assert.ok(!done.includes("Your next action is"), done);
+  });
+
+  it("a rewind after the user wrote again keeps the usual done message", async () => {
+    const h = idleHarness();
+    await h.run();
+    await h.advance(60 * MINUTE);
+    await h.fire("input", { source: "interactive", text: "back" });
+    await requestRewind(h);
+    await summaryTurn(h);
+    const messages = rewindMessages(h.pi);
+    const done = messages[messages.length - 1].message.content;
+    assert.ok(!done.includes(IDLE_REWIND_DONE_TEXT), done);
+  });
+
+  it("session_shutdown clears the timer", async () => {
+    const h = idleHarness();
+    await h.run();
+    assert.equal(h.liveTimers().length, 1);
+    await h.fire("session_shutdown");
+    assert.equal(h.liveTimers().length, 0);
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Post-rewind cache miss (#158)
+// -----------------------------------------------------------------------------
+
+describe("post-rewind cache miss (#158)", () => {
+  /** The turn after a real rewind (session 01a25e38, Opus 5.5). */
+  const MISSED_USAGE = {
+    input: 4,
+    output: 965,
+    cacheRead: 2669,
+    cacheWrite: 26_256,
+    totalTokens: 29_894,
+    cost: {
+      input: 0.000016,
+      output: 0.0193,
+      cacheRead: 0.0005338,
+      cacheWrite: 0.13128,
+      total: 0.1511298,
+    },
+  };
+
+  const withSettings = (pi: FakePi, settings: Record<string, unknown>) => {
+    (pi.pi as unknown as { getSettings: () => unknown }).getSettings = () =>
+      settings;
+  };
+
+  async function fireMessageEnd(
+    pi: FakePi,
+    ctx: FakeCtx,
+    usage: Record<string, unknown>,
+  ): Promise<void> {
+    const handlers = pi.onCalls.get("message_end") ?? [];
+    assert.ok(handlers.length > 0, "factory must register message_end");
+    const message = {
+      ...assistantMessage([{ type: "text", text: "continuing" }], "stop"),
+      usage,
+    };
+    for (const h of handlers) {
+      await h({ type: "message_end", message } as never, ctx as never);
+    }
+  }
+
+  const notes = (pi: FakePi) =>
+    pi.appendEntryCalls
+      .filter(([type]) => type === REWIND_CACHE_NOTE_TYPE)
+      .map(([, data]) => data as Record<string, unknown>);
+
+  it("records and shows the miss of the first turn after the rewind, once", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, MISSED_USAGE);
+    const [note, ...rest] = notes(f.pi);
+    assert.deepEqual(rest, []);
+    assert.ok(note);
+    const newTokens = note.newTokens as number;
+    // The summary and the done message: more than nothing, far less than
+    // the kept context.
+    assert.ok(newTokens > 50 && newTokens < 3_000, String(newTokens));
+    assert.equal(note.promptTokens, 28_929);
+    assert.equal(note.missedTokens, 28_929 - newTokens - 2669);
+    assert.equal(note.display, true);
+    assert.equal(
+      note.text,
+      buildRewindCacheMissText(note as unknown as RewindCacheMiss),
+    );
+    assert.match(
+      note.text as string,
+      /^navigate_tree: cache miss on the turn after the rewind: 2\dk kept tokens re-billed \(~\$0\.1\d\)$/,
+    );
+    assert.ok(
+      f.sm
+        .getBranch()
+        .some(
+          (e) => e.type === "custom" && e.customType === REWIND_CACHE_NOTE_TYPE,
+        ),
+    );
+    await fireMessageEnd(f.pi, f.ctx, MISSED_USAGE);
+    assert.equal(notes(f.pi).length, 1);
+  });
+
+  it("records without showing when notices are off or there is no UI", async () => {
+    const off = await rewindFixture({ commit: true });
+    await fireMessageEnd(off.pi, off.ctx, MISSED_USAGE);
+    assert.equal(notes(off.pi)[0]?.display, false);
+
+    const headless = await rewindFixture({ commit: true });
+    withSettings(headless.pi, { showCacheMissNotices: true });
+    headless.ctx.hasUI = false;
+    await fireMessageEnd(headless.pi, headless.ctx, MISSED_USAGE);
+    assert.equal(notes(headless.pi)[0]?.display, false);
+  });
+
+  it("is hidden under pi's thresholds", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, {
+      input: 0,
+      cacheRead: 2_000,
+      cacheWrite: 8_000,
+      cost: { input: 0, cacheRead: 0.0001, cacheWrite: 0.01 },
+    });
+    const [note] = notes(f.pi);
+    assert.ok(note);
+    assert.equal(note.display, false);
+  });
+
+  it("a hit records nothing", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, {
+      input: 2,
+      cacheRead: 26_000,
+      cacheWrite: 900,
+      cost: { input: 0.000008, cacheRead: 0.0052, cacheWrite: 0.0045 },
+    });
+    assert.deepEqual(notes(f.pi), []);
+  });
+
+  it("only the first assistant message after the rewind is checked", async () => {
+    const f = await rewindFixture({ commit: true });
+    withSettings(f.pi, { notices: { cacheMisses: true } });
+    await fireMessageEnd(f.pi, f.ctx, {
+      input: 2,
+      cacheRead: 27_000,
+      cacheWrite: 900,
+    });
+    await fireMessageEnd(f.pi, f.ctx, MISSED_USAGE);
+    assert.deepEqual(notes(f.pi), []);
+  });
+
+  it("nothing without a landed rewind, or once a reply already sits on the branch", async () => {
+    const plain = setup();
+    withSettings(plain.pi, { notices: { cacheMisses: true } });
+    appendTurn(plain.sm, "u1", "a1", 30_000);
+    await fireMessageEnd(plain.pi, plain.ctx, MISSED_USAGE);
+    assert.deepEqual(notes(plain.pi), []);
+
+    const replied = await rewindFixture({ commit: true });
+    withSettings(replied.pi, { notices: { cacheMisses: true } });
+    replied.sm.appendMessage(
+      assistantMessage([{ type: "text", text: "already" }], "stop") as never,
+    );
+    await fireMessageEnd(replied.pi, replied.ctx, MISSED_USAGE);
+    assert.deepEqual(notes(replied.pi), []);
+  });
+
+  it("renders a displayed note as one warning-coloured row", async () => {
+    const f = setup();
+    const renderer = f.pi.entryRenderers.get(REWIND_CACHE_NOTE_TYPE) as
+      | ((
+          entry: unknown,
+          options: unknown,
+          theme: unknown,
+        ) => { render(width: number): string[] } | undefined)
+      | undefined;
+    assert.ok(renderer);
+    const theme = { fg: (color: string, text: string) => `<${color}>${text}` };
+    assert.deepEqual(
+      renderer(
+        { data: { text: "navigate_tree: note", display: true } },
+        {},
+        theme,
+      )?.render(80),
+      [" <warning>navigate_tree: note"],
+    );
+    assert.equal(
+      renderer(
+        { data: { text: "navigate_tree: note", display: false } },
+        {},
+        theme,
+      ),
+      undefined,
+    );
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Anchor cache marker (#159)
+// -----------------------------------------------------------------------------
+
+describe("anchor cache marker in the summary request (#159)", () => {
+  const CC = { type: "ephemeral" };
+
+  /** An Anthropic Messages payload with a Claude subscription's 4 markers. */
+  const payload = (anchorText: string) => ({
+    model: "claude-opus-5-5",
+    max_tokens: 1000,
+    tools: [{ name: "codemode", input_schema: {}, cache_control: { ...CC } }],
+    system: [
+      {
+        type: "text",
+        text: "You are Claude Code, Anthropic's official CLI for Claude.",
+        cache_control: { ...CC },
+      },
+      { type: "text", text: "system prompt", cache_control: { ...CC } },
+    ],
+    messages: [
+      { role: "user", content: "u1" },
+      { role: "assistant", content: [{ type: "text", text: anchorText }] },
+      { role: "user", content: "u2" },
+      { role: "assistant", content: [{ type: "text", text: "a2" }] },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "summary instruction",
+            cache_control: { ...CC },
+          },
+        ],
+      },
+    ],
+  });
+
+  async function fireRequest(
+    pi: FakePi,
+    ctx: FakeCtx,
+    p: unknown,
+  ): Promise<unknown> {
+    const handlers = pi.onCalls.get("before_provider_request") ?? [];
+    let out: unknown;
+    for (const h of handlers) {
+      const r = await h(
+        { type: "before_provider_request", payload: p } as never,
+        ctx as never,
+      );
+      if (r !== undefined) out = r;
+    }
+    return out;
+  }
+
+  it("marks the anchor only in the summary request, moving the identity marker", async () => {
+    const f = setup();
+    setupRewindable(f.sm, f.pi, { capture: true });
+    // A normal request: untouched.
+    assert.equal(await fireRequest(f.pi, f.ctx, payload("a1")), undefined);
+    await requestRewind(f);
+    const out = (await fireRequest(f.pi, f.ctx, payload("a1"))) as
+      | ReturnType<typeof payload>
+      | undefined;
+    assert.ok(out, "the summary request is marked");
+    assert.equal("cache_control" in out.system[0], false);
+    assert.deepEqual(out.messages[1].content, [
+      { type: "text", text: "a1", cache_control: CC },
+    ]);
+    assert.equal((JSON.stringify(out).match(/cache_control/g) ?? []).length, 4);
+
+    // The landed rewind's #158 note says where the marker went.
+    (f.pi.pi as unknown as { getSettings: () => unknown }).getSettings =
+      () => ({});
+    await summaryTurn(f, SUMMARY_TEXT, "stop", { commit: true });
+    for (const h of f.pi.onCalls.get("message_end") ?? []) {
+      await h(
+        {
+          type: "message_end",
+          message: {
+            ...assistantMessage([{ type: "text", text: "continuing" }], "stop"),
+            usage: { input: 4, cacheRead: 2669, cacheWrite: 26_256 },
+          },
+        } as never,
+        f.ctx as never,
+      );
+    }
+    const note = f.pi.appendEntryCalls.find(
+      ([type]) => type === REWIND_CACHE_NOTE_TYPE,
+    )?.[1] as Record<string, unknown> | undefined;
+    assert.equal(note?.anchorMarker, "placed (freed: identity)");
+  });
+
+  it("anchor block not in the payload: the request goes out unchanged", async () => {
+    const f = setup();
+    setupRewindable(f.sm, f.pi, { capture: true });
+    await requestRewind(f);
+    assert.equal(
+      await fireRequest(f.pi, f.ctx, payload("something else")),
+      undefined,
+    );
+  });
+
+  it("a non-Anthropic payload: unchanged", async () => {
+    const f = setup();
+    setupRewindable(f.sm, f.pi, { capture: true });
+    await requestRewind(f);
+    assert.equal(
+      await fireRequest(f.pi, f.ctx, { model: "gpt", input: [] }),
+      undefined,
+    );
+  });
+});
+
+describe("lastPromptTokens (#157)", () => {
+  const reply = (
+    sm: SessionManager,
+    usage: Record<string, number>,
+    stopReason = "endTurn",
+  ) =>
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "a" }],
+      api: "anthropic",
+      provider: "claude",
+      model: "claude-sonnet-4-5",
+      stopReason,
+      timestamp: Date.now(),
+      usage: { ...usageOf(0), ...usage },
+    } as never);
+
+  it("is input + cacheRead + cacheWrite of the latest measured reply", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    reply(sm, { input: 1, cacheRead: 10, cacheWrite: 100 });
+    assert.equal(lastPromptTokens(sm), 111);
+    reply(sm, { input: 2, cacheRead: 20, cacheWrite: 200 });
+    assert.equal(lastPromptTokens(sm), 222);
+  });
+
+  it("skips aborted and errored replies, and replies without the counts", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    reply(sm, { input: 3, cacheRead: 30, cacheWrite: 300 });
+    reply(sm, { input: 9_999 }, "aborted");
+    reply(sm, { input: 9_999 }, "error");
+    reply(sm, { totalTokens: 50_000 });
+    assert.equal(lastPromptTokens(sm), 333);
+  });
+
+  it("is undefined with no measured reply, or across a branch summary", () => {
+    const sm = SessionManager.inMemory("/tmp");
+    assert.equal(lastPromptTokens(sm), undefined);
+    const id = reply(sm, { input: 4, cacheRead: 40, cacheWrite: 400 });
+    sm.branchWithSummary(id, "summary");
+    assert.equal(lastPromptTokens(sm), undefined);
   });
 });

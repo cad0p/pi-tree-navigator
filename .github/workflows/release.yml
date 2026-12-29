@@ -16,13 +16,52 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       has_changes: ${{ steps.release.outputs.has_changes }}
     steps:
+      # The version only: a published release takes no more files, so the
+      # `package` job makes the release with the archive in it.
       - id: release
         uses: cad0p/semver-calver-release/release@v1
         with:
-          skip_release: ${{ github.ref != 'refs/heads/main' }}
+          skip_release: true
+
+  package:
+    needs: release
+    if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the archive for Pi Roam and bb
+        run: bash scripts/pack-pc.sh dist-pc "$VERSION"
+      - name: Tag, draft the release, attach the archive, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          git tag "$tag"
+          git push origin "$tag"
+          # A version with a date is a prerelease.
+          kind=()
+          case "$VERSION" in *-*) kind=(--prerelease) ;; esac
+          gh release create "$tag" --draft --title "$tag" --generate-notes "${kind[@]}"
+          gh release upload "$tag" dist-pc/*.tar.gz dist-pc/*.tar.gz.sha256
+          gh release edit "$tag" --draft=false
 
   publish:
-    needs: release
+    needs: [release, package]
     if: github.ref == 'refs/heads/main' && needs.release.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     permissions:

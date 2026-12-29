@@ -17,16 +17,28 @@
  *     hint, fired when the tokens left in the window drop to the reserve,
  *     or a disable sentinel. Replaces `rewindHintAtPercent` (removed in
  *     0.3.0): a present legacy key only warns and is otherwise ignored.
- *   - `anchorStartAfterTurns` (issue #55): turn bound for the automatic
- *     `anchor:start` write. Non-optional — an absent key still fires.
+ *   - `anchorStartAfterTurns` (issues #55/#116): turn bound for the
+ *     automatic `anchor:start` write. Non-optional — an absent key still
+ *     fires. `0` (the default since #116) anchors the first user prompt,
+ *     before the first assistant reply.
+ *   - `maxAnchors` (issue #141): cap on the `anchor:` labels on the active
+ *     branch. `anchor` and a `rewind` that would exceed it are refused, so
+ *     the stack of branch summaries a rewind keeps stays bounded. Default 10.
  *   - `modelOverrides` (issue #86): per-model `rewindHintReserveTokens`,
- *     keyed by exact `provider/modelId`, mirroring pi's
+ *     keyed by `provider/modelId`, mirroring pi's
  *     `compaction.modelOverrides`. Layers merge per key (project entry over
  *     global entry), then a matching entry beats the base value — so a
  *     global model entry beats a project-wide base, as in pi. Entry values
  *     follow the base field's rules; an invalid entry disables the hint for
  *     that model. A non-object `modelOverrides` or entry warns and is
  *     ignored; an entry without `rewindHintReserveTokens` is ignored.
+ *     Aliased providers (#151) resolve the base provider's key when the
+ *     exact key has no entry (see `resolveRewindHintReserve`).
+ *   - `idleRewindAfterBackgroundWait` (issue #153): after `maxBackgroundWait`
+ *     idle with no background work pending, ask the agent to rewind while the
+ *     prompt cache is still warm. `"ui"` (default; `true` is an alias) fires
+ *     only in sessions with a UI, `"always"` also in RPC / SDK sessions,
+ *     `false` / `null` / `"off"` / `"disabled"` never.
  *
  * Failure semantics (issues #44/#55; authoritative):
  *   - File-level problems (non-ENOENT read failure, invalid JSON, non-object
@@ -41,6 +53,13 @@
  *     the default: a touched-but-invalid value must not disable a
  *     non-optional feature, and any unintended turn index only places a
  *     benign label.
+ *   - MAX-ANCHORS field-level problems (`maxAnchors` present but unusable)
+ *     fall through like the start anchor: the cap is non-optional, and a
+ *     fallback value only changes when the model is told to rewind earlier.
+ *   - IDLE-REWIND field-level problems (`idleRewindAfterBackgroundWait`
+ *     present but unusable) turn it off for the session with no cross-layer
+ *     fallback, like the hint: the feature starts a turn on its own, so a
+ *     value the user touched but got wrong must not start one.
  *   - `modelOverrides` problems (#86) are scoped to the entry: an invalid
  *     entry value disables the hint for that model only (no fallback to the
  *     base, same reasoning as the base field); shape problems warn and drop
@@ -59,14 +78,35 @@ import { join } from "node:path";
 export const TREE_NAVIGATOR_CONFIG_FILENAME = "tree-navigator.json";
 export const REWIND_HINT_MIN_RESERVE = 1_000;
 export const REWIND_HINT_MAX_RESERVE = 1_000_000;
-export const START_ANCHOR_MIN_TURNS = 1;
+export const START_ANCHOR_MIN_TURNS = 0;
 export const START_ANCHOR_MAX_TURNS = 50;
 /**
  * Effective turn bound when `anchorStartAfterTurns` is absent everywhere
  * (or invalid in every layer that touched it). Unlike the hint, the start
  * anchor is non-optional: a missing config file still fires at this default.
+ * `0` (#116): the label lands on the first user prompt, so the guaranteed
+ * fallback rewind target costs only the base load (system prompt + first
+ * message) — the turns after it are what small-window sessions need room for.
  */
-export const START_ANCHOR_DEFAULT_TURNS = 2;
+export const START_ANCHOR_DEFAULT_TURNS = 0;
+/**
+ * `maxAnchors` bounds (#141). The floor is 2: the automatic `start` takes
+ * one slot, and a rewind to it needs a second for its `newLabel`.
+ */
+export const MAX_ANCHORS_MIN = 2;
+export const MAX_ANCHORS_MAX = 1_000;
+/** Effective cap when `maxAnchors` is absent (or invalid) everywhere. */
+export const MAX_ANCHORS_DEFAULT = 10;
+
+/**
+ * `idleRewindAfterBackgroundWait` (#153): when the idle rewind may fire.
+ * `"ui"` only with a UI, `"always"` also in RPC / SDK sessions, `"off"`
+ * never.
+ */
+export type IdleRewindMode = "ui" | "always" | "off";
+
+/** Default idle-rewind mode (#153): sessions with a UI only. */
+export const IDLE_REWIND_DEFAULT_MODE: IdleRewindMode = "ui";
 
 /**
  * Per-field parse outcome for `rewindHintReserveTokens`.
@@ -92,15 +132,35 @@ export type HintField =
  *   - `invalid`:  key present, value unusable — falls through to the other
  *                 layer's valid value, else the default (see merge/resolve).
  */
-export type StartAnchorField =
+export type StartAnchorField = IntField;
+
+/**
+ * Per-field parse outcome for a non-optional integer field
+ * (`anchorStartAfterTurns`, `maxAnchors`): `invalid` falls through to the
+ * other layer's valid value, else the default.
+ */
+export type IntField =
   | { kind: "absent" }
   | { kind: "ok"; value: number }
+  | { kind: "invalid" };
+
+/**
+ * Per-field parse outcome for `idleRewindAfterBackgroundWait` (#153). Merged
+ * like the hint: any present value wins; `invalid` turns the feature off.
+ */
+export type IdleRewindField =
+  | { kind: "absent" }
+  | { kind: "ok"; value: IdleRewindMode }
   | { kind: "invalid" };
 
 /** One config layer's parsed fields (file-level failures are all-absent). */
 export interface ParsedLayer {
   hint: HintField;
   startAnchor: StartAnchorField;
+  /** `maxAnchors` (#141), merged like `startAnchor`. */
+  maxAnchors: IntField;
+  /** `idleRewindAfterBackgroundWait` (#153), merged like `hint`. */
+  idleRewind: IdleRewindField;
   /**
    * Per-model hint fields (#86), keyed by exact `provider/modelId`. Only
    * entries that set `rewindHintReserveTokens` (any non-absent outcome)
@@ -130,10 +190,8 @@ function parseHintReserve(n: number): HintField {
     : { kind: "invalid" };
 }
 
-function parseStartTurns(n: number): StartAnchorField {
-  return Number.isInteger(n) &&
-    n >= START_ANCHOR_MIN_TURNS &&
-    n <= START_ANCHOR_MAX_TURNS
+function parseIntInRange(n: number, min: number, max: number): IntField {
+  return Number.isInteger(n) && n >= min && n <= max
     ? { kind: "ok", value: n }
     : { kind: "invalid" };
 }
@@ -194,21 +252,40 @@ function parseHintField(record: Record<string, unknown>): HintField {
   return { kind: "invalid" };
 }
 
-function parseStartAnchorField(
+function parseIntField(
   record: Record<string, unknown>,
-): StartAnchorField {
-  if (!("anchorStartAfterTurns" in record)) return { kind: "absent" };
-  const value = record.anchorStartAfterTurns;
+  key: string,
+  min: number,
+  max: number,
+): IntField {
+  if (!(key in record)) return { kind: "absent" };
+  const value = record[key];
   if (typeof value === "string") {
     const trimmed = value.trim();
     // Digits only, mirroring the hint's string tolerance. There are no
-    // disable sentinels for this field (non-optional), so null/false fall
+    // disable sentinels for these fields (non-optional), so null/false fall
     // through to `invalid` below.
     return /^\d+$/.test(trimmed)
-      ? parseStartTurns(Number(trimmed))
+      ? parseIntInRange(Number(trimmed), min, max)
       : { kind: "invalid" };
   }
-  if (typeof value === "number") return parseStartTurns(value);
+  if (typeof value === "number") return parseIntInRange(value, min, max);
+  return { kind: "invalid" };
+}
+
+function parseIdleRewindField(
+  record: Record<string, unknown>,
+): IdleRewindField {
+  if (!("idleRewindAfterBackgroundWait" in record)) return { kind: "absent" };
+  const value = record.idleRewindAfterBackgroundWait;
+  if (value === true) return { kind: "ok", value: "ui" };
+  if (value === false || value === null) return { kind: "ok", value: "off" };
+  if (typeof value !== "string") return { kind: "invalid" };
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed === "ui" || trimmed === "always") {
+    return { kind: "ok", value: trimmed };
+  }
+  if (DISABLE_SENTINELS.has(trimmed)) return { kind: "ok", value: "off" };
   return { kind: "invalid" };
 }
 
@@ -227,7 +304,19 @@ export function parseTreeNavigatorConfig(raw: unknown): ParsedRoot {
     kind: "fields",
     layer: {
       hint: parseHintField(record),
-      startAnchor: parseStartAnchorField(record),
+      startAnchor: parseIntField(
+        record,
+        "anchorStartAfterTurns",
+        START_ANCHOR_MIN_TURNS,
+        START_ANCHOR_MAX_TURNS,
+      ),
+      maxAnchors: parseIntField(
+        record,
+        "maxAnchors",
+        MAX_ANCHORS_MIN,
+        MAX_ANCHORS_MAX,
+      ),
+      idleRewind: parseIdleRewindField(record),
       ...parseModelOverrides(record),
     },
   };
@@ -248,14 +337,15 @@ function mergeHintField(
 }
 
 /**
- * Merge the start-anchor field. `absent` falls through; `invalid` falls
- * through only to a VALID other layer (warning + fall through per issue
- * #55) — otherwise it stays invalid and the resolver applies the default.
+ * Merge a non-optional integer field (start anchor, max anchors). `absent`
+ * falls through; `invalid` falls through only to a VALID other layer
+ * (warning + fall through per issue #55) — otherwise it stays invalid and
+ * the resolver applies the default.
  */
-function mergeStartAnchorField(
-  globalField: StartAnchorField,
-  projectField: StartAnchorField,
-): StartAnchorField {
+function mergeIntField(
+  globalField: IntField,
+  projectField: IntField,
+): IntField {
   if (projectField.kind === "ok") return projectField;
   if (projectField.kind === "invalid") {
     return globalField.kind === "ok" ? globalField : projectField;
@@ -274,10 +364,16 @@ export function mergeTreeNavigatorConfig(
 ): ParsedLayer {
   return {
     hint: mergeHintField(globalLayer.hint, projectLayer.hint),
-    startAnchor: mergeStartAnchorField(
+    startAnchor: mergeIntField(
       globalLayer.startAnchor,
       projectLayer.startAnchor,
     ),
+    maxAnchors: mergeIntField(globalLayer.maxAnchors, projectLayer.maxAnchors),
+    // Like the hint: a present project value wins, `invalid` included.
+    idleRewind:
+      projectLayer.idleRewind.kind === "absent"
+        ? globalLayer.idleRewind
+        : projectLayer.idleRewind,
     // Per key, like the base hint field: a project entry wins.
     modelHints: new Map([
       ...globalLayer.modelHints,
@@ -296,6 +392,13 @@ function hintReserve(field: HintField): number | null {
  * The reserve for `modelKey` (`provider/modelId`, #86): a matching
  * `modelOverrides` entry wins (including `null` from a sentinel or an
  * invalid entry), else the base `rewindHintReserveTokens`.
+ *
+ * Aliased providers (#151): pi-fallback-provider serves an extra account
+ * under an alias provider id — `opencode-go-2` for `opencode-go` — and its
+ * models report the alias as their provider, so `aliasProviders` (its
+ * published alias → base map) lets one entry keyed by the base provider
+ * cover every alias. The exact key always wins: the base key is only tried
+ * when the exact key has no entry and the provider is an alias.
  */
 export function resolveRewindHintReserve(
   config: {
@@ -303,12 +406,37 @@ export function resolveRewindHintReserve(
     rewindHintModelReserveTokens: ReadonlyMap<string, number | null>;
   },
   modelKey: string | undefined,
+  aliasProviders?: ReadonlyMap<string, string>,
 ): number | null {
-  if (modelKey !== undefined) {
-    const byModel = config.rewindHintModelReserveTokens;
-    if (byModel.has(modelKey)) return byModel.get(modelKey) ?? null;
+  const byModel = config.rewindHintModelReserveTokens;
+  if (modelKey === undefined) return config.rewindHintReserveTokens;
+  if (byModel.has(modelKey)) return byModel.get(modelKey) ?? null;
+  const baseKey =
+    aliasProviders === undefined
+      ? undefined
+      : aliasBaseKey(modelKey, aliasProviders);
+  if (baseKey !== undefined && byModel.has(baseKey)) {
+    return byModel.get(baseKey) ?? null;
   }
   return config.rewindHintReserveTokens;
+}
+
+/**
+ * `<base>/<modelId>` for a `provider/modelId` key whose provider is an
+ * alias, or `undefined` when it is not one (or the key has no provider).
+ * Exported for the reserve-order warning, which must know whether an alias
+ * key's reserve came from its own entry or its base provider's (#151).
+ */
+export function aliasBaseKey(
+  modelKey: string,
+  aliasProviders: ReadonlyMap<string, string>,
+): string | undefined {
+  const slash = modelKey.indexOf("/");
+  if (slash <= 0) return undefined;
+  const base = aliasProviders.get(modelKey.slice(0, slash));
+  return base === undefined
+    ? undefined
+    : `${base}/${modelKey.slice(slash + 1)}`;
 }
 
 type LayerName = "global" | "project";
@@ -318,6 +446,8 @@ function absentLayer(): ParsedLayer {
   return {
     hint: { kind: "absent" },
     startAnchor: { kind: "absent" },
+    maxAnchors: { kind: "absent" },
+    idleRewind: { kind: "absent" },
     modelHints: new Map(),
     modelOverridesProblems: noModelOverridesProblems(),
   };
@@ -404,6 +534,16 @@ async function loadLayer(
       `navigate_tree: invalid anchorStartAfterTurns in ${layer} config at ${path} — expected integer ${START_ANCHOR_MIN_TURNS}-${START_ANCHOR_MAX_TURNS}; falling back to the other layer's valid value, else the default ${START_ANCHOR_DEFAULT_TURNS}.`,
     );
   }
+  if (parsed.layer.maxAnchors.kind === "invalid") {
+    warnings.push(
+      `navigate_tree: invalid maxAnchors in ${layer} config at ${path} — expected integer ${MAX_ANCHORS_MIN}-${MAX_ANCHORS_MAX}; falling back to the other layer's valid value, else the default ${MAX_ANCHORS_DEFAULT}.`,
+    );
+  }
+  if (parsed.layer.idleRewind.kind === "invalid") {
+    warnings.push(
+      `navigate_tree: invalid idleRewindAfterBackgroundWait in ${layer} config at ${path} — expected "ui" (or true), "always", or "off" (or false); idle rewind disabled for this session.`,
+    );
+  }
   return { layer: parsed.layer, warnings };
 }
 
@@ -426,6 +566,8 @@ export async function loadTreeNavigatorConfig(opts: {
     rewindHintReserveTokens: number | null;
     rewindHintModelReserveTokens: Map<string, number | null>;
     anchorStartAfterTurns: number;
+    maxAnchors: number;
+    idleRewindAfterBackgroundWait: IdleRewindMode;
   };
   warnings: string[];
 }> {
@@ -465,6 +607,16 @@ export async function loadTreeNavigatorConfig(opts: {
         effective.startAnchor.kind === "ok"
           ? effective.startAnchor.value
           : START_ANCHOR_DEFAULT_TURNS,
+      maxAnchors:
+        effective.maxAnchors.kind === "ok"
+          ? effective.maxAnchors.value
+          : MAX_ANCHORS_DEFAULT,
+      idleRewindAfterBackgroundWait:
+        effective.idleRewind.kind === "ok"
+          ? effective.idleRewind.value
+          : effective.idleRewind.kind === "invalid"
+            ? "off"
+            : IDLE_REWIND_DEFAULT_MODE,
     },
     warnings,
   };
