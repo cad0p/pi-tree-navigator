@@ -77,6 +77,8 @@ import {
 /** pi's functions a chat needs besides the core's own. */
 export interface ChatKit extends MirrorKit {
   orderToolResults(messages: Message[]): Message[];
+  /** All system messages as one, with what holds after the last of them. */
+  currentSystemMessage(messages: Message[]): Message | undefined;
   contextUsage(sm: SessionManager, model: Model<Api>): ContextUsage | undefined;
   /** pi's session file of a branch. */
   serializeBranch(
@@ -233,6 +235,38 @@ function drawCalls(
       ? []
       : `${JSON.stringify(part.id)}:${JSON.stringify(drawn)}`;
   });
+}
+
+/**
+ * A jump back leaves out changes of the system prompt, so the app appends them
+ * again. Anthropic gets a change only before the next reply, wherever it stands
+ * since the last one: after a jump that is after the words the agent must act
+ * on. So a change between the replies around a jump goes into the leading
+ * message, with every change before it. That costs the prompt cache once for
+ * each such jump; until the next one, later changes stay in place and every
+ * request starts with the same messages.
+ */
+function systemFirst(
+  messages: Message[],
+  jumps: ReadonlySet<Message>,
+  kit: Pick<ChatKit, "currentSystemMessage">,
+): Message[] {
+  let end = 0;
+  let jumped = false;
+  let changed = false;
+  for (let at = 1; at <= messages.length; at++) {
+    const message = messages[at];
+    if (!message || message.role === "assistant") {
+      if (jumped && changed) end = at;
+      jumped = false;
+      changed = false;
+    } else if (message.role === "system") changed = true;
+    else if (jumps.has(message)) jumped = true;
+  }
+  const head = end > 0 && kit.currentSystemMessage(messages.slice(0, end));
+  if (!head) return messages;
+  const rest = messages.filter((m, at) => at >= end || m.role !== "system");
+  return [head, ...rest];
 }
 
 /** How often a move starts over when another entry of ours came first. */
@@ -783,7 +817,10 @@ export class Chat {
     });
   }
 
-  /** The core's context as provider messages, the system messages in place. */
+  /**
+   * The core's context as provider messages, the system messages in place but
+   * for a jump back (`systemFirst`).
+   */
   #request(context: readonly Message[]): Message[] {
     const { entries } = this.#mirror.sm.buildSessionProjection();
     // The core cut the context at its summary request: nothing after it goes
@@ -792,6 +829,7 @@ export class Chat {
       entries.flatMap((e) => e.messages).filter((m) => m.role !== "system")
         .length > context.length;
     const out: Message[] = [];
+    const jumps = new Set<Message>();
     let at = 0;
     for (const { sourceEntry, messages } of entries) {
       if (cut && at >= context.length) break;
@@ -803,7 +841,11 @@ export class Chat {
           continue;
         }
         const next = context[at++];
-        out.push(...(foreign ?? this.#kit.convertToLlm([next] as never[])));
+        const sent = foreign ?? this.#kit.convertToLlm([next] as never[]);
+        if (sourceEntry.type === "branch_summary") {
+          for (const each of sent) jumps.add(each);
+        }
+        out.push(...sent);
       }
     }
     const kept = this.#kit.orderToolResults(
@@ -811,7 +853,7 @@ export class Chat {
     );
     const system = kept.findIndex((m) => m.role === "system");
     if (system > 0) kept.unshift(...kept.splice(system, 1));
-    return kept;
+    return systemFirst(kept, jumps, this.#kit);
   }
 
   /** The body to send instead, or undefined. */
