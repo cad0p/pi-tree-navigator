@@ -258,14 +258,14 @@ describe("a person in the tree", () => {
     assert.deepEqual(await go(chat, "q3"), { kind: "moved", text: "q3" });
     assert.deepEqual(await asks(opened, "new"), [...pairs(1, 2), "new"]);
     assert.deepEqual(await linesOf(root), [
-      'Went back to before "q3" · 16 messages left out',
+      'Went back to before "q3" · 16 messages kept in the tree',
     ]);
 
     assert.deepEqual(await go(chat, "a10"), { kind: "moved" });
     assert.deepEqual(await asks(opened, "more"), [...pairs(1, 10), "more"]);
     assert.equal(
       (await linesOf(root)).at(-1),
-      'Went to another branch, at "a10" · 2 messages left out',
+      'Went to another branch, at "a10" · 2 messages kept in the tree',
     );
 
     // Both branches are there after a restart, and the chat goes on in its own.

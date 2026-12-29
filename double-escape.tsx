@@ -12,6 +12,7 @@ import {
 import type { SideCommandsProps } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useEffect, useRef } from "react";
 import { fieldAround, isEmpty } from "./composer.ts";
+import { askForFork, askForTree } from "./fork-ask.ts";
 import { messages } from "./messages.ts";
 import { navigateTreePlugin } from "./plugin.ts";
 import { TreeRemote } from "./remote.ts";
@@ -19,6 +20,13 @@ import { TreeRemote } from "./remote.ts";
 export const OpenTree: Command = {
   id: navigateTreePlugin.id("open"),
   title: messages.message("title"),
+  icon: HistoryIcon,
+};
+
+/** pi's `/fork`: the list of the conversation's own messages, to go back before one. */
+export const ForkFrom: Command = {
+  id: navigateTreePlugin.id("fork"),
+  title: messages.message("forkTitle"),
   icon: HistoryIcon,
 };
 
@@ -41,9 +49,21 @@ function isFree(event: KeyboardEvent): boolean {
 }
 
 export function TreeCommands({ session, open }: SideCommandsProps<undefined>) {
-  useCommand(OpenTree, () => open());
+  useCommand(OpenTree, () => {
+    askForTree(session);
+    open();
+  });
+  useCommand(ForkFrom, () => {
+    askForFork(session);
+    open();
+  });
   const hold = useHeld(TreeRemote, { session }, ["doubleEscape"]);
-  const on = hold.kind === "ready" && hold.held.data.doubleEscape === "tree";
+  // Until the setting is read, the key does nothing: pi's "none" must never be
+  // read as "tree" for the second before it loads.
+  const action =
+    hold.kind === "ready" ? hold.held.data.doubleEscape : undefined;
+  // pi's "fork" is the same key, opening the list to go back before one.
+  const on = action !== undefined && action !== "none";
   const opener = useRef(open);
   opener.current = open;
   useEffect(() => {
@@ -65,6 +85,8 @@ export function TreeCommands({ session, open }: SideCommandsProps<undefined>) {
       if (now - last < DOUBLE_MS) {
         last = 0;
         event.preventDefault();
+        if (action === "fork") askForFork(session);
+        else askForTree(session);
         opener.current();
       } else last = now;
     };
@@ -74,6 +96,6 @@ export function TreeCommands({ session, open }: SideCommandsProps<undefined>) {
       window.removeEventListener("keydown", before, true);
       window.removeEventListener("keydown", after);
     };
-  }, [on]);
+  }, [on, action, session]);
   return null;
 }

@@ -428,7 +428,7 @@ export function moveLine(
         ? `Went back to ${sent ? "before " : ""}${where}`
         : `Went to another branch, ${sent ? "before" : "at"} ${where}`,
       ...(options.left > 0
-        ? [`${count} ${options.summary ? "summarized" : "left out"}`]
+        ? [`${count} ${options.summary ? "summarized" : "kept in the tree"}`]
         : []),
     ].join(" · "),
     level: "info",

@@ -13,6 +13,8 @@ type Field = Pick<ComposerButtonProps, "insert" | "focus">;
 const fields = new Map<string, Field>();
 /** A text for a field the page doesn't show yet, as on a phone. */
 const waiting = new Map<string, string>();
+/** A text that could not go back in because the field held unsent words. */
+const takers = new Map<symbol, (key: string, text: string) => void>();
 
 const keyOf = (session: SessionId, conversation: ConversationKey) =>
   `${session}/${conversation}`;
@@ -31,7 +33,9 @@ export function FieldPart({ where, insert, focus }: ComposerButtonProps) {
     const text = waiting.get(key);
     if (text !== undefined) {
       waiting.delete(key);
-      put(field, text);
+      // Someone's unsent words win: the page that kept this text is told.
+      if (!put(field, text))
+        for (const tell of takers.values()) tell(key, text);
     }
     return () => {
       if (fields.get(key) === field) fields.delete(key);
@@ -60,7 +64,7 @@ export function isEmpty(field: HTMLElement): boolean {
   );
 }
 
-function put(field: Field, text: string): void {
+function put(field: Field, text: string): boolean {
   const shown = document.querySelectorAll<HTMLElement>("[data-composer-field]");
   let element: HTMLElement | null | undefined = shown[0];
   if (shown.length !== 1) {
@@ -68,19 +72,27 @@ function put(field: Field, text: string): void {
     field.focus();
     element = fieldAround(document.activeElement);
   }
-  if (element && isEmpty(element)) field.insert(text);
+  // Someone's unsent words are never taken away: the caller says so instead.
+  if (!element || !isEmpty(element)) return false;
+  field.insert(text);
+  return true;
 }
 
-/** Put `text` in the chat's field, unless something is written there. */
+/**
+ * Put `text` in the chat's field, unless something is written there. Answers
+ * whether the words are in the box now: false means the field has other text, or
+ * the page doesn't show it yet.
+ */
 export function giveBack(
   session: SessionId,
   conversation: ConversationKey,
   text: string,
-): void {
+): boolean {
   const key = keyOf(session, conversation);
   const field = fields.get(key);
-  if (field) put(field, text);
-  else waiting.set(key, text);
+  if (field) return put(field, text);
+  waiting.set(key, text);
+  return true;
 }
 
 export function focusField(
@@ -88,4 +100,24 @@ export function focusField(
   conversation: ConversationKey,
 ): void {
   fields.get(keyOf(session, conversation))?.focus();
+}
+
+/**
+ * Told when a text the pane handed over could not go back into the box, with the
+ * chat's key and the text: the pane then says so and offers Copy.
+ */
+export function onTaken(tell: (key: string, text: string) => void): () => void {
+  const id = Symbol("taken");
+  takers.set(id, tell);
+  return () => {
+    takers.delete(id);
+  };
+}
+
+/** The key the pane and this field agree on. */
+export function fieldKey(
+  session: SessionId,
+  conversation: ConversationKey,
+): string {
+  return keyOf(session, conversation);
 }
