@@ -38,6 +38,8 @@ import { ReadersRights } from "./rights.ts";
 /** Pi Roam's mention types that name no thing; their plugins export no names. */
 const FILE = "pi.files.file";
 const SKILL = "pi.prompt.skill";
+/** Pi Roam gives its HTML to agents only; people see it drawn. */
+const WIDGET = "pi.html-widgets.widget";
 
 const FileSubject = obj({
   machine: str<MachineId>({ min: 1, max: 200 }),
@@ -133,6 +135,7 @@ export default defineFacet((host) => {
           return Promise.all(
             mentions.map(async ({ type, subject }) => {
               try {
+                if (type === WIDGET) return false;
                 if (type === SKILL) return await everyMachine();
                 if (type === FILE) {
                   return (

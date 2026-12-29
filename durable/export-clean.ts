@@ -113,12 +113,11 @@ function unwrapped(parts: readonly Part[]): readonly Part[] {
 }
 
 /** Stands for a message whose words can't be told from what is around them. */
-const UNTOLD: readonly Part[] = [
-  { type: "text", text: "(a message that can't be exported)" },
-];
+export const UNTOLD = "(a message that can't be shown here)";
+const UNTOLD_PARTS: readonly Part[] = [{ type: "text", text: UNTOLD }];
 
 /** Whether the app put something mentioned beside the words. */
-function isWrapped(content: unknown): boolean {
+export function isWrapped(content: unknown): boolean {
   return (partsOf(content) ?? []).some(({ text }) =>
     text?.startsWith("<mention "),
   );
@@ -140,11 +139,14 @@ export class Cleaner {
   /** The ids of the people in here: pi needs none of them, their names say who it is. */
   readonly #people = new Set<string>();
   readonly #may = new Map<string, Promise<boolean>>();
-  readonly #inputs: { content: unknown; input: StoredInput }[] = [];
+  /** Whether an app stores what it puts around the words here. */
+  #fromApp = false;
 
   constructor(
     mirror: Mirror,
-    entries: readonly SessionEntry[],
+    all: readonly SessionEntry[],
+    /** How many of them are in the download. */
+    end: number,
     reader: ExportReader,
     jsonl: boolean,
   ) {
@@ -152,12 +154,12 @@ export class Cleaner {
     this.#reader = reader;
     this.#jsonl = jsonl;
     let named = mirror.asides.some(({ author }) => reader.other(author));
-    for (const entry of entries) {
+    for (const [i, entry] of all.entries()) {
       const input = mirror.input(entry.id);
-      const content = contentOf(entry);
-      const sent = input && reader.sent(input, partsOf(content) ?? []);
+      const sent = this.#sent(input, contentOf(entry));
       if (!sent) continue;
-      if (sent.byPerson && sent.other) named = true;
+      this.#fromApp = true;
+      if (i < end && sent.byPerson && sent.other) named = true;
       for (const named of [
         sent.author,
         ...sent.mentions.map(({ subject }) => subject),
@@ -165,21 +167,21 @@ export class Cleaner {
         const person = personIn(named);
         if (person) this.#people.add(person);
       }
-      this.#inputs.push({ content, input });
     }
     this.named = named;
   }
 
   async clean(entry: SessionEntry): Promise<Cleaned> {
     if (entry.type === "context_edit") return this.#cleanEdit(entry);
+    if (entry.type === "custom_message") return { entry: this.#noIds(entry) };
     const content = contentOf(entry);
     if (content === undefined) return { entry };
-    const input = this.#inputOf(entry.id, content);
+    const input = this.#mirror.input(entry.id);
     const sent = this.#sent(input, content);
     if (!sent) {
       // Nobody can tell what is around the words in it.
-      if ((!input && this.#inputs.length > 0) || isWrapped(content)) {
-        return { entry: withContent(entry, UNTOLD) };
+      if ((!input && this.#fromApp) || isWrapped(content)) {
+        return { entry: withContent(entry, UNTOLD_PARTS) };
       }
       return input && !this.#jsonl
         ? { entry, note: { author: null } }
@@ -213,18 +215,17 @@ export class Cleaner {
     entry: Extract<SessionEntry, { type: "context_edit" }>,
   ): Promise<Cleaned> {
     const original = contentOf(this.#mirror.sm.getEntry(entry.targetId));
-    const input = this.#inputOf(entry.targetId, original);
+    const input = this.#mirror.input(entry.targetId);
     const sent = this.#sent(input, original);
     if (!entry.replacement) return { entry };
     if (!sent) {
-      return isWrapped(entry.replacement.content)
-        ? {
-            entry: {
-              ...entry,
-              replacement: { content: UNTOLD },
-            } as SessionEntry,
-          }
-        : { entry };
+      const untold =
+        (original !== undefined && !input && this.#fromApp) ||
+        isWrapped(entry.replacement.content);
+      const replacement = { content: UNTOLD_PARTS };
+      return {
+        entry: untold ? ({ ...entry, replacement } as SessionEntry) : entry,
+      };
     }
     const same =
       JSON.stringify(entry.replacement.content) === JSON.stringify(original);
@@ -239,15 +240,6 @@ export class Cleaner {
         ? this.#withoutIds(changed)
         : sent.said;
     return { entry: { ...entry, replacement: { content } } as SessionEntry };
-  }
-
-  /** The stored input behind an entry; one repeated after a rewind has only its content. */
-  #inputOf(id: string, content: unknown): StoredInput | undefined {
-    const own = this.#mirror.input(id);
-    if (own || content === undefined) return own;
-    const text = JSON.stringify(content);
-    return this.#inputs.find((each) => JSON.stringify(each.content) === text)
-      ?.input;
   }
 
   #sent(input: StoredInput | undefined, content: unknown): Sent | undefined {
@@ -278,6 +270,24 @@ export class Cleaner {
       );
       return text === undefined ? part : { ...part, text };
     });
+  }
+
+  /** A note of an extension, which may quote a message with its tags. */
+  #noIds(
+    entry: Extract<SessionEntry, { type: "custom_message" }>,
+  ): SessionEntry {
+    const clean = (text: string) =>
+      text.replace(/(<sender kind="person") person="[^"]*"/g, "$1");
+    const { content } = entry;
+    return {
+      ...entry,
+      content:
+        typeof content === "string"
+          ? clean(content)
+          : content.map((part) =>
+              part.type === "text" ? { ...part, text: clean(part.text) } : part,
+            ),
+    };
   }
 
   /** Each thing is asked once in a piece. */

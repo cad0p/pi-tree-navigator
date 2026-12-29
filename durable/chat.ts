@@ -41,7 +41,9 @@ import {
   asidesByEntry,
   Cleaner,
   type ExportReader,
+  isWrapped,
   type Note,
+  UNTOLD,
 } from "./export-clean.ts";
 import type {
   ChatDoor,
@@ -1011,13 +1013,14 @@ export class Chat {
   // -- a person in the tree --------------------------------------------------
 
   readonly #said: Said = (entry) => {
+    if (!this.#host.said) return undefined;
     const input = this.#mirror.input(entry.id);
+    const { content } =
+      (entry as { message?: { content?: unknown } }).message ?? {};
     return (
-      input &&
-      this.#host.said?.(
-        input,
-        (entry as { message?: { content?: unknown } }).message?.content,
-      )
+      (input && this.#host.said(input, content)) ??
+      // What is mentioned is not everyone's to read.
+      (isWrapped(content) ? UNTOLD : undefined)
     );
   };
 
@@ -1084,7 +1087,13 @@ export class Chat {
     const from = ask.from ?? start;
     const { leaf } = from;
     const entries = all.slice(0, from.end);
-    const cleaner = new Cleaner(this.#mirror, entries, reader, ask.jsonl);
+    const cleaner = new Cleaner(
+      this.#mirror,
+      all,
+      entries.length,
+      reader,
+      ask.jsonl,
+    );
     // The mirror's own header has the time of the replay.
     const timestamp = entries[0]?.timestamp ?? new Date().toISOString();
     const header = { ...sm.getHeader(), timestamp };

@@ -249,9 +249,30 @@ export class Mirror {
     return this.#foreign.get(piId);
   }
 
-  /** The stored form of a pi entry another writer made. */
+  /**
+   * The stored form of a pi entry another writer made. A message repeated
+   * after a rewind has its original's: on its own it is only what the model
+   * reads, and that holds more than the person said.
+   */
   input(piId: string): StoredInput | undefined {
-    return this.#inputs.get(piId);
+    const own = this.#inputs.get(piId);
+    if (own || this.#inputs.size === 0) return own;
+    const content = this.#userContent(piId);
+    if (content === undefined) return undefined;
+    for (const [id, input] of this.#inputs) {
+      if (this.#userContent(id) !== content) continue;
+      this.#inputs.set(piId, input);
+      return input;
+    }
+    return undefined;
+  }
+
+  /** The content of a user message, to compare. */
+  #userContent(piId: string): string | undefined {
+    const entry = this.sm.getEntry(piId);
+    return entry?.type === "message" && entry.message.role === "user"
+      ? JSON.stringify(entry.message.content)
+      : undefined;
   }
 
   /** What people said to each other, oldest first. */

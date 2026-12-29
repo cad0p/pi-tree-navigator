@@ -43,8 +43,6 @@ const STYLE = `
 .roam-from { font-weight: bold; }
 .roam-mention { margin-top: var(--line-height); color: var(--customMessageText); }
 .roam-mention summary { cursor: pointer; color: var(--customMessageLabel); font-weight: bold; overflow-wrap: anywhere; }
-.roam-mention summary.roam-withheld { cursor: default; list-style: none; font-weight: normal; }
-.roam-mention summary.roam-withheld::-webkit-details-marker { display: none; }
 .roam-mention pre { margin-top: var(--line-height); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .roam-mention img { display: block; margin-top: var(--line-height); max-width: 100%; }
 .roam-aside { border: 1px dashed var(--dim); }
