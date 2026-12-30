@@ -399,7 +399,7 @@ export class Chat {
       }),
       said: (entry) => this.#said(entry),
       projectConfig: () => this.#folderTree,
-      setTimer: (fn, ms) => this.#setTimer(fn, ms),
+      setTimer: (fn, ms, mayRewind) => this.#setTimer(fn, ms, mayRewind),
       clearTimer: (handle) => {
         if ((handle as { clear(): void } | undefined)?.clear) {
           (handle as { clear(): void }).clear();
@@ -552,19 +552,26 @@ export class Chat {
     });
   }
 
-  /** A timer that knows, when it fires, whether the chat is at work. */
-  #setTimer(fn: () => void, ms: number): { clear(): void } {
+  /**
+   * A timer that knows, when it fires, whether the chat is at work. One that no rewind can come of isn't stored: the app
+   * would start a chat nobody has open for nothing.
+   */
+  #setTimer(
+    fn: () => void,
+    ms: number,
+    mayRewind = true,
+  ): { clear(): void } {
     let live = true;
     this.#timers++;
     const first = !this.#confirming;
-    if (first) this.#idleDue = Date.now() + ms;
+    if (first && mayRewind) this.#idleDue = Date.now() + ms;
     const done = () => {
       if (live) this.#timers--;
       if (live && first) this.#idleDue = undefined;
       live = false;
     };
     if (first && this.#resumed) ms = 0;
-    else if (first) void this.#store(Date.now() + ms);
+    else if (first && mayRewind) void this.#store(Date.now() + ms);
     const ring = async () => {
       if (this.#retired) return done();
       try {
