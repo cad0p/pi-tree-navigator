@@ -928,16 +928,15 @@ export class Chat {
       // What the core has added is read from the chat, like all the rest. The
       // core and the request see the same entries: one that came in between is
       // shown to the core first.
-      let context: Result;
       do {
-        context = await this.#emit("context", { messages: [] });
+        await this.#emit("turn_start", {});
         await this.#save(door);
       } while (await this.#sync(door));
       // Another hook has put something else in the chat's place: that goes out.
       const request =
         this.#mirror.touched && given
           ? this.#request(
-              (context?.messages ?? []) as Message[],
+              await this.#coreView(),
               await door.read(this.#mirror.last),
               given,
             )
@@ -948,6 +947,15 @@ export class Chat {
       await this.#save(door);
       return request;
     });
+  }
+
+  /** The conversation as the core wants it sent, of what the mirror holds. */
+  async #coreView(): Promise<Message[]> {
+    const { messages } = this.#mirror.sm.buildSessionProjection();
+    const answer = await this.#emit("context_with_system", { messages });
+    return ((answer?.messages ?? messages) as Message[]).filter(
+      (message) => message.role !== "system",
+    );
   }
 
   /**

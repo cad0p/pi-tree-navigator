@@ -2,7 +2,7 @@
  * navigate-tree — agent-callable session tree navigation.
  *
  * See README “Implementation notes” for the user-facing narrative
- * (in-band summary turn, same-loop context refresh, reflection
+ * (in-band summary turn, edits to the request, reflection
  * bootstrap). This file-level JSDoc carries only source-internal facts
  * the README doesn't.
  *
@@ -39,9 +39,8 @@
  *     `navigate_tree`.
  *
  * Verified against pi 1.3.0 via `scripts/pi-upstream-probe.mjs`.
- * In-loop context refresh runs through the public `context` extension
- * event (see `buildContextMessages`), not `agent.prepareNextTurn*`
- * reflection. The rewind summary is written in-band by the live model
+ * pi builds every request from the session; request-view.ts edits it in
+ * the public `context_with_system` event, with no reflection. The rewind summary is written in-band by the live model
  * (#80): no out-of-loop summarization request exists.
  */
 

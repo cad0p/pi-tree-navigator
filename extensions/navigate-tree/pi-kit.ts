@@ -60,7 +60,6 @@ export interface PiKit {
   isContextOverflow: typeof PiAi.isContextOverflow;
   isRecoverableLength: typeof PiAi.isRecoverableLength;
   prepareBranchEntries: typeof Pi.prepareBranchEntries;
-  sessionEntryToContextMessages: typeof Pi.sessionEntryToContextMessages;
   sessionHost: SessionHost;
   Type: typeof Typebox.Type;
 }
@@ -81,7 +80,6 @@ export let isCacheWarmingReplayable: PiKit["isCacheWarmingReplayable"];
 export let isContextOverflow: PiKit["isContextOverflow"];
 export let isRecoverableLength: PiKit["isRecoverableLength"];
 export let prepareBranchEntries: PiKit["prepareBranchEntries"];
-export let sessionEntryToContextMessages: PiKit["sessionEntryToContextMessages"];
 export let sessionHost: PiKit["sessionHost"];
 export let Type: PiKit["Type"];
 
@@ -104,7 +102,6 @@ export function bindPi(kit: PiKit): void {
     isContextOverflow,
     isRecoverableLength,
     prepareBranchEntries,
-    sessionEntryToContextMessages,
     sessionHost,
     Type,
   } = kit);

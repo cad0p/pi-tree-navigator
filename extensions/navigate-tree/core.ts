@@ -74,10 +74,10 @@ import {
   isContextOverflow,
   isRecoverableLength,
   prepareBranchEntries,
-  sessionEntryToContextMessages,
   sessionHost,
   Type,
 } from "./pi-kit.ts";
+import { planRequest, requestView } from "./request-view.ts";
 import {
   buildRewindCacheMissText,
   computeRewindCacheMiss,
@@ -232,269 +232,6 @@ const REFLECTION_BOOTSTRAP_WARNING_LIST =
 const REFLECTION_BOOTSTRAP_WARNING_REWIND =
   "⚠ reflection bootstrap missing — the rewind landed on disk but the next assistant turn may still see the pre-rewind context. Run `/reload` (or restart pi) to recover.";
 
-/**
- * Project the session tree's active branch into the messages the next LLM
- * call should see — the public-API replacement for the deleted
- * `prepareNextTurn` double-wrap (which rebuilt `messages` from
- * `sessionManager.buildSessionContext()` between every turn).
- *
- * Registered as a `context` extension handler: pi fires the `context` event
- * inside `streamAssistantResponse` before EVERY LLM call (wired through
- * `Agent.transformContext` → `runner.emitContext`), so this projection is
- * applied at the wire boundary itself rather than at a turn-boundary
- * snapshot. The loop's own `currentContext.messages` is never mutated — the
- * handler only replaces the clone that `convertToLlm` consumes.
- *
- * Prefers the canonical `buildSessionProjection().messages` (>= 0.87.0): that
- * is exactly what pi itself treats as the model context, applying
- * `context_edit` omissions/replacements written by pi's own overflow recovery
- * and by extensions such as the fallback provider. Returning the raw
- * `buildContextEntries()` view would reintroduce edited-away messages into the
- * request (and desync the summary payload's `{first}` numbering from what the
- * model actually sees). The entry walk remains only as a defensive fallback
- * for structural test doubles.
- *
- * The result is CONVERSATION-ONLY: the `context` event contract is "transform
- * conversation messages without prompt and tool system messages; Pi restores
- * that state afterward" (pi docs, `context` section), and `runner.emitContext`
- * hands handlers `currentMessages.filter(role !== "system")` and re-attaches
- * the current head via `restoreSystemMessages`. Returning the projection's
- * system entries would make that re-attach prepend the head to a list still
- * carrying the persisted system entry — a duplicated head on runs where
- * `forceSystemPrompt` is unset.
- *
- * We always replace (no leaf-gating): every `appendMessage` advances the
- * session leaf, so a "leaf changed since last turn" heuristic would fire on
- * essentially every call anyway — and always-replace is byte-for-byte the
- * behavior of the old wrapper (per-turn rebuild from the tree).
- *
- * The parameter is typed structurally because `ReadonlySessionManager` is
- * NOT re-exported from the package barrel (only `SessionManager` and
- * `sessionEntryToContextMessages` are public); `ctx.sessionManager` at the
- * event site is `ReadonlySessionManager`.
- */
-export function buildContextMessages(
-  sm: {
-    buildContextEntries(): SessionEntry[];
-    buildSessionProjection?(): {
-      entries?: Array<{ sourceEntry: SessionEntry; messages: AgentMessage[] }>;
-      messages: AgentMessage[];
-    };
-    getBranch?(): SessionEntry[];
-  },
-  pendingInstructionEntryId?: string | null,
-  usageOverride?: { tokens: number; entryId?: string },
-): ReturnType<typeof sessionEntryToContextMessages> {
-  // `usageOverride.tokens` is a whole-context PREFIX, not a total (#107):
-  // pi's `estimateContextTokens` adds its own char estimate for every
-  // message after the assistant that carries the usage, so handing it a
-  // total would count the tail twice and clamp `max_tokens` towards 0.
-  let entries:
-    | Array<{ sourceEntry: SessionEntry | null; messages: AgentMessage[] }>
-    | undefined;
-  try {
-    if (typeof sm.buildSessionProjection === "function") {
-      const projection = sm.buildSessionProjection();
-      entries = Array.isArray(projection.entries)
-        ? projection.entries
-        : [{ sourceEntry: null, messages: projection.messages }];
-    }
-  } catch {
-    // Fall through to the raw entry projection — pi rewrites the context
-    // handlers' output at the wire boundary anyway.
-  }
-  entries ??= sm.buildContextEntries().map((entry) => ({
-    sourceEntry: entry,
-    messages: sessionEntryToContextMessages(entry),
-  }));
-  // Frozen view (#90, O2): while a rewind waits for its summary, the
-  // request ends at its instruction, so every attempt re-sends the same
-  // messages — late input and hidden attempts never reach it. Keyed by the
-  // instruction's entry id: tool-call ids can be "" or reused.
-  if (pendingInstructionEntryId) {
-    const at = entries.findIndex(
-      (e) => e.sourceEntry?.id === pendingInstructionEntryId,
-    );
-    if (at >= 0) entries = entries.slice(0, at + 1);
-  }
-  // A failed / aborted rewind reads as a failed tool call (#90, O5): its
-  // tool result's content is already replaced by a persisted `context_edit`,
-  // but `isError` is not editable — set it on a clone, per request (never
-  // mutate the session's own message objects). Keyed by the tool-result
-  // entry id the outcome recorded.
-  const outcomes = collectRewindOutcomes(sm);
-  // Stale usage (#101): an assistant's `usage` measures the whole context it
-  // was sent with. One produced after a `context_edit`'s target existed but
-  // before that edit applied was sent with the edited-away content counted, so
-  // pi's output clamp (window - estimate - 4096, floored at 1) would size
-  // max_tokens from an overstated count. Zero those (see staleUsageFlags); pi-ai
-  // then falls back to an older exact usage or chars/3.5. Assistants before the
-  // target, and after the edit, keep their exact usage.
-  const stale = staleUsageFlags(entries);
-  // #107: pi's clamp reads the newest non-zero assistant usage, and stale ones
-  // are zeroed below — so the post-withhold PREFIX must land on the assistant
-  // whose usage is the plan's baseline: the planner's entry by id, NOT the
-  // newest stale one, which another extension's later `context_edit` can push
-  // the target onto (shrinking a usage that was exact). The prefix alone:
-  // pi's `estimateContextTokens` re-adds every message after this assistant
-  // (chars/3.5), so the plan's total would count the tail twice.
-  const tokens = usageOverride?.tokens;
-  const overrideAt =
-    tokens === undefined
-      ? -1
-      : overrideTargetIndex(entries, usageOverride?.entryId);
-  let at = 0;
-  const messages = entries.flatMap((e, i) => {
-    const text = e.sourceEntry ? outcomes.get(e.sourceEntry.id) : undefined;
-    const withOutcome =
-      text === undefined
-        ? e.messages
-        : e.messages.map((message) =>
-            message.role === "toolResult"
-              ? {
-                  ...message,
-                  content: [{ type: "text" as const, text }],
-                  isError: true,
-                }
-              : message,
-          );
-    const start = at;
-    const projected = stale[i] ? withOutcome.map(dropStaleUsage) : withOutcome;
-    at += projected.length;
-    if (tokens === undefined || overrideAt < 0) return projected;
-    return projected.map((message, j) =>
-      start + j === overrideAt ? withContextTokens(message, tokens) : message,
-    );
-  });
-  return messages.filter((message) => message.role !== "system");
-}
-
-/**
- * Per entry, whether its assistant usage is stale (#101). An entry at `i` is
- * stale iff some `context_edit` at `e` targets an entry at `t` with
- * `t < i < e`: it was produced after the target existed but before the edit
- * applied. Indices are branch order over the projection, which keeps the
- * `context_edit` entries themselves (with no messages). Targets outside it are
- * ignored.
- */
-function staleUsageFlags(
-  entries: Array<{ sourceEntry: SessionEntry | null }>,
-): boolean[] {
-  const position = new Map<string, number>();
-  for (const [i, e] of entries.entries()) {
-    if (e.sourceEntry && !position.has(e.sourceEntry.id)) {
-      position.set(e.sourceEntry.id, i);
-    }
-  }
-  const stale = entries.map(() => false);
-  for (const [edit, e] of entries.entries()) {
-    const source = e.sourceEntry;
-    if (source?.type !== "context_edit" || !source.targetId) continue;
-    const target = position.get(source.targetId);
-    if (target === undefined) continue;
-    for (let i = target + 1; i < edit; i++) stale[i] = true;
-  }
-  return stale;
-}
-
-/**
- * `message` with a zeroed usage when it is an assistant with one (#101). Zeroed,
- * not deleted: pi-ai reads `usage.totalTokens` unguarded and would throw. Zero
- * totals are skipped, and every field is zeroed because `calculateContextTokens`
- * falls back to the four parts when `totalTokens` is 0.
- */
-function dropStaleUsage(message: AgentMessage): AgentMessage {
-  if (message.role !== "assistant" || !message.usage) return message;
-  return {
-    ...message,
-    usage: {
-      ...message.usage,
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-    },
-  };
-}
-
-/**
- * The message index the calibrated size goes on (#107). The planner's entry
- * id is the target: its newest assistant usage is the plan's baseline, so the
- * override replaces exactly the number it was computed from. "Newest stale"
- * would drift onto a later assistant that an unrelated `context_edit` made
- * stale — shrinking a usage that was measured with the withheld content
- * already gone.
- *
- * The entry is absent from the D11 frozen view (the request ends at the
- * pending instruction, so the failed attempt that supplied the baseline was
- * sliced off) — then the newest assistant usage in the view is the one pi's
- * clamp will actually read, and it carries the calibrated size instead.
- */
-function overrideTargetIndex(
-  entries: Array<{
-    sourceEntry: SessionEntry | null;
-    messages: AgentMessage[];
-  }>,
-  entryId?: string,
-): number {
-  let index = 0;
-  for (const e of entries) {
-    if (entryId !== undefined && e.sourceEntry?.id === entryId) {
-      const found = newestAssistantUsageIndex(e.messages, index);
-      if (found >= 0) return found;
-    }
-    index += e.messages.length;
-  }
-  return newestAssistantUsageIndex(entries.flatMap((e) => e.messages));
-}
-
-/**
- * Index of the newest assistant message pi's clamp would anchor on in
- * `messages`, offset by `start`, or -1 with none (#107). pi's
- * `getLastAssistantUsageInfo` ignores a reply whose `stopReason` is
- * `"aborted"` or `"error"` entirely, so an override written there is
- * invisible: the fallback skips them and targets the next visible one.
- * Zero-usage assistants are NOT skipped here — the override is what makes
- * their total non-zero, and it is applied after the stale-usage zeroing.
- */
-function newestAssistantUsageIndex(
-  messages: readonly AgentMessage[],
-  start = 0,
-): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message.role !== "assistant" || !message.usage) continue;
-    const stopReason = (message as { stopReason?: string }).stopReason;
-    if (stopReason === "aborted" || stopReason === "error") continue;
-    return start + i;
-  }
-  return -1;
-}
-
-/**
- * `message` with the post-withhold prefix in its usage (#107) — the prefix
- * only, because pi's clamp adds the messages after it on its own. A clone:
- * the session's own message objects are never mutated.
- */
-function withContextTokens(
-  message: AgentMessage,
-  tokens: number,
-): AgentMessage {
-  if (message.role !== "assistant" || !message.usage) return message;
-  return {
-    ...message,
-    usage: {
-      ...message.usage,
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: Math.max(0, Math.round(tokens)),
-    },
-  };
-}
-
 /** True for the summary instruction entry of the rewind `toolCallId` (#90). */
 function isSummaryRequestEntry(
   entry: SessionEntry,
@@ -527,28 +264,12 @@ function readOutcomeData(entry: SessionEntry): RewindOutcomeData | null {
   return data as RewindOutcomeData;
 }
 
-/**
- * Failed / aborted rewinds on the active branch: tool-result entry id →
- * result text.
- */
-function collectRewindOutcomes(sm: {
-  getBranch?(): SessionEntry[];
-}): Map<string, string> {
-  const out = new Map<string, string>();
-  if (typeof sm.getBranch !== "function") return out;
-  let branch: SessionEntry[];
-  try {
-    branch = sm.getBranch();
-  } catch {
-    return out;
-  }
-  for (const entry of branch) {
-    const data = readOutcomeData(entry);
-    if (data && typeof data.toolResultEntryId === "string") {
-      out.set(data.toolResultEntryId, data.text);
-    }
-  }
-  return out;
+/** The tool results of the failed / aborted rewinds on `branch`, by entry id. */
+function failedRewindResultIds(branch: readonly SessionEntry[]): string[] {
+  return branch.flatMap((entry) => {
+    const id = readOutcomeData(entry)?.toolResultEntryId;
+    return typeof id === "string" ? [id] : [];
+  });
 }
 
 /**
@@ -1705,8 +1426,8 @@ export const SUMMARY_REQUEST_CUSTOM_TYPE = "navigate-tree-summary-request";
 
 /**
  * customType of the `custom` entry recording a failed / aborted rewind
- * (#90). The persistent marker: the `context` handler turns the rewind's
- * tool result into an error from it, the restart check reads it, and the
+ * (#90). The persistent marker: every request sends the rewind's tool result
+ * as an error because of it, the restart check reads it, and the
  * TUI renders it.
  */
 export const REWIND_OUTCOME_CUSTOM_TYPE = "navigate-tree-rewind-outcome";
@@ -3184,7 +2905,7 @@ export function createNavigateTreeCore(
 
   /**
    * End a rewind outside a boundary (`session_compact`, `before_agent_start`,
-   * `agent_settled`, `session_start`, the `context` handler): the same
+   * `agent_settled`, `session_start`, `turn_start`): the same
    * `context_edit`s, appended directly, then the outcome entry. Every write
    * is guarded: an ending must never throw into pi.
    */
@@ -4213,7 +3934,7 @@ export function createNavigateTreeCore(
         "the context was compacted",
       );
     } catch {
-      // Stale ctx: the next turn_end / context call ends it.
+      // Stale ctx: the next turn_end / turn_start ends it.
     }
   });
 
@@ -4525,64 +4246,44 @@ export function createNavigateTreeCore(
     return warnings;
   }
 
-  // Public context event: replace the wire messages with the session-tree
-  // projection before every LLM call. This is the public-API replacement for
-  // the deleted `agent.prepareNextTurnWithContext` per-turn refresh — it
-  // fires inside `streamAssistantResponse` (via `Agent.transformContext` →
-  // `runner.emitContext`), before EVERY LLM call including the turn right
-  // after a mid-loop rewind, so the rewound chain (branch_summary +
-  // continuation message) reaches the next API call.
-  //
-  // While a rewind is pending the request is frozen at its instruction
-  // (#90, O2). A pending rewind whose instruction never landed, or whose
-  // context was compacted, is ended here, before the request goes out.
-  pi.on("context", (_event, ctx) => {
+  // A rewind that cannot go on is ended before pi builds the request, so the
+  // request already shows the ending: one whose ending pi dropped, whose
+  // instruction never landed, or whose context was compacted. pi awaits this
+  // event ahead of every request, a retry's included.
+  pi.on("turn_start", (_event, ctx) => {
     const sm = ctx.sessionManager as SessionManager;
-    let pending: PendingRewind | undefined;
-    let sessionId: string | undefined;
-    try {
-      sessionId = sm.getSessionId();
-      pending = livePending(sm, sessionId);
-    } catch {
-      pending = undefined;
-    }
-    if (pending && sessionId !== undefined) {
-      const reason = undeliveredReason(sm, pending);
-      if (reason) {
-        endPendingOutsideBoundary(sm, sessionId, "failed", reason);
-        pending = undefined;
-      }
-    }
-    let instructionEntryId: string | undefined;
-    if (pending) {
-      try {
-        instructionEntryId = pendingInstructionEntryId(sm.getBranch(), pending);
-      } catch {
-        instructionEntryId = undefined;
-      }
-    }
-    // #107: hand pi the planner's post-withhold PREFIX, so the forced summary
-    // turn is not sized from a usage measured before the withholding. The
-    // prefix, never the plan's total: pi's own `estimateContextTokens` adds a
-    // char estimate for every message after the assistant carrying the usage,
-    // so a whole-context total here counts the withheld tail twice and starves
-    // the turn it was meant to rescue.
+    const sessionId = sm.getSessionId();
+    const pending = livePending(sm, sessionId);
+    const reason = pending && undeliveredReason(sm, pending);
+    if (reason) endPendingOutsideBoundary(sm, sessionId, "failed", reason);
+  });
+
+  // The request (#122): pi builds it from the session, and only what
+  // navigate-tree owns is edited in it (see request-view.ts). Not `context`:
+  // when a `context` handler changes anything, pi folds every system message
+  // into the leading prompt, and the next prompt update misses the whole
+  // cache. Nothing is written to the session here.
+  pi.on("context_with_system", (event, ctx) => {
+    const sm = ctx.sessionManager as SessionManager;
+    const sessionId = sm.getSessionId();
+    const branch = sm.getBranch();
+    const pending = pendingRewinds.get(sessionId);
     // An ended record (D8) is out of force whatever it still holds: the same
     // run must not re-send the number it just gave up on.
-    const forced =
-      sessionId === undefined ? undefined : forcedRewinds.get(sessionId);
-    return {
-      messages: buildContextMessages(
-        sm,
-        instructionEntryId,
-        forced && !forced.ended && forced.baselineTokens !== undefined
-          ? {
-              tokens: forced.baselineTokens,
-              entryId: forced.overrideEntryId,
-            }
-          : undefined,
-      ),
-    };
+    const forced = forcedRewinds.get(sessionId);
+    const messages = requestView(
+      event.messages,
+      planRequest(sm.buildSessionProjection().entries, {
+        instructionEntryId:
+          pending && pendingInstructionEntryId(branch, pending),
+        failedResultIds: failedRewindResultIds(branch),
+        usage:
+          forced && !forced.ended && forced.baselineTokens !== undefined
+            ? { tokens: forced.baselineTokens, entryId: forced.overrideEntryId }
+            : undefined,
+      }),
+    );
+    return messages && { messages };
   });
 
   // Anchor mandate (#31): a custom system prompt section renders after
@@ -4812,9 +4513,9 @@ export function createNavigateTreeCore(
         // delegates to an async wrapper that catches). Kept as
         // defense-in-depth for host drift or a future async window in this
         // handler: the captured SessionManager outlives `assertActive()`,
-        // the lazy ctx getters do not. The direct append is safe — the
-        // `context` handler rebuilds wire messages from the session tree, so
-        // the text still reaches the next LLM call; only the live TUI render
+        // the lazy ctx getters do not. The direct append is safe — pi
+        // builds every request from the session tree, so the text still
+        // reaches the next LLM call; only the live TUI render
         // is deferred. Unlike pi-napkin's `onFallbackFailure`, the notify
         // below is itself try-guarded: a failure path must never throw.
         try {
@@ -5752,8 +5453,8 @@ Operations (set \`action\`):
 
       // `{first}` numbers the collapsed segment's first message the way the
       // summary turn sees the conversation: the context-edit-aware
-      // projection the `context` handler sends on every LLM call (system
-      // messages and provider-invisible assistants excluded). A target the
+      // projection pi sends on every LLM call (system messages and
+      // provider-invisible assistants excluded). A target the
       // projection no longer carries (older than the latest compaction cut)
       // means every visible message is collapsed evidence.
       let first = 1;
@@ -5873,7 +5574,6 @@ export const coreTestHooks = {
   /** Module-internal helpers exposed for hermetic unit tests. */
   findLabelHint,
   findLabeledEntry,
-  buildContextMessages,
   countBackgroundMessages,
   findInFlightAssistantToolCalls,
   rewindAssistantEntryId,
@@ -5896,7 +5596,7 @@ export const coreTestHooks = {
   },
   /**
    * Overwrite one extension instance's forced-rewind record (#107). A D8
-   * ending drops the plan's numbers, so the `!ended` read on the `context`
+   * ending drops the plan's numbers, so the `!ended` read on the request
    * handler can only be pinned alone by injecting a record that still carries
    * them — the wire must ignore it either way.
    */
