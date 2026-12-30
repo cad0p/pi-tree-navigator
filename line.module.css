@@ -6,8 +6,22 @@
 	font: var(--semantic-typography-ui-secondary);
 }
 
+/* The colours pi's terminal gives the same lines (rows.ts): a cache miss is a
+   warning, a failed rewind an error, everything else stays quiet. */
+.line[data-level="warning"] {
+	color: var(--semantic-color-text-warning);
+}
+
+.line[data-level="error"] {
+	color: var(--semantic-color-text-negative);
+}
+
 .line > summary {
 	cursor: pointer;
+}
+
+.line > .more {
+	color: var(--semantic-color-text-secondary);
 }
 
 [data-row-key]:has(.none) {

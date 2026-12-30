@@ -75,9 +75,14 @@ const Work = defineTask<
     },
     work: async (task, runtime, ctx) => {
       const { at } = task.state.checkpoint;
-      await new Promise((resolve) =>
-        setTimeout(resolve, task.input.steps[at] ?? 0),
-      );
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, task.input.steps[at] ?? 0);
+        // Closing the harness waits for work under way.
+        cleanups.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
       await runtime.commit(
         () => ({
           status: "running",

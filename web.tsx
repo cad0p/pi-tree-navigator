@@ -57,9 +57,13 @@ function Line({ entry }: EntryRendererProps<never>) {
   const line = (entry.data as LineData | undefined)?.line;
   if (!line) return <None />;
   if (line.more === undefined)
-    return <p className={styles.line}>{line.text}</p>;
+    return (
+      <p className={styles.line} data-level={line.level}>
+        {line.text}
+      </p>
+    );
   return (
-    <details className={styles.line}>
+    <details className={styles.line} data-level={line.level}>
       <summary>{line.text}</summary>
       <div className={styles.more}>
         <Markdown text={line.more} />
