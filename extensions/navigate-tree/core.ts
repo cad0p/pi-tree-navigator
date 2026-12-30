@@ -2645,7 +2645,12 @@ export interface BackgroundWorkApi {
 export interface NavigateTreeDeps {
   /** `undefined` when the package cannot be loaded: the idle rewind stays off. */
   loadBackgroundWork?: () => Promise<BackgroundWorkApi | undefined>;
-  setTimer?: (fn: () => void, ms: number) => unknown;
+  /**
+   * `mayRewind` false: as the session stands now, nothing would come of it when it fires. A host that keeps the idle
+   * timer over a restart needn't keep that one, unless an entry is named or the session moves before it fires: a new run
+   * arms it again, and another model or a new setting finds no warm cache to pay with.
+   */
+  setTimer?: (fn: () => void, ms: number, mayRewind?: boolean) => unknown;
   clearTimer?: (handle: unknown) => void;
   now?: () => number;
   /** The words of a person's message, where the host keeps more than those in it. */
@@ -4998,6 +5003,15 @@ export function createNavigateTreeCore(
     } catch {
       return undefined;
     }
+    return idleRewindWorth(ctx, sm, minutes);
+  }
+
+  /** The part of {@link idleRewindTable} that a chat at rest keeps until somebody names an entry or moves: a target, enough to save, and a price that pays. */
+  function idleRewindWorth(
+    ctx: ExtensionContext,
+    sm: SessionManager,
+    minutes: number,
+  ): { table: string; economics: IdleRewindEconomics } | undefined {
     try {
       const anchors = activeAnchors(sm);
       const limit = maxAnchorsFor(sm) - 1;
@@ -5164,6 +5178,7 @@ export function createNavigateTreeCore(
         },
         // A longer delay overflows, and the timer would fire at once.
         Math.min(Math.max(0, due - now()), MAX_TIMER_MS),
+        idleRewindWorth(ctx, sm, minutes) !== undefined,
       );
     })().catch(() => {
       // Never throw into pi's event loop.

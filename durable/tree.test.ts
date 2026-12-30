@@ -28,7 +28,7 @@ import {
 } from "../node_modules/@earendil-works/pi-ai/dist/providers/faux.js";
 import type { Chat } from "./chat.ts";
 import { createTree } from "./extension.ts";
-import type { HarnessHost } from "./harness.ts";
+import { type HarnessHost, IDLE_WAKE_KIND } from "./harness.ts";
 import type { Line } from "./lines.ts";
 import { Mirror, type NativeDraft } from "./mirror.ts";
 import { bindCore } from "./pi.ts";
@@ -150,7 +150,12 @@ async function open(
   });
   const chat = (await tree.open(root.id as unknown as number)) as Chat;
   assert.ok(chat);
-  return { root, chat, script, requests, logs, close };
+  /** The idle timers this chat has stored. */
+  const wakes = async () => {
+    const { tasks = [] } = (await harness?.inspect(context)) ?? {};
+    return tasks.filter(({ record }) => record.kind === IDLE_WAKE_KIND).length;
+  };
+  return { root, chat, script, requests, logs, close, wakes };
 }
 
 async function say(root: Conversation, content: string, author?: string) {
@@ -832,6 +837,30 @@ describe("a person in the tree", () => {
     await opened.close();
     const again = await open(storage);
     assert.deepEqual(await asks(again, "new"), [...pairs(1, 2), "new"]);
+  });
+
+  it("stores the idle timer only once a rewind can come of it", async () => {
+    const opened = await open(undefined, undefined, { priced: true });
+    const { chat, logs, wakes } = opened;
+    await talk(opened, 1, 2);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await wakes(), 0);
+    await chat.setLabel(await rowOf(chat, "a1"), "good");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await wakes(), 0);
+    await chat.setLabel(await rowOf(chat, "a1"), "anchor:start");
+    await until(async () => (await wakes()) === 1);
+    assert.deepEqual(logs, []);
+  });
+
+  it("stores the idle timer after a move, which may bring an anchor back", async () => {
+    const opened = await open(undefined, undefined, { priced: true });
+    const { chat, logs, wakes } = opened;
+    await talk(opened, 1, 2);
+    assert.equal(await wakes(), 0);
+    await go(chat, "q2");
+    await until(async () => (await wakes()) === 1);
+    assert.deepEqual(logs, []);
   });
 
   it("stops a compaction in the background, which has what it leaves", async () => {
