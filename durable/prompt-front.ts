@@ -216,10 +216,20 @@ export function same(a: Message | undefined, b: Message | undefined): boolean {
   );
 }
 
+/** Another text of the same message: a hook that rewrites one keeps its time. */
+function versionOf(a: Message, b: Message): boolean {
+  return (
+    a.role === b.role &&
+    a.timestamp === b.timestamp &&
+    (a.role !== "toolResult" || a.toolCallId === (b as typeof a).toolCallId)
+  );
+}
+
 /**
  * What the hooks before ours made of the app's own messages: for each message
  * they changed, what stands there now. Ours builds the request anew, and without
- * this it would undo them. Undefined when nothing of the chat is left.
+ * this it would undo them. All of it in order is what was given, so nothing they
+ * took out comes back. Undefined when nothing of the chat is left.
  */
 export function changesOf(
   own: readonly Message[],
@@ -229,14 +239,6 @@ export function changesOf(
   let at = 0;
   let next = 0;
   let kept = 0;
-  /** Where `list` has `message` before its next reply, from `from` on. */
-  const find = (list: readonly Message[], from: number, message: Message) => {
-    for (let i = from; i < list.length; i++) {
-      if (same(list[i], message)) return i;
-      if (list[i]?.role === "assistant") break;
-    }
-    return -1;
-  };
   while (at < own.length && next < given.length) {
     const mine = own[at] as Message;
     const theirs = given[next] as Message;
@@ -246,28 +248,30 @@ export function changesOf(
       next++;
       continue;
     }
-    const later = find(given, next + 1, mine);
-    if (later >= 0) {
-      changes.set(mine, given.slice(next, later + 1));
-      next = later + 1;
-      at++;
-      kept++;
-      continue;
+    let later = -1;
+    let gone = -1;
+    for (const alike of [same, versionOf]) {
+      if (alike(mine, theirs)) break;
+      later = given.findIndex((m, i) => i > next && alike(mine, m));
+      gone = own.findIndex((m, i) => i > at && alike(m, theirs));
+      if (later >= 0 || gone >= 0) break;
     }
-    const gone = find(own, at + 1, theirs);
-    if (gone >= 0) {
+    if (gone >= 0 && later < 0) {
       for (; at < gone; at++) changes.set(own[at] as Message, []);
       continue;
     }
-    if (mine.role === theirs.role) {
-      changes.set(mine, [theirs]);
-      next++;
-    } else changes.set(mine, []);
+    // Added before it, put in its place, or nothing in its place.
+    const end =
+      later >= 0 ? later : mine.role === theirs.role ? next : next - 1;
+    changes.set(mine, given.slice(next, end + 1));
+    if (later >= 0) kept++;
+    next = end + 1;
     at++;
   }
   const last = own[at - 1];
   if (last && next < given.length) {
     changes.set(last, [...(changes.get(last) ?? [last]), ...given.slice(next)]);
   }
+  for (; at < own.length; at++) changes.set(own[at] as Message, []);
   return kept === 0 && own.length !== given.length ? undefined : changes;
 }
