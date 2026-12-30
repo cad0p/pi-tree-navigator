@@ -10,6 +10,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type {
   AnyTask,
   CommitOptions,
+  ContextView,
   ConversationId,
   Extension,
   GenerationHooks,
@@ -23,7 +24,7 @@ import type {
   Tx,
 } from "@earendil-works/pi-durable";
 import { ANCHOR_MANDATE } from "../extensions/navigate-tree/core.ts";
-import { Chat, type ChatKit, type TaskDoor } from "./chat.ts";
+import { Chat, type ChatKit, type RequestDoor } from "./chat.ts";
 import {
   allEntries,
   createTreeHost,
@@ -32,6 +33,7 @@ import {
   type IdleWake,
   modelOf,
 } from "./harness.ts";
+import type { NativeView } from "./mirror.ts";
 import { createMoveTask, freeChat, type RunDocs } from "./move-task.ts";
 import { writerOf } from "./writer.ts";
 
@@ -88,6 +90,7 @@ type Runtime = HookApi & {
     context: Context,
     options?: CommitOptions,
   ): Promise<T>;
+  context(id: ConversationId, context: Context): Promise<ContextView>;
 };
 
 /** The extension, and its chats for a person who looks at the tree. */
@@ -189,7 +192,12 @@ export function createTree(
     models = api.models;
     const runtime = api as Runtime;
     const agent = await api.agent(context);
-    const door: TaskDoor = {
+    const door: RequestDoor = {
+      read: async () =>
+        (await runtime.context(
+          api.conversationId,
+          context,
+        )) as unknown as NativeView,
       entries: (after) =>
         allEntries(after, (query, limit, cursor) =>
           api.entries(query, limit, cursor, context),

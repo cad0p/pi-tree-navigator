@@ -62,7 +62,9 @@ import {
   type MirrorCommit,
   type MirrorKit,
   type NativeEntry,
+  type NativeView,
   promptStays,
+  realMessage,
   TURN_CALL_PREFIX,
 } from "./mirror.ts";
 import type { MoveHold } from "./move-task.ts";
@@ -179,6 +181,12 @@ export interface TaskDoor {
   commit(change: (tx: EntryWriter) => Promise<void>): Promise<unknown>;
   model(): Promise<ChatModel | undefined>;
   readonly signal: AbortSignal | undefined;
+}
+
+/** The same in a request's hook. */
+export interface RequestDoor extends TaskDoor {
+  /** The chat as the app itself reads it for the model, with what was saved last. */
+  read(): Promise<NativeView>;
 }
 
 export interface ToolAnswer {
@@ -882,7 +890,7 @@ export class Chat {
    * `tools` are the names the agent may call.
    */
   beforeRequest(
-    door: TaskDoor,
+    door: RequestDoor,
     tools: readonly string[],
   ): Promise<Message[] | undefined> {
     return this.#safely("preparing a request", async () => {
@@ -908,8 +916,13 @@ export class Chat {
         await this.#emit("agent_start", {});
       }
       const context = await this.#emit("context", { messages: [] });
+      // What the core has added is read from the chat, like all the rest.
+      await this.#save(door);
       const messages = this.#mirror.touched
-        ? this.#request((context?.messages ?? []) as Message[])
+        ? this.#request(
+            (context?.messages ?? []) as Message[],
+            await door.read(),
+          )
         : undefined;
       await this.#emit("message_start", {
         message: { role: "assistant", content: [] },
@@ -920,38 +933,67 @@ export class Chat {
   }
 
   /**
-   * The core's context as provider messages, the system messages in place but
-   * for a jump back (`placeSystem`).
+   * The chat as the app reads it, the system messages in place but for a jump
+   * back (`placeSystem`). Only the app knows what every writer's edits leave of
+   * an entry, so no message is taken from the mirror. The core's context says
+   * where the request ends, which calls it calls failed, and what a reply's
+   * usage still counts (pi-ai sizes the next answer by it).
    */
-  #request(context: readonly Message[]): Message[] {
-    const { entries } = this.#mirror.sm.buildSessionProjection();
-    // The core cut the context at its summary request: nothing after it goes
-    // out, a later change of the system prompt included.
-    const cut =
-      entries.flatMap((e) => e.messages).filter((m) => m.role !== "system")
-        .length > context.length;
-    const sent: Sent[] = [];
+  #request(context: readonly Message[], view: NativeView): Message[] {
+    const { sm } = this.#mirror;
+    const { entries } = sm.buildSessionProjection();
+    const keyOf = (id: string, message: Message) =>
+      message.role === "toolResult" ? id + " " + message.toolCallId : id;
+    const told = new Map<string, Message>();
     let at = 0;
+    let last: string | undefined;
+    let cut = false;
     for (const { sourceEntry, messages } of entries) {
-      if (cut && at >= context.length) break;
-      // Another writer's compaction goes out in the app's own words.
-      const foreign = this.#mirror.foreignMessages(sourceEntry.id);
-      const own = messages.flatMap((message) => {
-        if (message.role === "system") return [message as Message];
-        const next = context[at++];
-        return foreign ?? this.#kit.convertToLlm([next] as never[]);
-      });
-      sent.push({
-        id: sourceEntry.id,
-        messages: own.filter(
-          (m) => m.role !== "assistant" || !EXCLUDED.has(m.stopReason),
-        ),
-        jump:
-          sourceEntry.type === "branch_summary"
-            ? promptStays(sourceEntry)
-            : undefined,
-      });
+      const count = messages.filter((m) => m.role !== "system").length;
+      // The core cut the context at its summary request: nothing after it goes
+      // out, a later change of the system prompt included.
+      if (count > 0 && at >= context.length) {
+        cut = true;
+        break;
+      }
+      const native = this.#mirror.nativeOf(sourceEntry.id);
+      const id = native === undefined ? "" : this.#mirror.piIdOf(native);
+      for (const message of context.slice(at, at + count)) {
+        told.set(keyOf(id, message), message);
+      }
+      at += count;
+      if (count > 0) last = sourceEntry.id;
     }
+    let end = view.entries.length;
+    if (cut) {
+      const native = last && this.#mirror.nativeOf(last);
+      end = view.entries.findIndex((e) => e.id === native) + 1;
+      if (end === 0) throw new Error("the summary request is not in the chat");
+    }
+    const sent = view.entries.slice(0, end).map((entry, i): Sent => {
+      const id = this.#mirror.piIdOf(entry.id);
+      const source = sm.getEntry(id);
+      return {
+        id,
+        messages: (view.contributions[i] ?? []).flatMap((stored): Message[] => {
+          const message = realMessage(stored);
+          const core = told.get(keyOf(id, message));
+          if (message.role === "assistant") {
+            if (EXCLUDED.has(message.stopReason)) return [];
+            return core?.role === "assistant"
+              ? [{ ...message, usage: core.usage }]
+              : [message];
+          }
+          if (message.role !== "toolResult") return [message];
+          if (message.toolCallId.startsWith(TURN_CALL_PREFIX)) return [];
+          return core?.role === "toolResult"
+            ? [{ ...message, isError: core.isError }]
+            : [message];
+        }),
+        jump:
+          source?.type === "branch_summary" ? promptStays(source) : undefined,
+      };
+    });
     this.#sent = sent;
     return this.#arrange(sent);
   }
@@ -1003,8 +1045,10 @@ export class Chat {
     const size = before.reduce((n, m) => n + this.#tokens(m), 0);
     const changed = JSON.stringify([...change]).length / 4;
     if (size < KEPT_PER_CHANGE * changed) return branchPoint;
+    const end = kept.slice(0, reply).findLast((e) => e.messages.length > 0);
+    if (!end) return branchPoint;
     this.#staysAt = branchPoint;
-    return (kept[reply - 1] as Sent).id;
+    return end.id;
   }
 
   #tokens(message: Message): number {
