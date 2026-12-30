@@ -220,6 +220,20 @@ function joined(messages: readonly Message[]): Message["content"] {
   );
 }
 
+/**
+ * What an edit leaves of one part of its entry. It may hold more messages than
+ * the entry had: the last part gets all the rest, as pi's edit has one content.
+ */
+function partOf(
+  edit: NativeEdit,
+  at: number,
+  parts: readonly string[],
+): readonly Message[] {
+  if (edit.action === "omit") return [];
+  const end = at === parts.length - 1 ? undefined : at + 1;
+  return (edit.messages ?? []).slice(at, end);
+}
+
 type ContextEdit = Extract<SessionEntry, { type: "context_edit" }>;
 
 /** Text of a stored message's content. */
@@ -544,13 +558,8 @@ export class Mirror {
       if (!entry.model?.some(({ role }) => role === "system")) {
         this.#given.set(edit.target, { edit, by: entry.id });
       }
-      const messages = edit.action === "omit" ? [] : (edit.messages ?? []);
       parts.forEach((targetId, i) => {
-        // pi's edit has one content per entry: the last one says all the rest.
-        const mine = messages.slice(
-          i,
-          i === parts.length - 1 ? undefined : i + 1,
-        );
+        const mine = partOf(edit, i, parts);
         this.#inject({
           type: "context_edit",
           id: "d" + entry.id + ".e" + n++,
@@ -885,8 +894,8 @@ export class Mirror {
   }
 
   /**
-   * The edit that leaves `parts` of a Durable entry: another writer's newest
-   * one as it is, or ours when it came later.
+   * The edit that leaves `parts` of a Durable entry: of each part our own edit,
+   * or what another writer's newest one made of it when that came later.
    */
   #edit(
     target: number,
@@ -894,6 +903,7 @@ export class Mirror {
     latest: ReadonlyMap<string, ContextEdit>,
   ): NativeEdit {
     const given = this.#given.get(target);
+    const all = this.#partsOf.get(target) ?? parts;
     const ours = (piId: string) => {
       const edit = latest.get(piId);
       if (!edit || !given) return edit;
@@ -902,22 +912,10 @@ export class Mirror {
         ? edit
         : undefined;
     };
-    if (given && !parts.some(ours)) {
-      const { edit } = given;
-      const all = this.#partsOf.get(target) ?? [];
-      return edit.action === "replace" &&
-        edit.messages?.length === all.length &&
-        parts.length < all.length
-        ? {
-            ...edit,
-            messages: edit.messages.filter((_, i) =>
-              parts.includes(all[i] as string),
-            ),
-          }
-        : edit;
-    }
     const messages = parts.flatMap((piId) => {
-      const replacement = ours(piId)?.replacement;
+      const own = ours(piId);
+      if (given && !own) return partOf(given.edit, all.indexOf(piId), all);
+      const replacement = own?.replacement;
       if (replacement === null) return [];
       const source = this.sm.getEntry(piId);
       if (!source) return [];

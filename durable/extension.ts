@@ -12,6 +12,7 @@ import type {
   CommitOptions,
   ContextView,
   ConversationId,
+  EntryId,
   Extension,
   GenerationHooks,
   HookApi,
@@ -90,7 +91,11 @@ type Runtime = HookApi & {
     context: Context,
     options?: CommitOptions,
   ): Promise<T>;
-  context(id: ConversationId, context: Context): Promise<ContextView>;
+  context(
+    id: ConversationId,
+    context: Context,
+    options: { readonly at: EntryId },
+  ): Promise<ContextView>;
 };
 
 /** The extension, and its chats for a person who looks at the tree. */
@@ -193,11 +198,10 @@ export function createTree(
     const runtime = api as Runtime;
     const agent = await api.agent(context);
     const door: RequestDoor = {
-      read: async () =>
-        (await runtime.context(
-          api.conversationId,
-          context,
-        )) as unknown as NativeView,
+      read: async (at) =>
+        (await runtime.context(api.conversationId, context, {
+          at: at as unknown as EntryId,
+        })) as unknown as NativeView,
       entries: (after) =>
         allEntries(after, (query, limit, cursor) =>
           api.entries(query, limit, cursor, context),

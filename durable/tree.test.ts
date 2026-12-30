@@ -27,6 +27,7 @@ import type { Chat } from "./chat.ts";
 import { createTree } from "./extension.ts";
 import type { HarnessHost } from "./harness.ts";
 import type { Line } from "./lines.ts";
+import { Mirror, type NativeDraft } from "./mirror.ts";
 import { bindCore } from "./pi.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -511,6 +512,36 @@ describe("a person in the tree", () => {
     assert.deepEqual((await asks(again, "more")).slice(0, 2), first);
     await go(again.chat, "at early");
     assert.deepEqual((await asks(again, "last")).slice(0, 2), first);
+  });
+
+  it("keeps the rest of another plugin's edit when one part is edited again", async () => {
+    const kit = bindCore({ agentDir: tmpdir(), settings: () => ({}) });
+    const user = (content: string): Message => ({
+      role: "user",
+      content,
+      timestamp: 1,
+    });
+    const editAgain = async (edit: object) => {
+      const mirror = new Mirror(kit, tmpdir(), "c1");
+      mirror.replay([
+        { id: 1, kind: "other", model: [user("one"), user("two")] },
+        { id: 2, kind: "other", edits: [{ target: 1, ...edit } as never] },
+      ]);
+      mirror.sm.appendContextEdit("d1.0", { content: "ours" });
+      const drafts: NativeDraft[] = [];
+      await mirror.save((change) =>
+        change(async (draft) => drafts.push(draft) + 2),
+      );
+      return drafts[0]?.edits?.[0]?.messages?.map(words);
+    };
+    const messages = [user("new one"), user("new two"), user("more")];
+    assert.deepEqual(await editAgain({ action: "replace", messages }), [
+      "ours",
+      "new two",
+      "more",
+    ]);
+    // What was taken out stays out.
+    assert.deepEqual(await editAgain({ action: "omit" }), ["ours"]);
   });
 
   it("quotes what the person typed after the agent's rewind", async () => {

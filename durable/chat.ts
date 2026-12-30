@@ -185,8 +185,8 @@ export interface TaskDoor {
 
 /** The same in a request's hook. */
 export interface RequestDoor extends TaskDoor {
-  /** The chat as the app itself reads it for the model, with what was saved last. */
-  read(): Promise<NativeView>;
+  /** The chat up to an entry, as the app itself reads it for the model. */
+  read(at: number): Promise<NativeView>;
 }
 
 export interface ToolAnswer {
@@ -803,7 +803,8 @@ export class Chat {
 
   // -- the conversation and its mirror ---------------------------------------
 
-  async #sync(door: Pick<TaskDoor, "entries" | "model">): Promise<void> {
+  /** Read what is new; true when another writer added something. */
+  async #sync(door: Pick<TaskDoor, "entries" | "model">): Promise<boolean> {
     const { added, compacted } = this.#mirror.replay(
       await door.entries(this.#mirror.last),
     );
@@ -816,12 +817,13 @@ export class Chat {
       this.#turnSeen = this.#lastReply()?.native ?? 0;
       await this.#readFolderTree();
       await this.#emit("session_start", { reason: "startup" });
-      return;
+      return added.length > 0;
     }
     if (compacted) await this.#emit("session_compact", {});
     if (fromPerson) {
       await this.#emit("input", { source: "interactive" });
     }
+    return added.length > 0;
   }
 
   #commitOf(door: Pick<TaskDoor, "commit">): MirrorCommit {
@@ -915,13 +917,18 @@ export class Chat {
         this.#continuing = false;
         await this.#emit("agent_start", {});
       }
-      const context = await this.#emit("context", { messages: [] });
-      // What the core has added is read from the chat, like all the rest.
-      await this.#save(door);
+      // What the core has added is read from the chat, like all the rest. The
+      // core and the request see the same entries: one that came in between is
+      // shown to the core first.
+      let context: Result;
+      do {
+        context = await this.#emit("context", { messages: [] });
+        await this.#save(door);
+      } while (await this.#sync(door));
       const messages = this.#mirror.touched
         ? this.#request(
             (context?.messages ?? []) as Message[],
-            await door.read(),
+            await door.read(this.#mirror.last),
           )
         : undefined;
       await this.#emit("message_start", {
