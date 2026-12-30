@@ -27,6 +27,7 @@ import type { Chat } from "./chat.ts";
 import { createTree } from "./extension.ts";
 import type { HarnessHost } from "./harness.ts";
 import type { Line } from "./lines.ts";
+import { Mirror, type NativeDraft } from "./mirror.ts";
 import { bindCore } from "./pi.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -434,6 +435,113 @@ describe("a person in the tree", () => {
     await go(chat, "to next");
     const back = await asks(opened, "on");
     assert.deepEqual(back.slice(0, after.length), after);
+  });
+
+  it("keeps what another plugin put into an entry, wherever the chat goes", async () => {
+    // As pi-napkin places the vault's text: a copy in front of the first
+    // message, and the entry that brought it left out.
+    const storage = kept(new MemoryStorage());
+    const opened = await open(storage);
+    const { root, chat, script, requests } = opened;
+    const anchor = (name: string) =>
+      script(
+        fauxAssistantMessage(
+          fauxToolCall("navigate_tree", { action: "anchor", name }),
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("at " + name),
+      );
+    anchor("early");
+    await say(root, "the first task");
+    const vault = { role: "user", content: "the vault", timestamp: 1 } as const;
+    const { items } = await root.entries(
+      { order: "ascending" },
+      100,
+      undefined,
+      context,
+    );
+    const task = items.find((e) => e.model?.some((m) => m.role === "user"));
+    assert.ok(task?.model);
+    const { id, model } = task;
+    await root.commit(async (tx) => {
+      const brought = await tx.appendEntry(root.id, {
+        kind: "other.text",
+        model: [vault],
+      });
+      await tx.appendEntry(root.id, {
+        kind: "other.order",
+        edits: [
+          { target: brought.id, action: "omit" },
+          { target: id, action: "replace", messages: [vault, ...model] },
+        ],
+      });
+    }, context);
+    const first = ["the vault", "the first task"];
+    anchor("work");
+    await say(root, "the second task");
+    assert.deepEqual(said(requests.at(-1)).slice(0, 2), first);
+    // "early" stands before the entry that put the text there.
+    for (const rewindTo of ["work", "early"]) {
+      const before = requests.at(-1) ?? [];
+      script(
+        fauxAssistantMessage(
+          fauxToolCall("navigate_tree", {
+            action: "rewind",
+            rewindTo,
+            newLabel: "after-" + rewindTo,
+            summaryFocus: "the last instruction, what is done, what is left",
+          }),
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("## Goal\nShip it."),
+        fauxAssistantMessage("done"),
+      );
+      await say(root, "filler ".repeat(6_000));
+      const [summary = [], after = []] = requests.slice(-2);
+      assert.deepEqual(said(summary.slice(0, before.length)), said(before));
+      assert.deepEqual(said(after).slice(0, 2), first);
+      assert.ok(said(after).join().includes("Ship it."));
+    }
+    assert.ok(!said(requests.at(-1)).includes("the second task"));
+    await go(chat, "at work");
+    const there = await asks(opened, "on");
+    assert.deepEqual(there.slice(0, 2), first);
+    assert.equal(there.filter((text) => text === "the vault").length, 1);
+    await opened.close();
+    const again = await open(storage);
+    assert.deepEqual((await asks(again, "more")).slice(0, 2), first);
+    await go(again.chat, "at early");
+    assert.deepEqual((await asks(again, "last")).slice(0, 2), first);
+  });
+
+  it("keeps the rest of another plugin's edit when one part is edited again", async () => {
+    const kit = bindCore({ agentDir: tmpdir(), settings: () => ({}) });
+    const user = (content: string): Message => ({
+      role: "user",
+      content,
+      timestamp: 1,
+    });
+    const editAgain = async (edit: object) => {
+      const mirror = new Mirror(kit, tmpdir(), "c1");
+      mirror.replay([
+        { id: 1, kind: "other", model: [user("one"), user("two")] },
+        { id: 2, kind: "other", edits: [{ target: 1, ...edit } as never] },
+      ]);
+      mirror.sm.appendContextEdit("d1.0", { content: "ours" });
+      const drafts: NativeDraft[] = [];
+      await mirror.save((change) =>
+        change(async (draft) => drafts.push(draft) + 2),
+      );
+      return drafts[0]?.edits?.[0]?.messages?.map(words);
+    };
+    const messages = [user("new one"), user("new two"), user("more")];
+    assert.deepEqual(await editAgain({ action: "replace", messages }), [
+      "ours",
+      "new two",
+      "more",
+    ]);
+    // What was taken out stays out.
+    assert.deepEqual(await editAgain({ action: "omit" }), ["ours"]);
   });
 
   it("quotes what the person typed after the agent's rewind", async () => {

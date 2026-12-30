@@ -67,6 +67,13 @@ export interface NativeEntry {
   readonly byTaskId?: number;
 }
 
+/** pi-durable's ContextView: what the model reads of each entry, edits applied. */
+export interface NativeView {
+  readonly entries: readonly NativeEntry[];
+  /** In the order of `entries`. */
+  readonly contributions: readonly (readonly Message[])[];
+}
+
 /** pi-durable's EntryDraft. */
 export interface NativeDraft {
   readonly kind: string;
@@ -202,6 +209,33 @@ function formOf(edit: NativeEdit): string {
         .digest("base64");
 }
 
+/** One content that says what several messages say. */
+function joined(messages: readonly Message[]): Message["content"] {
+  const [first] = messages;
+  if (first && messages.length === 1) return first.content;
+  return messages.flatMap(({ content }) =>
+    typeof content === "string"
+      ? [{ type: "text" as const, text: content }]
+      : content.filter((part) => part.type === "text" || part.type === "image"),
+  );
+}
+
+/**
+ * What an edit leaves of one part of its entry. It may hold more messages than
+ * the entry had: the last part gets all the rest, as pi's edit has one content.
+ */
+function partOf(
+  edit: NativeEdit,
+  at: number,
+  parts: readonly string[],
+): readonly Message[] {
+  if (edit.action === "omit") return [];
+  const end = at === parts.length - 1 ? undefined : at + 1;
+  return (edit.messages ?? []).slice(at, end);
+}
+
+type ContextEdit = Extract<SessionEntry, { type: "context_edit" }>;
+
 /** Text of a stored message's content. */
 function contentOf(message: Message | undefined): unknown {
   return message?.content ?? "";
@@ -221,6 +255,14 @@ export class Mirror {
   readonly #omitted = new Set<number>();
   /** Every edited Durable entry, with what its newest edit leaves of it. */
   readonly #edited = new Map<number, string>();
+  /**
+   * The newest edit another writer made of an entry. It stands wherever the
+   * chat goes in the tree, as pi-durable has it: an app moves its text to
+   * another place that way, or takes out what may not be read any more.
+   */
+  readonly #given = new Map<number, { edit: NativeEdit; by: number }>();
+  /** The Durable entry of each of our own edits. */
+  readonly #editBy = new Map<string, number>();
   /** Another writer's message, by the pi entry id of each of its messages. */
   readonly #inputs = new Map<string, StoredInput>();
   /** The newest input that waited for nothing, when it came, and when the one before it did. */
@@ -283,8 +325,14 @@ export class Mirror {
     return this.#out.length > 0;
   }
 
-  foreignMessages(piId: string): readonly Message[] | undefined {
-    return this.#foreign.get(piId);
+  /** The Durable entry behind a pi entry. */
+  nativeOf(piId: string): number | undefined {
+    return this.#nativeOf.get(piId);
+  }
+
+  /** The pi entry of a Durable one, the last if there are several. */
+  piIdOf(native: number): string {
+    return this.#partsOf.get(native)?.at(-1) ?? "d" + native;
   }
 
   /**
@@ -505,16 +553,18 @@ export class Mirror {
     let n = 0;
     for (const edit of entry.edits ?? []) {
       const parts = this.#partsOf.get(edit.target) ?? [];
+      // The app's new system prompt leaves out the older ones, but only from
+      // where it stands.
+      if (!entry.model?.some(({ role }) => role === "system")) {
+        this.#given.set(edit.target, { edit, by: entry.id });
+      }
       parts.forEach((targetId, i) => {
-        const message = edit.messages?.[i];
+        const mine = partOf(edit, i, parts);
         this.#inject({
           type: "context_edit",
           id: "d" + entry.id + ".e" + n++,
           targetId,
-          replacement:
-            edit.action === "omit" || message === undefined
-              ? null
-              : { content: message.content },
+          replacement: mine.length === 0 ? null : { content: joined(mine) },
         });
       });
     }
@@ -573,6 +623,7 @@ export class Mirror {
             entry.kind === KINDS.rewind ? pi.parentId : this.sm.getLeafId(),
         });
         if (entry.kind === KINDS.rewind) this.#bind(id, entry.id);
+        if (entry.kind === KINDS.edit) this.#editBy.set(id, entry.id);
       }
     }
   }
@@ -606,6 +657,7 @@ export class Mirror {
     }
     for (const { entry, id, draft } of placed) {
       this.#ownWrites.add(id);
+      if (draft.kind === KINDS.edit) this.#editBy.set(entry.id, id);
       if (draft.kind === KINDS.start) {
         this.#foreign.set("d" + id, draft.model ?? []);
       } else if (draft.model?.length) {
@@ -733,9 +785,9 @@ export class Mirror {
     path: readonly PiEntry[] | readonly SessionEntry[],
     onPath: ReadonlySet<string>,
   ): { edits: NativeEdit[]; left: number } {
-    const latest = new Map<string, { content: unknown } | null>();
-    for (const e of path) {
-      if (e.type === "context_edit") latest.set(e.targetId, e.replacement);
+    const latest = new Map<string, ContextEdit>();
+    for (const e of path as readonly SessionEntry[]) {
+      if (e.type === "context_edit") latest.set(e.targetId, e);
     }
     const edits: NativeEdit[] = [];
     let left = 0;
@@ -824,12 +876,12 @@ export class Mirror {
     batch: readonly PiEntry[],
     omitted: Set<number>,
   ): NativeEdit {
-    const latest = new Map<string, { content: unknown } | null>();
+    const latest = new Map<string, ContextEdit>();
     const until = batch.indexOf(upTo);
     const later = new Set(batch.slice(until + 1).map((e) => e.id));
     for (const e of this.sm.getBranch(upTo.id)) {
       if (e.type === "context_edit" && !later.has(e.id)) {
-        latest.set(e.targetId, e.replacement);
+        latest.set(e.targetId, e);
       }
     }
     const parts = this.#partsOf.get(target) ?? [
@@ -841,14 +893,29 @@ export class Mirror {
     return edit;
   }
 
-  /** The edit that leaves `parts` of a Durable entry, with pi's own edits. */
+  /**
+   * The edit that leaves `parts` of a Durable entry: of each part our own edit,
+   * or what another writer's newest one made of it when that came later.
+   */
   #edit(
     target: number,
     parts: readonly string[],
-    latest: ReadonlyMap<string, { content: unknown } | null>,
+    latest: ReadonlyMap<string, ContextEdit>,
   ): NativeEdit {
+    const given = this.#given.get(target);
+    const all = this.#partsOf.get(target) ?? parts;
+    const ours = (piId: string) => {
+      const edit = latest.get(piId);
+      if (!edit || !given) return edit;
+      if (/^d\d+\.e\d+$/.test(edit.id)) return undefined;
+      return (this.#editBy.get(edit.id) ?? Infinity) > given.by
+        ? edit
+        : undefined;
+    };
     const messages = parts.flatMap((piId) => {
-      const replacement = latest.get(piId);
+      const own = ours(piId);
+      if (given && !own) return partOf(given.edit, all.indexOf(piId), all);
+      const replacement = own?.replacement;
       if (replacement === null) return [];
       const source = this.sm.getEntry(piId);
       if (!source) return [];
@@ -953,7 +1020,8 @@ export class Mirror {
   }
 
   #headModel(native: number): readonly Message[] | undefined {
-    const model = this.#foreign.get("d" + native);
+    const given = this.#given.get(native)?.edit;
+    const model = given ? given.messages : this.#foreign.get("d" + native);
     return model && model.length > 0 ? model : undefined;
   }
 }
