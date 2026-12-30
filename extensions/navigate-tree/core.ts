@@ -19,7 +19,7 @@ import type {
   SessionEntry,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { anchorBlockKey, markAnchorInPayload } from "./anchor-cache.ts";
+import { anchorKeyAt, markAnchorInPayload } from "./anchor-cache.ts";
 import {
   aliasBaseKey,
   IDLE_REWIND_DEFAULT_MODE,
@@ -5190,8 +5190,10 @@ export function createNavigateTreeCore(
       const sm = ctx.sessionManager as SessionManager;
       const pending = pendingRewinds.get(sm.getSessionId());
       if (pending?.instructionSent !== true) return;
-      const entry = sm.getEntry(pending.branchPoint ?? pending.target);
-      const key = entry ? anchorBlockKey(entry) : undefined;
+      const key = anchorKeyAt(
+        sm.buildSessionProjection().entries,
+        pending.branchPoint ?? pending.target,
+      );
       if (!key) {
         pending.anchorMarker = "no-key";
         return;

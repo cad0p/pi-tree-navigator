@@ -8,6 +8,7 @@ import { describe, it } from "node:test";
 import {
   ANTHROPIC_MAX_CACHE_MARKERS,
   anchorBlockKey,
+  anchorKeyAt,
   markAnchorInPayload,
   normalizeAnthropicToolCallId,
 } from "./anchor-cache.ts";
@@ -154,6 +155,79 @@ describe("anchor cache marker (#159)", () => {
       );
       assert.equal(anchorBlockKey({ type: "label" }), undefined);
     });
+    it("a reply with calls keys on its last call (#175)", () => {
+      const content = [
+        { type: "text", text: "a" },
+        { type: "toolCall", id: "call:1" },
+        { type: "toolCall", id: "call:2" },
+      ];
+      assert.deepEqual(
+        anchorBlockKey({
+          type: "message",
+          message: { role: "assistant", content },
+        }),
+        { kind: "toolUse", toolUseId: "call_2" },
+      );
+      for (const stopReason of ["error", "aborted"]) {
+        assert.equal(
+          anchorBlockKey({
+            type: "message",
+            message: { role: "assistant", content, stopReason },
+          }),
+          undefined,
+        );
+      }
+    });
+  });
+
+  describe("anchorKeyAt (#175)", () => {
+    const sent = (id: string, role: string, content: unknown) => {
+      const message = { role, content };
+      return {
+        sourceEntry: { id, type: "message", message },
+        messages: [message],
+      };
+    };
+    const unseen = (id: string) => ({
+      sourceEntry: { id, type: "custom" },
+      messages: [],
+    });
+
+    it("walks back from entries without a block to the last one with it", () => {
+      const entries = [
+        sent("u1", "user", "first prompt"),
+        sent("empty", "user", [{ type: "text", text: "" }]),
+        sent("system", "system", "prompt"),
+        unseen("c1"),
+        sent("a1", "assistant", [{ type: "text", text: "a" }]),
+      ];
+      assert.deepEqual(anchorKeyAt(entries, "c1"), {
+        kind: "text",
+        text: "first prompt",
+        match: "exact",
+      });
+      assert.equal(anchorKeyAt(entries.slice(1), "c1"), undefined);
+      assert.equal(anchorKeyAt(entries, "elsewhere"), undefined);
+    });
+
+    it("the same text behind the branch point doesn't take the marker", () => {
+      const key = anchorKeyAt(
+        [
+          sent("u1", "user", "go on"),
+          unseen("c1"),
+          sent("a1", "assistant", [{ type: "text", text: "a" }]),
+          sent("u2", "user", "go on"),
+        ],
+        "c1",
+      );
+      assert.ok(key);
+      const p = payload();
+      p.messages[0].content = "go on";
+      p.messages[3] = { role: "user", content: "go on" };
+      const r = markAnchorInPayload(p, key);
+      assert.ok(r.placed);
+      assert.equal(r.messageIndex, 0);
+    });
   });
 
   describe("markAnchorInPayload", () => {
@@ -236,6 +310,15 @@ describe("anchor cache marker (#159)", () => {
       });
       assert.ok(r.placed);
       assert.equal(r.messageIndex, 3);
+    });
+
+    it("a tool call block takes the marker", () => {
+      const r = markAnchorInPayload(payload(), {
+        kind: "toolUse",
+        toolUseId: "toolu_anchor",
+      });
+      assert.ok(r.placed);
+      assert.equal(r.messageIndex, 1);
     });
 
     it("contains-match finds a wrapped summary", () => {

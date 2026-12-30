@@ -28,12 +28,25 @@ export const ANTHROPIC_MAX_CACHE_MARKERS = 4;
 /** How the branch point is found in the payload. */
 export type AnchorBlockKey =
   | { kind: "toolResult"; toolUseId: string }
-  | { kind: "text"; text: string; match: "exact" | "contains" };
+  | { kind: "toolUse"; toolUseId: string }
+  | {
+      kind: "text";
+      text: string;
+      match: "exact" | "contains";
+      /** Matches behind the branch point, passed over in the search. */
+      later?: number;
+    };
 
 /** The entry shapes {@link anchorBlockKey} reads (a pi `SessionEntry`). */
 export interface AnchorEntryLike {
   type: string;
-  message?: { role?: string; content?: unknown; toolCallId?: unknown };
+  id?: string;
+  message?: {
+    role?: string;
+    content?: unknown;
+    toolCallId?: unknown;
+    stopReason?: unknown;
+  };
   content?: unknown;
   summary?: unknown;
 }
@@ -60,9 +73,19 @@ function lastText(content: unknown): string | undefined {
   return undefined;
 }
 
+function lastToolCallId(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined;
+  const call = content.findLast(
+    (block) => (block as { type?: unknown } | null)?.type === "toolCall",
+  ) as { id?: unknown } | undefined;
+  return typeof call?.id === "string" && call.id.length > 0
+    ? normalizeAnthropicToolCallId(call.id)
+    : undefined;
+}
+
 /**
- * The payload key of the rewind's branch point, or `undefined` when it has
- * no block a marker can go on (an assistant turn with only thinking).
+ * The payload key of one entry, or `undefined` when it has no block a marker
+ * can go on: the model isn't sent it, or it holds only thinking.
  */
 export function anchorBlockKey(
   entry: AnchorEntryLike,
@@ -79,6 +102,17 @@ export function anchorBlockKey(
         : undefined;
     }
     if (message?.role === "user" || message?.role === "assistant") {
+      // pi-ai leaves a failed reply out of the request.
+      if (message.stopReason === "error" || message.stopReason === "aborted") {
+        return undefined;
+      }
+      // The calls stand behind the text. pi-ai answers an open one itself, so
+      // the block is the same in both requests.
+      const toolUseId =
+        message.role === "assistant"
+          ? lastToolCallId(message.content)
+          : undefined;
+      if (toolUseId !== undefined) return { kind: "toolUse", toolUseId };
       const text = lastText(message.content);
       return text === undefined
         ? undefined
@@ -101,6 +135,57 @@ export function anchorBlockKey(
   return undefined;
 }
 
+/** An entry of pi's session projection: what the model is sent of it. */
+export interface ProjectedEntryLike {
+  readonly sourceEntry: AnchorEntryLike;
+  readonly messages: readonly unknown[];
+}
+
+function textsOf(message: unknown): string[] {
+  const { role, content, summary } = message as {
+    role?: unknown;
+    content?: unknown;
+    summary?: unknown;
+  };
+  // A result's text is inside its tool_result block.
+  if (role === "toolResult" || role === "system") return [];
+  if (typeof summary === "string") return [summary];
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((block) =>
+    block?.type === "text" && typeof block.text === "string"
+      ? [block.text]
+      : [],
+  );
+}
+
+/**
+ * The payload key of the last block the model is sent up to `branchPoint`
+ * (#175). The branch point itself can be an entry the model never sees: the
+ * `start` anchor sits on whatever came last before the first reply, and that
+ * is often an extension's own entry or, in Pi Roam, the system prompt.
+ */
+export function anchorKeyAt(
+  entries: readonly ProjectedEntryLike[],
+  branchPoint: string,
+): AnchorBlockKey | undefined {
+  const at = entries.findIndex((e) => e.sourceEntry.id === branchPoint);
+  for (let i = at; i >= 0; i--) {
+    const { sourceEntry, messages } = entries[i];
+    const key = messages.length > 0 ? anchorBlockKey(sourceEntry) : undefined;
+    if (!key) continue;
+    if (key.kind !== "text") return key;
+    const later = entries
+      .slice(i + 1)
+      .flatMap((e) => e.messages.flatMap(textsOf))
+      .filter((text) =>
+        key.match === "exact" ? text === key.text : text.includes(key.text),
+      ).length;
+    return later > 0 ? { ...key, later } : key;
+  }
+  return undefined;
+}
+
 type Block = Record<string, unknown>;
 type Message = { role?: unknown; content?: unknown };
 
@@ -111,6 +196,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function blockMatches(block: Block, key: AnchorBlockKey): boolean {
   if (key.kind === "toolResult") {
     return block.type === "tool_result" && block.tool_use_id === key.toolUseId;
+  }
+  if (key.kind === "toolUse") {
+    return block.type === "tool_use" && block.id === key.toolUseId;
   }
   if (block.type !== "text" || typeof block.text !== "string") return false;
   return key.match === "exact"
@@ -176,12 +264,14 @@ export function markAnchorInPayload(
   if (markers.length === 0) return { placed: false, reason: "caching-off" };
 
   let at: { message: number; block: number } | undefined;
+  let later = key.kind === "text" ? (key.later ?? 0) : 0;
   for (let m = messages.length - 2; m >= 0 && !at; m--) {
     const content = messages[m].content;
     if (typeof content === "string") {
       if (
         key.kind === "text" &&
-        blockMatches({ type: "text", text: content }, key)
+        blockMatches({ type: "text", text: content }, key) &&
+        later-- <= 0
       ) {
         at = { message: m, block: -1 };
       }
@@ -189,7 +279,11 @@ export function markAnchorInPayload(
     }
     if (!Array.isArray(content)) continue;
     for (let b = content.length - 1; b >= 0; b--) {
-      if (isRecord(content[b]) && blockMatches(content[b] as Block, key)) {
+      if (
+        isRecord(content[b]) &&
+        blockMatches(content[b] as Block, key) &&
+        later-- <= 0
+      ) {
         at = { message: m, block: b };
         break;
       }
