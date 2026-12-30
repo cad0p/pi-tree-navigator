@@ -739,6 +739,8 @@ describe("a person in the tree", () => {
       part = list(bash, tool("read", "three"));
       await talk(opened, 2, 2);
       assert.deepEqual(requests.at(-1)?.slice(0, after.length), after);
+      // Closing may cut off the end of the run, which is a line of its own.
+      assert.deepEqual(opened.logs, []);
       await opened.close();
       const again = await open(storage, undefined, options);
       await talk(again, 3, 3);
@@ -746,6 +748,7 @@ describe("a person in the tree", () => {
       assert.deepEqual(later.slice(0, after.length), after);
 
       // A second rewind to the start: the same front once more.
+      assert.deepEqual(again.logs, []);
       if (!stays) return;
       const second = await rewound(again, "start", "again");
       assert.deepEqual(second.after.slice(0, 2), summary.slice(0, 2));
@@ -759,7 +762,7 @@ describe("a person in the tree", () => {
         third.summary.slice(0, at + 1),
       );
       assert.match(third.after.map(words).join(), /### read\nfour/);
-      assert.deepEqual([...opened.logs, ...again.logs], []);
+      assert.deepEqual(again.logs, []);
     });
   }
 
