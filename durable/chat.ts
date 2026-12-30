@@ -366,6 +366,8 @@ export class Chat {
   #timers = 0;
   /** When the idle rewind is due, while its timer runs in this process. */
   #idleDue: number | undefined;
+  /** When the live idle timer ends that isn't stored, because no rewind could come of it. */
+  #idleUnstored: number | undefined;
   /** A run ended in this process, so the core has armed what there is to arm. */
   #settledHere = false;
   /** The folder's own tree-navigator.json, as the core last loaded it. */
@@ -554,16 +556,20 @@ export class Chat {
 
   /**
    * A timer that knows, when it fires, whether the chat is at work. One that no rewind can come of isn't stored: the app
-   * would start a chat nobody has open for nothing.
+   * would start a chat nobody has open for nothing. Naming an entry can change that, so `setLabel` stores it after all.
    */
   #setTimer(fn: () => void, ms: number, mayRewind = true): { clear(): void } {
     let live = true;
     this.#timers++;
     const first = !this.#confirming;
     if (first && mayRewind) this.#idleDue = Date.now() + ms;
+    else if (first) this.#idleUnstored = Date.now() + ms;
     const done = () => {
       if (live) this.#timers--;
-      if (live && first) this.#idleDue = undefined;
+      if (live && first) {
+        this.#idleDue = undefined;
+        this.#idleUnstored = undefined;
+      }
       live = false;
     };
     if (first && this.#resumed) ms = 0;
@@ -632,15 +638,9 @@ export class Chat {
         return undefined;
       }
       await this.#sync(door);
-      const reply = this.#lastReply()?.entry.message;
-      const model = this.#model;
-      if (!reply || !model) return undefined;
-      await this.#readFolderWait();
-      const { maxBackgroundWait: wait } = this.#waitPolicy({
-        cwd: this.#mirror.sm.getCwd(),
-        model,
-      }).policy;
-      const due = reply.timestamp + wait * MINUTE_MS;
+      const last = await this.#idleSinceReply();
+      if (!last) return undefined;
+      const { reply, model, wait, due } = last;
       if (due > now) return due;
       const cold = cacheExpired({
         now,
@@ -657,6 +657,19 @@ export class Chat {
       await this.#emit("agent_settled", { aborted: false });
       return undefined;
     });
+  }
+
+  /** The idle rewind's moment counted from the last reply, for a process that didn't see it come. */
+  async #idleSinceReply() {
+    const reply = this.#lastReply()?.entry.message;
+    const model = this.#model;
+    if (!reply || !model) return undefined;
+    await this.#readFolderWait();
+    const { maxBackgroundWait: wait } = this.#waitPolicy({
+      cwd: this.#mirror.sm.getCwd(),
+      model,
+    }).policy;
+    return { reply, model, wait, due: reply.timestamp + wait * MINUTE_MS };
   }
 
   /** The core loads tree-navigator.json when a session starts: true when the folder's is another one since. */
@@ -1456,14 +1469,30 @@ export class Chat {
   }
 
   /** Name an entry, or take its name away. */
-  setLabel(id: string, label: string | undefined): Promise<boolean> {
-    return this.#locked(async () => {
+  async setLabel(id: string, label: string | undefined): Promise<boolean> {
+    const named = await this.#locked(async () => {
       await this.#refresh();
       const { sm } = this.#mirror;
       if (!sm.getEntry(id)) return false;
       sm.appendLabelChange(id, label);
       await this.#saveOutside();
       return true;
+    });
+    if (named && label) void this.#storeAfterAll();
+    return named;
+  }
+
+  /** An entry got a name, perhaps the anchor the chat had none of: an idle timer that wasn't stored is, if its time is still to come. */
+  #storeAfterAll() {
+    return this.#safely("storing the idle timer", async () => {
+      let due = this.#idleUnstored;
+      if (due !== undefined) {
+        this.#idleUnstored = undefined;
+        this.#idleDue = due;
+      } else if (!this.#settledHere && !this.#running) {
+        due = (await this.#idleSinceReply())?.due;
+      }
+      if (due !== undefined && due > Date.now()) void this.#store(due);
     });
   }
 
