@@ -5190,6 +5190,11 @@ export function createNavigateTreeCore(
       const sm = ctx.sessionManager as SessionManager;
       const pending = pendingRewinds.get(sm.getSessionId());
       if (pending?.instructionSent !== true) return;
+      const branchPoint = pending.branchPoint ?? pending.target;
+      // Pi Roam may change the kept part's end after the rewind.
+      const { keptUntil } = event as {
+        keptUntil?: (branchPoint: string) => string;
+      };
       const { entries } = sm.buildSessionProjection();
       // The summary request ends at its instruction; a steer may stand behind.
       const instruction = entries.findLastIndex(
@@ -5199,7 +5204,7 @@ export function createNavigateTreeCore(
       );
       const key = anchorKeyAt(
         instruction < 0 ? entries : entries.slice(0, instruction + 1),
-        pending.branchPoint ?? pending.target,
+        keptUntil?.(branchPoint) ?? branchPoint,
       );
       if (!key) {
         pending.anchorMarker = "no-key";

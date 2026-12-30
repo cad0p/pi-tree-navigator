@@ -472,7 +472,7 @@ describe("a person in the tree", () => {
     assert.deepEqual(opened.logs, []);
   });
 
-  it("puts a change of the system prompt in front after the agent's rewind, and only then", async () => {
+  it("puts a change of the system prompt in front after a rewind that doesn't say it stays", async () => {
     let part = "one";
     const opened = await open(undefined, undefined, { part: () => part });
     const { root, script, requests } = opened;
@@ -547,6 +547,78 @@ describe("a person in the tree", () => {
     assert.deepEqual(requests.at(-1)?.slice(0, second.length), second);
     assert.deepEqual(opened.logs, []);
   });
+
+  for (const { size, stays } of [
+    { size: "small", stays: true },
+    { size: "large", stays: false },
+  ]) {
+    it(`puts a ${size} change of the system prompt ${stays ? "before the last kept reply" : "in front"} after the agent's rewind`, async () => {
+      let part = "one";
+      const storage = kept(new MemoryStorage());
+      const options = { part: () => part };
+      const opened = await open(storage, undefined, options);
+      const { root, script, requests } = opened;
+      const parts = (messages: readonly Message[]) =>
+        messages.flatMap((message, at) =>
+          message.role === "system"
+            ? [[at, message.sections?.part?.match(/one|two|three/)?.[0]]]
+            : [],
+        );
+      script(
+        fauxAssistantMessage(
+          fauxToolCall("navigate_tree", { action: "anchor", name: "work" }),
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("anchored"),
+      );
+      await say(root, "the first task");
+      part = stays ? "two" : `two ${"filler ".repeat(6_000)}`;
+      script(
+        fauxAssistantMessage(
+          fauxToolCall("navigate_tree", {
+            action: "rewind",
+            rewindTo: "work",
+            newLabel: "after",
+            summaryFocus: "the last instruction, what is done, what is left",
+          }),
+          { stopReason: "toolUse" },
+        ),
+        // A real provider shows each body before it goes out.
+        async (_ctx, streamOptions, _state, model) => {
+          await streamOptions?.onPayload?.({ messages: [] }, model);
+          return fauxAssistantMessage("## Goal\nShip it.");
+        },
+        fauxAssistantMessage("done"),
+      );
+      await say(root, `the last request ${"filler ".repeat(6_000)}`);
+      const [summary = [], after = []] = requests.slice(-2);
+      const change = after.findLastIndex((m) => m.role === "assistant") - 1;
+      assert.deepEqual(
+        parts(after),
+        stays
+          ? [
+              [0, "one"],
+              [change, "two"],
+            ]
+          : [[0, "two"]],
+      );
+      if (stays) {
+        assert.deepEqual(after.slice(0, change), summary.slice(0, change));
+      }
+      assert.match(words(after.at(-1) as Message), /^\[rewind to 'work'/);
+
+      // The next requests begin with the same messages, after a restart too.
+      part = "three";
+      await talk(opened, 1, 1);
+      assert.deepEqual(requests.at(-1)?.slice(0, after.length), after);
+      assert.deepEqual(opened.logs, []);
+      await opened.close();
+      const again = await open(storage, undefined, options);
+      await talk(again, 2, 2);
+      assert.deepEqual(again.requests.at(-1)?.slice(0, after.length), after);
+      assert.deepEqual(again.logs, []);
+    });
+  }
 
   it("summarizes the branch it leaves when asked", async () => {
     const storage = kept(new MemoryStorage());
