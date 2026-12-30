@@ -72,6 +72,8 @@ export interface NativeView {
   readonly entries: readonly NativeEntry[];
   /** In the order of `entries`. */
   readonly contributions: readonly (readonly Message[])[];
+  /** All of them as they go out, a tool's results behind its call. */
+  readonly messages: readonly Message[];
 }
 
 /** pi-durable's EntryDraft. */
@@ -133,11 +135,15 @@ export interface Move {
 type PiEntry = SessionEntry & Record<string, unknown>;
 type RawManager = { _appendEntry(entry: PiEntry): void };
 
-/** Kept in the jump's own entry: every later request must place the change alike. */
-const PROMPT_STAYS = "promptStays";
+/** Kept in the jump's own entry: every later request must start alike. */
+const PROMPT_FRONT = "promptFront";
 
-export function promptStays(entry: { readonly details?: unknown }): boolean {
-  return record(entry.details)?.[PROMPT_STAYS] === true;
+/** The Durable entries whose system messages lead the request after this jump. */
+export function promptFront(entry: {
+  readonly details?: unknown;
+}): readonly number[] | undefined {
+  const front = record(entry.details)?.[PROMPT_FRONT];
+  return Array.isArray(front) && front.length > 0 ? front : undefined;
 }
 
 const OWN = new Set<string>(Object.values(KINDS));
@@ -286,21 +292,21 @@ export class Mirror {
     kit: MirrorKit,
     cwd: string,
     id: string,
-    /** Whether a rewind to this entry leaves the front of the request as it is. */
-    staysAt: (branchPoint: string) => boolean = () => false,
+    /** The entries that lead the request after a rewind to this one (`promptFront`). */
+    frontAt: (branchPoint: string) => readonly number[] | undefined = () =>
+      undefined,
   ) {
     this.#kit = kit;
     this.sm = kit.createSession(cwd, id);
     const raw = this.sm as unknown as RawManager;
     const append = raw._appendEntry;
     raw._appendEntry = (entry) => {
-      if (
-        !this.#replaying &&
-        entry.type === "branch_summary" &&
-        entry.parentId &&
-        staysAt(entry.parentId)
-      ) {
-        entry.details = { ...record(entry.details), [PROMPT_STAYS]: true };
+      const front =
+        !this.#replaying && entry.type === "branch_summary" && entry.parentId
+          ? frontAt(entry.parentId)
+          : undefined;
+      if (front) {
+        entry.details = { ...record(entry.details), [PROMPT_FRONT]: front };
       }
       append.call(this.sm, entry);
       if (!this.#replaying) {
@@ -328,6 +334,17 @@ export class Mirror {
   /** The Durable entry behind a pi entry. */
   nativeOf(piId: string): number | undefined {
     return this.#nativeOf.get(piId);
+  }
+
+  /** The system message of a Durable entry, also of one the chat has left. */
+  systemOf(native: number): Message | undefined {
+    for (const id of this.#partsOf.get(native) ?? []) {
+      const entry = this.sm.getEntry(id);
+      if (entry?.type === "message" && entry.message.role === "system") {
+        return entry.message;
+      }
+    }
+    return undefined;
   }
 
   /** The pi entry of a Durable one, the last if there are several. */
