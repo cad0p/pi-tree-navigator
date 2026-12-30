@@ -125,6 +125,7 @@ export function bindCore(options: {
     sessionEntryToContextMessages,
     orderToolResults: (messages) => orderToolResults(messages),
     currentSystemMessage: (messages) => getCurrentSystemMessage(messages),
+    estimateTokens: (message) => estimateTokens(message),
     contextUsage,
     promptCacheLifetime,
     serializeBranch: (sm) => serializeSessionBranch(sm as PiSessionManager),

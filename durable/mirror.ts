@@ -126,6 +126,13 @@ export interface Move {
 type PiEntry = SessionEntry & Record<string, unknown>;
 type RawManager = { _appendEntry(entry: PiEntry): void };
 
+/** Kept in the jump's own entry: every later request must place the change alike. */
+const PROMPT_STAYS = "promptStays";
+
+export function promptStays(entry: { readonly details?: unknown }): boolean {
+  return record(entry.details)?.[PROMPT_STAYS] === true;
+}
+
 const OWN = new Set<string>(Object.values(KINDS));
 const EPOCH = new Date(0).toISOString();
 
@@ -233,12 +240,26 @@ export class Mirror {
   #replaying = false;
   #touched = false;
 
-  constructor(kit: MirrorKit, cwd: string, id: string) {
+  constructor(
+    kit: MirrorKit,
+    cwd: string,
+    id: string,
+    /** Whether a rewind to this entry leaves the front of the request as it is. */
+    staysAt: (branchPoint: string) => boolean = () => false,
+  ) {
     this.#kit = kit;
     this.sm = kit.createSession(cwd, id);
     const raw = this.sm as unknown as RawManager;
     const append = raw._appendEntry;
     raw._appendEntry = (entry) => {
+      if (
+        !this.#replaying &&
+        entry.type === "branch_summary" &&
+        entry.parentId &&
+        staysAt(entry.parentId)
+      ) {
+        entry.details = { ...record(entry.details), [PROMPT_STAYS]: true };
+      }
       append.call(this.sm, entry);
       if (!this.#replaying) {
         if (entry.type === "label") this.#name(entry.targetId, entry.timestamp);

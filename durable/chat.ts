@@ -62,6 +62,7 @@ import {
   type MirrorCommit,
   type MirrorKit,
   type NativeEntry,
+  promptStays,
   TURN_CALL_PREFIX,
 } from "./mirror.ts";
 import type { MoveHold } from "./move-task.ts";
@@ -81,6 +82,7 @@ export interface ChatKit extends MirrorKit {
   orderToolResults(messages: Message[]): Message[];
   /** All system messages as one, with what holds after the last of them. */
   currentSystemMessage(messages: Message[]): Message | undefined;
+  estimateTokens(message: Message): number;
   contextUsage(sm: SessionManager, model: Model<Api>): ContextUsage | undefined;
   /** pi's session file of a branch. */
   serializeBranch(
@@ -243,33 +245,56 @@ function drawCalls(
  * A jump back leaves out changes of the system prompt, so the app appends them
  * again. Anthropic gets a change only before the next reply, wherever it stands
  * since the last one: after a jump that is after the words the agent must act
- * on. So a change between the replies around a jump goes into the leading
- * message, with every change before it. That costs the prompt cache once for
- * each such jump; until the next one, later changes stay in place and every
- * request starts with the same messages.
+ * on. So the change goes to one of two places, given by `jumps`:
+ *
+ * - right before the last kept reply (true): the request still starts with what
+ *   was kept before that reply, and the prompt cache holds;
+ * - into the leading message, with every change before it (false): what was kept
+ *   is paid for once more, but the change goes out only once.
+ *
+ * Until the next jump, later changes stay in place and every request starts
+ * with the same messages.
  */
-function systemFirst(
+export function placeSystem(
   messages: Message[],
-  jumps: ReadonlySet<Message>,
+  jumps: ReadonlyMap<Message, boolean>,
   kit: Pick<ChatKit, "currentSystemMessage">,
 ): Message[] {
+  const out = messages.slice(0, 1);
+  /** Where the last reply stands in `out`. */
+  let reply = 0;
+  /** Everything before this goes into the leading message. */
   let end = 0;
-  let jumped = false;
-  let changed = false;
+  let stays: boolean | undefined;
+  let changes: Message[] = [];
   for (let at = 1; at <= messages.length; at++) {
     const message = messages[at];
     if (!message || message.role === "assistant") {
-      if (jumped && changed) end = at;
-      jumped = false;
-      changed = false;
-    } else if (message.role === "system") changed = true;
-    else if (jumps.has(message)) jumped = true;
+      if (stays !== undefined && changes.length > 0) {
+        if (stays && reply > 0) {
+          for (const change of changes) out.splice(out.indexOf(change), 1);
+          out.splice(reply, 0, ...changes);
+        } else end = out.length;
+      }
+      stays = undefined;
+      changes = [];
+      if (message) reply = out.length;
+    } else if (message.role === "system") changes.push(message);
+    else stays = jumps.get(message) ?? stays;
+    if (message) out.push(message);
   }
-  const head = end > 0 && kit.currentSystemMessage(messages.slice(0, end));
-  if (!head) return messages;
-  const rest = messages.filter((m, at) => at >= end || m.role !== "system");
-  return [head, ...rest];
+  const head = end > 0 && kit.currentSystemMessage(out.slice(0, end));
+  if (!head) return out;
+  return [head, ...out.filter((m, at) => at >= end || m.role !== "system")];
 }
+
+/**
+ * How many times larger than the change the kept part must be for the change to
+ * go before the last kept reply. Each later request then reads the old text and
+ * the new one from the cache: at this size it takes 35 to 70 requests, by the
+ * model's prices, until that costs more than paying for the kept part once.
+ */
+const KEPT_PER_CHANGE = 3;
 
 /** How often a move starts over when another entry of ours came first. */
 const MOVE_TRIES = 3;
@@ -295,6 +320,14 @@ export function cacheExpired(at: {
   const { processStartedAt: started } = at;
   if (started !== undefined && started <= at.repliedAt) return false;
   return at.now - at.repliedAt > at.lifetimeMs + LATE_MS;
+}
+
+/** What the last request held of one pi entry. */
+interface Sent {
+  readonly id: string;
+  readonly messages: readonly Message[];
+  /** Of a jump back: whether the front stays (`placeSystem`). */
+  readonly jump: boolean | undefined;
 }
 
 export class Chat {
@@ -348,13 +381,21 @@ export class Chat {
   /** The core sets its second, short timer while its first one fires. */
   #confirming = false;
   #tail: Promise<unknown> = Promise.resolve();
+  #sent: readonly Sent[] = [];
+  /** The branch point whose rewind leaves the front as it is. */
+  #staysAt: string | undefined;
   lastUsed = Date.now();
 
   constructor(host: TreeHost, kit: ChatKit, id: number, cwd: string) {
     this.id = id;
     this.#host = host;
     this.#kit = kit;
-    this.#mirror = new Mirror(kit, cwd, `c${id}`);
+    this.#mirror = new Mirror(
+      kit,
+      cwd,
+      `c${id}`,
+      (branchPoint) => branchPoint === this.#staysAt,
+    );
     this.#core = createNavigateTreeCore(this.#api(), (n) => host.readEnv(n), {
       loadBackgroundWork: async () => ({
         readBackgroundWorkPolicy: (options) => this.#waitPolicy(options),
@@ -880,7 +921,7 @@ export class Chat {
 
   /**
    * The core's context as provider messages, the system messages in place but
-   * for a jump back (`systemFirst`).
+   * for a jump back (`placeSystem`).
    */
   #request(context: readonly Message[]): Message[] {
     const { entries } = this.#mirror.sm.buildSessionProjection();
@@ -889,38 +930,91 @@ export class Chat {
     const cut =
       entries.flatMap((e) => e.messages).filter((m) => m.role !== "system")
         .length > context.length;
-    const out: Message[] = [];
-    const jumps = new Set<Message>();
+    const sent: Sent[] = [];
     let at = 0;
     for (const { sourceEntry, messages } of entries) {
       if (cut && at >= context.length) break;
       // Another writer's compaction goes out in the app's own words.
       const foreign = this.#mirror.foreignMessages(sourceEntry.id);
-      for (const message of messages) {
-        if (message.role === "system") {
-          out.push(message as Message);
-          continue;
-        }
+      const own = messages.flatMap((message) => {
+        if (message.role === "system") return [message as Message];
         const next = context[at++];
-        const sent = foreign ?? this.#kit.convertToLlm([next] as never[]);
-        if (sourceEntry.type === "branch_summary") {
-          for (const each of sent) jumps.add(each);
-        }
-        out.push(...sent);
-      }
+        return foreign ?? this.#kit.convertToLlm([next] as never[]);
+      });
+      sent.push({
+        id: sourceEntry.id,
+        messages: own.filter(
+          (m) => m.role !== "assistant" || !EXCLUDED.has(m.stopReason),
+        ),
+        jump:
+          sourceEntry.type === "branch_summary"
+            ? promptStays(sourceEntry)
+            : undefined,
+      });
     }
-    const kept = this.#kit.orderToolResults(
-      out.filter((m) => m.role !== "assistant" || !EXCLUDED.has(m.stopReason)),
-    );
+    this.#sent = sent;
+    return this.#arrange(sent);
+  }
+
+  #arrange(sent: readonly Sent[]): Message[] {
+    const kept = this.#kit.orderToolResults(sent.flatMap((e) => e.messages));
     const system = kept.findIndex((m) => m.role === "system");
     if (system > 0) kept.unshift(...kept.splice(system, 1));
-    return systemFirst(kept, jumps, this.#kit);
+    const jumps = new Map<Message, boolean>();
+    for (const { messages, jump } of sent) {
+      if (jump === undefined) continue;
+      for (const m of messages) if (m.role !== "system") jumps.set(m, jump);
+    }
+    return placeSystem(kept, jumps, this.#kit);
+  }
+
+  /**
+   * The last entry the request after a rewind to `branchPoint` shares with
+   * this one: `branchPoint`, or the one before the last kept reply when a
+   * change of the system prompt will go there. The jump then says so.
+   */
+  #keptUntil(branchPoint: string): string {
+    const sent = this.#sent;
+    const at = sent.findIndex((e) => e.id === branchPoint);
+    const kept = sent.slice(0, at + 1);
+    const change = new Map<string, unknown>();
+    for (const { messages } of sent.slice(at + 1)) {
+      for (const m of messages) {
+        if (m.role !== "system") continue;
+        for (const [key, text] of Object.entries(m.sections ?? {})) {
+          change.set(key, text);
+        }
+      }
+    }
+    const reply = kept.findLastIndex((e) =>
+      e.messages.some((m) => m.role === "assistant"),
+    );
+    if (at < 0 || reply < 1 || change.size === 0) return branchPoint;
+    // An earlier jump that is left out now may have changed the front.
+    const front = JSON.stringify(this.#arrange(sent)[0]);
+    if (front !== JSON.stringify(this.#arrange(kept)[0])) return branchPoint;
+    const before = kept.slice(0, reply).flatMap((e) => e.messages);
+    const size = before.reduce((n, m) => n + this.#tokens(m), 0);
+    const changed = JSON.stringify([...change]).length / 4;
+    if (size < KEPT_PER_CHANGE * changed) return branchPoint;
+    this.#staysAt = branchPoint;
+    return (kept[reply - 1] as Sent).id;
+  }
+
+  #tokens(message: Message): number {
+    return message.role === "system"
+      ? JSON.stringify([message.content, message.sections]).length / 4
+      : this.#kit.estimateTokens(message);
   }
 
   /** The body to send instead, or undefined. */
   beforeProviderRequest(payload: unknown): Promise<unknown> {
     return this.#safely("marking the anchor", async () => {
-      const event = { payload };
+      this.#staysAt = undefined;
+      const event = {
+        payload,
+        keptUntil: (branchPoint: string) => this.#keptUntil(branchPoint),
+      };
       await this.#emit("before_provider_request", event);
       return event.payload === payload ? undefined : event.payload;
     });
