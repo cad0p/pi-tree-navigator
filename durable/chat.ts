@@ -984,6 +984,12 @@ export class Chat {
         for (const [key, text] of Object.entries(m.sections ?? {})) {
           change.set(key, text);
         }
+        for (const tool of [
+          ...(m.toolsRemoved ?? []),
+          ...(m.toolsAdded ?? []),
+        ]) {
+          change.set(`tool ${tool.name}`, tool);
+        }
       }
     }
     const reply = kept.findLastIndex((e) =>
@@ -1003,7 +1009,8 @@ export class Chat {
 
   #tokens(message: Message): number {
     return message.role === "system"
-      ? JSON.stringify([message.content, message.sections]).length / 4
+      ? JSON.stringify([message.content, message.sections, message.toolsAdded])
+          .length / 4
       : this.#kit.estimateTokens(message);
   }
 
