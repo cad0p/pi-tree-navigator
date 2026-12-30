@@ -9,7 +9,10 @@ import { createModels, type Message } from "@earendil-works/pi-ai";
 import {
   type Conversation,
   createRegistry,
+  type Extension,
+  GenerationTask,
   Harness,
+  hook,
   InboxDoc,
   LiveDoc,
   type Storage,
@@ -61,6 +64,10 @@ async function open(
     tool?: ToolRegistration;
     /** A part of the system prompt, asked for at every request. */
     part?: () => string;
+    /** The model takes a change of the system prompt where it stands. */
+    inPlace?: boolean;
+    /** Another extension that changes what goes out, before this one or after. */
+    other?: { extension: Extension; first: boolean };
   } = {},
 ) {
   const agentDir = mkdtempSync(join(tmpdir(), "tree-"));
@@ -82,6 +89,11 @@ async function open(
       },
     ],
   });
+  if (more.inPlace) {
+    Object.assign(faux.getModel(), {
+      compat: { supportsMidConvoSystemMessages: true },
+    });
+  }
   const models = createModels();
   models.setProvider(faux.provider);
   const requests: Message[][] = [];
@@ -112,7 +124,9 @@ async function open(
     bindCore({ agentDir, settings }),
   );
   const registry = createRegistry();
+  if (more.other?.first) registry.install(more.other.extension);
   registry.install(tree.extension);
+  if (more.other?.first === false) registry.install(more.other.extension);
   if (more.tool) registry.install({ name: "script", tools: [more.tool] });
   if (more.part) {
     registry.install({
@@ -656,75 +670,127 @@ describe("a person in the tree", () => {
     assert.deepEqual(opened.logs, []);
   });
 
+  /** The agent rewinds to `to`; the summary request, and the first one after it. */
+  async function rewound(
+    { root, script, requests }: Opened,
+    to: string,
+    label: string,
+  ) {
+    script(
+      fauxAssistantMessage(
+        fauxToolCall("navigate_tree", {
+          action: "rewind",
+          rewindTo: to,
+          newLabel: label,
+          summaryFocus: "the last instruction, what is done, what is left",
+        }),
+        { stopReason: "toolUse" },
+      ),
+      // A real provider shows each body before it goes out.
+      async (_ctx, streamOptions, _state, model) => {
+        await streamOptions?.onPayload?.({ messages: [] }, model);
+        return fauxAssistantMessage("## Goal\nShip it.");
+      },
+      fauxAssistantMessage("done"),
+    );
+    await say(root, `the last request ${"filler ".repeat(6_000)}`);
+    const [summary = [], after = []] = requests.slice(-2);
+    return { summary, after };
+  }
+
+  const tool = (name: string, text: string) => `### ${name}\n${text}`;
+  const filler = "filler ".repeat(400);
+
   for (const { size, stays } of [
     { size: "small", stays: true },
     { size: "large", stays: false },
   ]) {
-    it(`puts a ${size} change of the system prompt ${stays ? "before the last kept reply" : "in front"} after the agent's rewind`, async () => {
-      let part = "one";
+    it(`${stays ? "leaves the system prompt as it is" : "puts the change in front"} after a rewind to the start when a ${size} part of it has changed`, async () => {
+      const list = (...parts: string[]) => parts.join("\n\n");
+      const bash = tool("bash", filler);
+      let part = list(tool("read", "one"), bash);
       const storage = kept(new MemoryStorage());
-      const options = { part: () => part };
+      const options = { part: () => part, inPlace: true };
       const opened = await open(storage, undefined, options);
-      const { root, script, requests } = opened;
-      const parts = (messages: readonly Message[]) =>
-        messages.flatMap((message, at) =>
-          message.role === "system"
-            ? [[at, message.sections?.part?.match(/one|two|three/)?.[0]]]
-            : [],
-        );
-      script(
-        fauxAssistantMessage(
-          fauxToolCall("navigate_tree", { action: "anchor", name: "work" }),
-          { stopReason: "toolUse" },
-        ),
-        fauxAssistantMessage("anchored"),
-      );
-      await say(root, "the first task");
-      part = stays ? "two" : `two ${"filler ".repeat(6_000)}`;
-      script(
-        fauxAssistantMessage(
-          fauxToolCall("navigate_tree", {
-            action: "rewind",
-            rewindTo: "work",
-            newLabel: "after",
-            summaryFocus: "the last instruction, what is done, what is left",
-          }),
-          { stopReason: "toolUse" },
-        ),
-        // A real provider shows each body before it goes out.
-        async (_ctx, streamOptions, _state, model) => {
-          await streamOptions?.onPayload?.({ messages: [] }, model);
-          return fauxAssistantMessage("## Goal\nShip it.");
-        },
-        fauxAssistantMessage("done"),
-      );
-      await say(root, `the last request ${"filler ".repeat(6_000)}`);
-      const [summary = [], after = []] = requests.slice(-2);
-      const change = after.findLastIndex((m) => m.role === "assistant") - 1;
-      assert.deepEqual(
-        parts(after),
-        stays
-          ? [
-              [0, "one"],
-              [change, "two"],
-            ]
-          : [[0, "two"]],
-      );
+      const { requests } = opened;
+      await talk(opened, 1, 1);
+      const more = stays ? "" : "filler ".repeat(6_000);
+      part = list(bash, tool("read", `two ${more}`));
+      const { summary, after } = await rewound(opened, "start", "after");
+      const texts = after.map(words);
+      const change = texts.findIndex((t) => t.startsWith("[The system prompt"));
       if (stays) {
-        assert.deepEqual(after.slice(0, change), summary.slice(0, change));
+        // The front, and the first question.
+        assert.deepEqual(after.slice(0, 2), summary.slice(0, 2));
+        assert.equal(after.filter((m) => m.role === "system").length, 1);
+        assert.match(texts[change - 1] ?? "", /Ship it/);
+        assert.match(texts[change] ?? "", /### read\ntwo/);
+        assert.doesNotMatch(texts[change] ?? "", /### bash/);
+      } else {
+        assert.equal(change, -1);
+        assert.match(
+          after[0]?.role === "system" ? (after[0].sections?.part ?? "") : "",
+          /### read\ntwo/,
+        );
       }
-      assert.match(words(after.at(-1) as Message), /^\[rewind to 'work'/);
+      assert.match(texts.at(-1) ?? "", /^\[rewind to 'start'/);
 
       // The next requests begin with the same messages, after a restart too.
-      part = "three";
-      await talk(opened, 1, 1);
+      part = list(bash, tool("read", "three"));
+      await talk(opened, 2, 2);
       assert.deepEqual(requests.at(-1)?.slice(0, after.length), after);
-      assert.deepEqual(opened.logs, []);
       await opened.close();
       const again = await open(storage, undefined, options);
-      await talk(again, 2, 2);
-      assert.deepEqual(again.requests.at(-1)?.slice(0, after.length), after);
-      assert.deepEqual(again.logs, []);
+      await talk(again, 3, 3);
+      const later = again.requests.at(-1) ?? [];
+      assert.deepEqual(later.slice(0, after.length), after);
+
+      // A second rewind to the start: the same front once more.
+      if (!stays) return;
+      const second = await rewound(again, "start", "again");
+      assert.deepEqual(second.after.slice(0, 2), summary.slice(0, 2));
+      assert.match(second.after.map(words).join(), /### read\nthree/);
+      // And one to the first summary's successor keeps that summary too.
+      part = list(bash, tool("read", "four"));
+      const third = await rewound(again, "again", "last");
+      const at = third.after.findIndex((m) => /Ship it/.test(words(m)));
+      assert.deepEqual(
+        third.after.slice(0, at + 1),
+        third.summary.slice(0, at + 1),
+      );
+      assert.match(third.after.map(words).join(), /### read\nfour/);
+      assert.deepEqual([...opened.logs, ...again.logs], []);
+    });
+  }
+
+  for (const first of [true, false]) {
+    it(`leaves what a hook ${first ? "before" : "after"} it changed in the request`, async () => {
+      const extension: Extension = {
+        name: "words",
+        hooks: [
+          hook(GenerationTask, {
+            beforeRequest: ({ messages }) => ({
+              messages: messages.map((m) =>
+                m.role === "user" && words(m).startsWith("q")
+                  ? { ...m, content: `Pier: ${words(m)}` }
+                  : m,
+              ),
+            }),
+          }),
+        ],
+      };
+      const opened = await open(undefined, undefined, {
+        inPlace: true,
+        other: { extension, first },
+      });
+      await talk(opened, 1, 1);
+      const { after } = await rewound(opened, "start", "after");
+      assert.equal(words(after[1] as Message), "Pier: q1");
+      await talk(opened, 2, 2);
+      const request = opened.requests.at(-1) ?? [];
+      assert.equal(words(request[1] as Message), "Pier: q1");
+      assert.equal(words(request.at(-1) as Message), "Pier: q2");
+      assert.deepEqual(opened.logs, []);
     });
   }
 

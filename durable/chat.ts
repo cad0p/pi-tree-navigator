@@ -63,11 +63,18 @@ import {
   type MirrorKit,
   type NativeEntry,
   type NativeView,
-  promptStays,
+  promptFront,
   realMessage,
   TURN_CALL_PREFIX,
 } from "./mirror.ts";
 import type { MoveHold } from "./move-task.ts";
+import {
+  changesOf,
+  type Front,
+  type Placed,
+  placeSystem,
+  same as sameMessage,
+} from "./prompt-front.ts";
 import {
   copyText,
   moveLine,
@@ -185,8 +192,8 @@ export interface TaskDoor {
 
 /** The same in a request's hook. */
 export interface RequestDoor extends TaskDoor {
-  /** The chat up to an entry, as the app itself reads it for the model. */
-  read(at: number): Promise<NativeView>;
+  /** The chat, up to an entry or whole, as the app itself reads it for the model. */
+  read(at?: number): Promise<NativeView>;
 }
 
 export interface ToolAnswer {
@@ -250,57 +257,11 @@ function drawCalls(
 }
 
 /**
- * A jump back leaves out changes of the system prompt, so the app appends them
- * again. Anthropic gets a change only before the next reply, wherever it stands
- * since the last one: after a jump that is after the words the agent must act
- * on. So the change goes to one of two places, given by `jumps`:
- *
- * - right before the last kept reply (true): the request still starts with what
- *   was kept before that reply, and the prompt cache holds;
- * - into the leading message, with every change before it (false): what was kept
- *   is paid for once more, but the change goes out only once.
- *
- * Until the next jump, later changes stay in place and every request starts
- * with the same messages.
- */
-export function placeSystem(
-  messages: Message[],
-  jumps: ReadonlyMap<Message, boolean>,
-  kit: Pick<ChatKit, "currentSystemMessage">,
-): Message[] {
-  const out = messages.slice(0, 1);
-  /** Where the last reply stands in `out`. */
-  let reply = 0;
-  /** Everything before this goes into the leading message. */
-  let end = 0;
-  let stays: boolean | undefined;
-  let changes: Message[] = [];
-  for (let at = 1; at <= messages.length; at++) {
-    const message = messages[at];
-    if (!message || message.role === "assistant") {
-      if (stays !== undefined && changes.length > 0) {
-        if (stays && reply > 0) {
-          for (const change of changes) out.splice(out.indexOf(change), 1);
-          out.splice(reply, 0, ...changes);
-        } else end = out.length;
-      }
-      stays = undefined;
-      changes = [];
-      if (message) reply = out.length;
-    } else if (message.role === "system") changes.push(message);
-    else stays = jumps.get(message) ?? stays;
-    if (message) out.push(message);
-  }
-  const head = end > 0 && kit.currentSystemMessage(out.slice(0, end));
-  if (!head) return out;
-  return [head, ...out.filter((m, at) => at >= end || m.role !== "system")];
-}
-
-/**
- * How many times larger than the change the kept part must be for the change to
- * go before the last kept reply. Each later request then reads the old text and
- * the new one from the cache: at this size it takes 35 to 70 requests, by the
- * model's prices, until that costs more than paying for the kept part once.
+ * How many times larger than the change what is kept, the prompt included, must
+ * be for the change to go out as text of its own. Each later request then reads
+ * the old text and the new one from the cache: at this size it takes 35 to 70
+ * requests, by the model's prices, until that costs more than paying for what is
+ * kept once.
  */
 const KEPT_PER_CHANGE = 3;
 
@@ -330,12 +291,41 @@ export function cacheExpired(at: {
   return at.now - at.repliedAt > at.lifetimeMs + LATE_MS;
 }
 
-/** What the last request held of one pi entry. */
+/** What the last request held of one entry. */
 interface Sent {
   readonly id: string;
+  /** Its Durable entry. */
+  readonly native: number;
   readonly messages: readonly Message[];
-  /** Of a jump back: whether the front stays (`placeSystem`). */
-  readonly jump: boolean | undefined;
+  /** A jump back, with the entries that lead the request since (`promptFront`). */
+  readonly jump?: { readonly front: readonly number[] | undefined };
+}
+
+/** What the hooks before ours made of an entry's messages. */
+type Given = ReadonlyMap<
+  string,
+  { readonly was: Message; readonly now: readonly Message[] }
+>;
+
+/** By entry and place in it; undefined when the request isn't this chat's. */
+function givenOf(
+  view: NativeView,
+  messages: readonly Message[],
+): Given | undefined {
+  const changes = changesOf(view.messages, messages);
+  if (!changes) return undefined;
+  const given = new Map<
+    string,
+    { readonly was: Message; readonly now: readonly Message[] }
+  >();
+  if (changes.size === 0) return given;
+  view.entries.forEach(({ id }, i) => {
+    view.contributions[i]?.forEach((was, n) => {
+      const now = changes.get(was);
+      if (now) given.set(id + " " + n, { was, now });
+    });
+  });
+  return given;
 }
 
 export class Chat {
@@ -390,19 +380,18 @@ export class Chat {
   #confirming = false;
   #tail: Promise<unknown> = Promise.resolve();
   #sent: readonly Sent[] = [];
-  /** The branch point whose rewind leaves the front as it is. */
-  #staysAt: string | undefined;
+  /** The branch point whose rewind leaves the front as it is, and that front. */
+  #stays:
+    | { readonly at: string; readonly front: readonly number[] }
+    | undefined;
   lastUsed = Date.now();
 
   constructor(host: TreeHost, kit: ChatKit, id: number, cwd: string) {
     this.id = id;
     this.#host = host;
     this.#kit = kit;
-    this.#mirror = new Mirror(
-      kit,
-      cwd,
-      `c${id}`,
-      (branchPoint) => branchPoint === this.#staysAt,
+    this.#mirror = new Mirror(kit, cwd, `c${id}`, (branchPoint) =>
+      branchPoint === this.#stays?.at ? this.#stays.front : undefined,
     );
     this.#core = createNavigateTreeCore(this.#api(), (n) => host.readEnv(n), {
       loadBackgroundWork: async () => ({
@@ -889,14 +878,17 @@ export class Chat {
 
   /**
    * Before each request: the messages to send, or undefined for the app's own.
-   * `tools` are the names the agent may call.
+   * `tools` are the names the agent may call, `messages` the app's own as the
+   * hooks before this one left them.
    */
   beforeRequest(
     door: RequestDoor,
     tools: readonly string[],
+    messages: readonly Message[],
   ): Promise<Message[] | undefined> {
     return this.#safely("preparing a request", async () => {
       this.#signal = door.signal;
+      const given = givenOf(await door.read(), messages);
       const started = this.#started;
       await this.#sync(door);
       this.#resumed = undefined;
@@ -925,17 +917,20 @@ export class Chat {
         context = await this.#emit("context", { messages: [] });
         await this.#save(door);
       } while (await this.#sync(door));
-      const messages = this.#mirror.touched
-        ? this.#request(
-            (context?.messages ?? []) as Message[],
-            await door.read(this.#mirror.last),
-          )
-        : undefined;
+      // Another hook has put something else in the chat's place: that goes out.
+      const request =
+        this.#mirror.touched && given
+          ? this.#request(
+              (context?.messages ?? []) as Message[],
+              await door.read(this.#mirror.last),
+              given,
+            )
+          : undefined;
       await this.#emit("message_start", {
         message: { role: "assistant", content: [] },
       });
       await this.#save(door);
-      return messages;
+      return request;
     });
   }
 
@@ -946,7 +941,11 @@ export class Chat {
    * where the request ends, which calls it calls failed, and what a reply's
    * usage still counts (pi-ai sizes the next answer by it).
    */
-  #request(context: readonly Message[], view: NativeView): Message[] {
+  #request(
+    context: readonly Message[],
+    view: NativeView,
+    given: Given,
+  ): Message[] {
     const { sm } = this.#mirror;
     const { entries } = sm.buildSessionProjection();
     const keyOf = (id: string, message: Message) =>
@@ -980,9 +979,16 @@ export class Chat {
     const sent = view.entries.slice(0, end).map((entry, i): Sent => {
       const id = this.#mirror.piIdOf(entry.id);
       const source = sm.getEntry(id);
+      const messages = (view.contributions[i] ?? []).flatMap((stored, n) => {
+        const change = given.get(entry.id + " " + n);
+        return change && sameMessage(change.was, stored)
+          ? change.now
+          : [stored];
+      });
       return {
         id,
-        messages: (view.contributions[i] ?? []).flatMap((stored): Message[] => {
+        native: entry.id,
+        messages: messages.flatMap((stored): Message[] => {
           const message = realMessage(stored);
           const core = told.get(keyOf(id, message));
           if (message.role === "assistant") {
@@ -997,65 +1003,87 @@ export class Chat {
             ? [{ ...message, isError: core.isError }]
             : [message];
         }),
-        jump:
-          source?.type === "branch_summary" ? promptStays(source) : undefined,
+        ...(source?.type === "branch_summary" && {
+          jump: { front: promptFront(source) },
+        }),
       };
     });
     this.#sent = sent;
-    return this.#arrange(sent);
+    return this.#arrange(sent).messages;
   }
 
-  #arrange(sent: readonly Sent[]): Message[] {
+  #arrange(sent: readonly Sent[]): Placed & { front: readonly number[] } {
     const kept = this.#kit.orderToolResults(sent.flatMap((e) => e.messages));
     const system = kept.findIndex((m) => m.role === "system");
     if (system > 0) kept.unshift(...kept.splice(system, 1));
-    const jumps = new Map<Message, boolean>();
-    for (const { messages, jump } of sent) {
-      if (jump === undefined) continue;
-      for (const m of messages) if (m.role !== "system") jumps.set(m, jump);
+    const prompts = new Map<number, Message>();
+    for (const { native, messages } of sent) {
+      const prompt = messages.find((m) => m.role === "system");
+      if (prompt) prompts.set(native, prompt);
     }
-    return placeSystem(kept, jumps, this.#kit);
+    const jumps = new Map<Message, Front>();
+    for (const { messages, jump } of sent) {
+      if (!jump) continue;
+      const front = jump.front?.map((native) => {
+        // The jump has left out most of them.
+        const prompt = prompts.get(native) ?? this.#mirror.systemOf(native);
+        if (prompt) prompts.set(native, prompt);
+        return prompt;
+      });
+      const whole = front?.filter((m) => m !== undefined);
+      for (const m of messages) {
+        if (m.role === "system") continue;
+        jumps.set(m, whole?.length === front?.length ? whole : undefined);
+      }
+    }
+    const placed = placeSystem(kept, jumps, this.#kit.currentSystemMessage);
+    const front = [...prompts]
+      .filter(([, prompt]) => placed.head.includes(prompt))
+      .map(([native]) => native)
+      .sort((a, b) => a - b);
+    return { ...placed, front };
   }
 
   /**
-   * The last entry the request after a rewind to `branchPoint` shares with
-   * this one: `branchPoint`, or the one before the last kept reply when a
-   * change of the system prompt will go there. The jump then says so.
+   * The last entry the request after a rewind to `branchPoint` shares with this
+   * one: `branchPoint`. When the prompt has changed since, that takes a front
+   * that stays as it is; the jump then says so (`placeSystem`).
    */
   #keptUntil(branchPoint: string): string {
     const sent = this.#sent;
     const at = sent.findIndex((e) => e.id === branchPoint);
-    const kept = sent.slice(0, at + 1);
-    const change = new Map<string, unknown>();
-    for (const { messages } of sent.slice(at + 1)) {
-      for (const m of messages) {
-        if (m.role !== "system") continue;
-        for (const [key, text] of Object.entries(m.sections ?? {})) {
-          change.set(key, text);
-        }
-        for (const tool of [
-          ...(m.toolsRemoved ?? []),
-          ...(m.toolsAdded ?? []),
-        ]) {
-          change.set(`tool ${tool.name}`, tool);
-        }
-      }
+    const { compat } = this.#model ?? {};
+    // Any other model has every change in its front already.
+    if (
+      at < 0 ||
+      !(compat as { supportsMidConvoSystemMessages?: boolean } | undefined)
+        ?.supportsMidConvoSystemMessages
+    ) {
+      return branchPoint;
     }
-    const reply = kept.findLastIndex((e) =>
-      e.messages.some((m) => m.role === "assistant"),
-    );
-    if (at < 0 || reply < 1 || change.size === 0) return branchPoint;
-    // An earlier jump that is left out now may have changed the front.
-    const front = JSON.stringify(this.#arrange(sent)[0]);
-    if (front !== JSON.stringify(this.#arrange(kept)[0])) return branchPoint;
-    const before = kept.slice(0, reply).flatMap((e) => e.messages);
-    const size = before.reduce((n, m) => n + this.#tokens(m), 0);
-    const changed = JSON.stringify([...change]).length / 4;
-    if (size < KEPT_PER_CHANGE * changed) return branchPoint;
-    const end = kept.slice(0, reply).findLast((e) => e.messages.length > 0);
-    if (!end) return branchPoint;
-    this.#staysAt = branchPoint;
-    return end.id;
+    const last = this.#arrange(sent);
+    // The next request, as far as it is known now.
+    const summary: Message = { role: "user", content: "", timestamp: 0 };
+    const next = this.#arrange([
+      ...sent.slice(0, at + 1),
+      { id: "", native: -1, messages: [summary], jump: { front: last.front } },
+      ...sent.slice(at + 1).map((e) => ({
+        ...e,
+        messages: e.messages.filter((m) => m.role === "system"),
+      })),
+    ]);
+    const end = next.messages.indexOf(summary);
+    const kept = next.messages.slice(0, end);
+    if (!kept.every((m, i) => sameMessage(m, last.messages[i]))) {
+      return branchPoint;
+    }
+    const size = (messages: readonly Message[]) =>
+      messages.reduce((n, m) => n + this.#tokens(m), 0);
+    if (size(kept) < KEPT_PER_CHANGE * size(next.messages.slice(end + 1))) {
+      return branchPoint;
+    }
+    this.#stays = { at: branchPoint, front: last.front };
+    return branchPoint;
   }
 
   #tokens(message: Message): number {
@@ -1068,7 +1096,7 @@ export class Chat {
   /** The body to send instead, or undefined. */
   beforeProviderRequest(payload: unknown): Promise<unknown> {
     return this.#safely("marking the anchor", async () => {
-      this.#staysAt = undefined;
+      this.#stays = undefined;
       const event = {
         payload,
         keptUntil: (branchPoint: string) => this.#keptUntil(branchPoint),
