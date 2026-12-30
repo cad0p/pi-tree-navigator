@@ -276,23 +276,8 @@ const MOVE_TRIES = 3;
 /** An idle rewind this much too late finds the prompt cache gone. */
 const LATE_MS = 60_000;
 const MINUTE_MS = 60_000;
-/** How often an idle rewind that is held back looks again. */
-const LOOK_MS = 2_000;
-/** The stored timer looks less often: each time is a write. */
-const STORED_LOOK_MS = 20_000;
 const ALIAS_MAP_EVENT = "pi-fallback-provider:aliases";
 const ALIAS_MAP_REQUEST_EVENT = "pi-fallback-provider:aliases:request";
-
-/**
- * How long the prompt cache outlives the moment the idle rewind is due (`wait`
- * minutes after the last request). pi refreshes it at 90% of its `lifetime`, as
- * often as the wait has whole lifetimes. An unknown one gets LATE_MS.
- */
-export function cacheLeftMs(wait: number, lifetime: number | undefined) {
-  if (lifetime === undefined) return LATE_MS;
-  const lastUse = 0.9 * lifetime * Math.floor(wait / lifetime);
-  return Math.max(0, lastUse + lifetime - wait) * MINUTE_MS;
-}
 
 /**
  * Whether the prompt cache is gone when a stored idle timer is taken up again.
@@ -346,7 +331,7 @@ export class Chat {
   readonly #blocked = new Map<string, { reason: string; terminate: boolean }>();
   readonly #details = new Map<string, unknown>();
   /** What the idle check may read without waiting. */
-  #idle = { pending: 0, busy: false };
+  #busy = false;
   #timers = 0;
   /** When the idle rewind is due, while its timer runs in this process. */
   #idleDue: number | undefined;
@@ -373,10 +358,6 @@ export class Chat {
     this.#core = createNavigateTreeCore(this.#api(), (n) => host.readEnv(n), {
       loadBackgroundWork: async () => ({
         readBackgroundWorkPolicy: (options) => this.#waitPolicy(options),
-        snapshotBackgroundWork: () => ({
-          items: Array.from({ length: this.#idle.pending }),
-        }),
-        sessionIdentityForms: (sm) => [sm.getSessionId()],
       }),
       said: (entry) => this.#said(entry),
       projectConfig: () => this.#folderTree,
@@ -533,7 +514,7 @@ export class Chat {
     });
   }
 
-  /** A timer that knows, when it fires, whether other work is still due. */
+  /** A timer that knows, when it fires, whether the chat is at work. */
   #setTimer(fn: () => void, ms: number): { clear(): void } {
     let live = true;
     this.#timers++;
@@ -546,19 +527,14 @@ export class Chat {
     };
     if (first && this.#resumed) ms = 0;
     else if (first) void this.#store(Date.now() + ms);
-    const due = Date.now() + ms;
-    let held = false;
-    const look = async () => {
+    const ring = async () => {
       if (this.#retired) return done();
-      let work: readonly string[] = [];
       try {
         await this.#locked(async () => {
           const door = await this.#host.chat(this.id);
-          work = await this.#host.pendingWork(this.id);
-          this.#idle = {
-            pending: work.length,
-            busy: (await door?.busy()) ?? true,
-          };
+          // As in the CLI, a chat that is being compacted isn't idle.
+          this.#busy =
+            !door || (await door.busy()) || (await door.compacting());
         });
       } catch (error) {
         this.#host.log(
@@ -569,26 +545,6 @@ export class Chat {
       }
       if (!live) return;
       if (this.#retired) return done();
-      if (work.length > 0) {
-        const left = due + this.#cacheLeft() - Date.now();
-        const goesOn = left > LOOK_MS;
-        if (!held || !goesOn) {
-          this.#host.log(
-            `navigate_tree: the idle rewind of chat ${this.id} ${goesOn ? "waits for" : "is skipped, the prompt cache ends before"} ${work.join(", ")}`,
-          );
-        }
-        held = true;
-        if (goesOn) {
-          if (first) this.#idleDue = Date.now() + STORED_LOOK_MS;
-          handle = setTimeout(look, LOOK_MS);
-          handle.unref?.();
-          return;
-        }
-      } else if (held) {
-        this.#host.log(
-          `navigate_tree: the idle rewind of chat ${this.id} goes on, ${Math.round((Date.now() - due) / 1000)}s late`,
-        );
-      }
       done();
       this.#confirming = true;
       try {
@@ -599,7 +555,7 @@ export class Chat {
       // The note about the idle rewind is written outside a run.
       await this.#safely("saving", () => this.#saveOutside());
     };
-    let handle = setTimeout(look, ms);
+    const handle = setTimeout(ring, ms);
     handle.unref?.();
     return {
       clear: () => {
@@ -607,16 +563,6 @@ export class Chat {
         done();
       },
     };
-  }
-
-  #cacheLeft(): number {
-    const model = this.#model;
-    if (!model) return 0;
-    const { maxBackgroundWait } = this.#waitPolicy({
-      cwd: this.#mirror.sm.getCwd(),
-      model,
-    }).policy;
-    return cacheLeftMs(maxBackgroundWait, this.#kit.promptCacheLifetime(model));
   }
 
   /** Keep the idle timer over a restart. */
@@ -641,7 +587,9 @@ export class Chat {
         const due = this.#idleDue ?? 0;
         return due > now ? due : undefined;
       }
-      if (this.#running || (await door.busy())) return undefined;
+      if (this.#running || (await door.busy()) || (await door.compacting())) {
+        return undefined;
+      }
       await this.#sync(door);
       const reply = this.#lastReply()?.entry.message;
       const model = this.#model;
@@ -747,7 +695,7 @@ export class Chat {
       signal: this.#signal,
       isProjectTrusted: () => this.#folderTree !== undefined,
       isIdle: () => !self.#running,
-      hasPendingMessages: () => self.#idle.busy,
+      hasPendingMessages: () => self.#busy,
       getContextUsage: () =>
         self.#model && self.#kit.contextUsage(self.#mirror.sm, self.#model),
     } as unknown as ExtensionContext;

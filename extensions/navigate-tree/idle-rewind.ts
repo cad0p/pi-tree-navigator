@@ -2,12 +2,11 @@
  * idle-rewind — the idle rewind (#153).
  *
  * After `maxBackgroundWait` idle (counted from the start of the last provider
- * request) no background work can still wake the session: every provider
- * wakes it within `maxBackgroundWait` of the tool call that started the work,
- * and all such calls ran before that request. The next turn is the user's,
- * after the prompt cache expired. So, while the cache is still warm, the
- * agent is asked to rewind: the summary turn reads the cache, and the user's
- * next reply re-bills a small context instead of the whole one.
+ * request) the prompt cache is about to expire, and the next turn, whoever
+ * starts it, re-bills the whole context. So, while the cache is still warm,
+ * the agent is asked to rewind: the summary turn reads the cache, and the next
+ * turn re-bills a small context. Work in the background doesn't hold it back:
+ * it goes on, and its result comes to the shortened session.
  *
  * Pure copy builders, constants and the expected-savings gate (#157). No pi
  * runtime imports (prices come in as a function); the wiring (timer, checks,
@@ -30,8 +29,8 @@ export const IDLE_REWIND_NOTE_TYPE = "navigate-tree-idle-rewind-note";
 export const PI_IDLE_WARMING_MINUTES = 30;
 
 /**
- * Delay of the second check before sending: a provider may drop its item
- * shortly before its wake arrives (pi-background-work README, "Consumers").
+ * Delay of the second check before sending: a timer or an agent that ends at
+ * this very moment starts its turn first.
  */
 export const IDLE_REWIND_CONFIRM_DELAY_MS = 1_000;
 
@@ -61,15 +60,15 @@ export const IDLE_REWIND_PERSIST_THEN_REWIND =
   "Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.";
 
 /**
- * The idle message (#153). States why now (the next turn is the user's, on a
- * cold cache), then the idle ask (#173), then the rewind targets. No token
+ * The idle message (#153). States why now (the cache is about to expire) and
+ * that background work needs no waiting for, then the idle ask (#173), then the rewind targets. No token
  * counts (#114).
  */
 export function buildIdleRewindText(
   minutes: number,
   anchorTable: string,
 ): string {
-  return `[${TOOL_NAME} idle] No activity for ${formatIdleMinutes(minutes)} and no background work is pending, so the next turn will be the user's, after the prompt cache expires. ${IDLE_REWIND_PERSIST_THEN_REWIND}\n${anchorTable}`;
+  return `[${TOOL_NAME} idle] No activity for ${formatIdleMinutes(minutes)} and the prompt cache expires soon. Work that still runs in the background goes on, and its result comes to this session after the rewind: don't wait for it or stop it. ${IDLE_REWIND_PERSIST_THEN_REWIND}\n${anchorTable}`;
 }
 
 /**

@@ -47,7 +47,7 @@ This repo uses [`cad0p/semver-calver-release`](https://github.com/cad0p/semver-c
   - `@earendil-works/pi-agent-core >=0.87.0`
   - `@earendil-works/pi-ai >=0.87.0` (`isContextOverflow` / `isRecoverableLength`, the overflow checks rewind-driven compaction shares with pi)
   - `typebox ^1.0.0` (used to declare the tool's parameter schema; bundled with pi but listed explicitly so a standalone install resolves correctly).
-- Runtime dependency: [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work), loaded on first use by the [idle rewind](#idle-rewind) for `maxBackgroundWait` and the pending-work snapshot. If it cannot be loaded, the idle rewind stays off; nothing else uses it.
+- Runtime dependency: [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work), loaded on first use by the [idle rewind](#idle-rewind) for `maxBackgroundWait`. If it cannot be loaded, the idle rewind stays off; nothing else uses it.
 - The reflection bootstrap depends on plain (not `#`-private) internal pi/agent fields: `AgentSession.prototype.prompt` (patched for session capture) and `agent.state.messages` (refreshed after a rewind so the next prompt snapshots the rewound chain). After a rewind the extension also emits `session_tree` through the captured session's plain `_extensionRunner` field (#79; see [History-mirroring providers](#history-mirroring-providers-pi-claude-bridge)). Per-turn in-loop context refresh runs through the **public** `context` extension event (see “In-loop context refresh” below) — no `agent.prepareNextTurn*` reflection. The rewind's same-run continuation relies on pi's `turn_end` boundary contract (handlers awaited before the steering drain, returned entries committed, `continue` honoured; public since 0.87). Verified against pi 1.3.0 via `scripts/pi-upstream-probe.mjs`.
 
 ## What you get
@@ -218,14 +218,13 @@ The thinking level is not changed for the forced turns, so they stay cached.
 
 ## Idle rewind
 
-When a session goes idle and the user comes back after the prompt cache expired, the whole context is sent again at the cache-write price (Opus 5.5 at 200k: about $1). pi's idle cache warming (`cacheWarming: "idle"`) keeps the cache alive for 30 minutes after the last request, then stops. The idle rewind uses that window: once nothing can wake the session except the user, it asks the agent to rewind while the cache is still warm. The summary turn reads the cache, and the user's next reply sends a small context instead of the whole one.
+When a session goes idle and the user comes back after the prompt cache expired, the whole context is sent again at the cache-write price (Opus 5.5 at 200k: about $1). pi's idle cache warming (`cacheWarming: "idle"`) keeps the cache alive for 30 minutes after the last request, then stops. The idle rewind uses that window: just before the cache expires, it asks the agent to rewind. The summary turn reads the cache, and the next turn sends a small context instead of the whole one.
 
-**When it fires.** `maxBackgroundWait` minutes (from [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work)'s `background-work.json`, default 30; for a model whose prompt-cache lifetime pi knows it is calculated: the lifetime times the refreshes pi sends while idle, 5 × 6 = 30 for Anthropic) after the **start of the last provider request**, with the agent idle since. Every background-work provider wakes its session within `maxBackgroundWait` of the tool call that started the work, and all such calls ran before that request, so after this point the next turn is the user's. The value is used as is: at 30 minutes the request goes out while the cache from pi's last warm (~27 minutes) is still alive, and subagents report just before the cap (2 minutes ahead), so firing earlier would collide with them.
+**When it fires.** `maxBackgroundWait` minutes (from [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work)'s `background-work.json`, default 30; for a model whose prompt-cache lifetime pi knows it is calculated: the lifetime times the refreshes pi sends while idle, 5 × 6 = 30 for Anthropic) after the **start of the last provider request**, with the agent idle since. Nothing that runs in the background holds it back, because after this point the cache expires whatever still runs. A timer, a command or an agent goes on, and its result comes to the shortened session. The value is used as is: at 30 minutes the request goes out while the cache from pi's last warm (~27 minutes) is still alive, and subagents that still work report just before the cap (2 minutes ahead), which starts a turn and the count again, so firing earlier would collide with them.
 
-Before sending, these must all hold, checked twice, one second apart (a provider may drop its item just before its wake arrives):
+Before sending, these must all hold, checked twice, one second apart (work that ends at that very moment starts its turn first):
 
-- the agent is idle and no message is queued;
-- the session has no pending background work (`snapshotBackgroundWork` is empty; a provider that throws counts as pending);
+- the agent is idle, no message is queued and the context isn't being compacted;
 - `navigate_tree` is active, no rewind is in flight, there is an anchor, and a rewind to the oldest anchor would pass the [min-savings floor](#what-you-get);
 - the rewind pays for itself (#157), below.
 
@@ -250,7 +249,7 @@ Any failed check skips the stretch. It fires at most once per idle stretch: the 
 **The message** (`navigate-tree-idle-rewind`, shown in the chat, starts a turn):
 
 ```text
-[navigate_tree idle] No activity for 30m and no background work is pending, so the next turn will be the user's, after the prompt cache expires. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.
+[navigate_tree idle] No activity for 30m and the prompt cache expires soon. Work that still runs in the background goes on, and its result comes to this session after the rewind: don't wait for it or stop it. Persist what matters to files now. After the files are written, rewind to a low-context anchor in a call of its own (no other tool call in the same message or script), to save cost on the cache miss when the user resumes this thread.
 Active anchors (root → leaf, % of 1.0M):
    4.1%  start
   12.0%  context-gathered
@@ -358,7 +357,6 @@ What differs from the CLI:
 - A message sent while the summary of a branch is written waits, as in the CLI, and is sent from the new place. When the summary fails or is cancelled it stays queued; here the next message, or an agent in the background that ends, takes it along, where the CLI keeps it until the next move or compaction.
 - The idle rewind runs in every chat a person has written in, with or without an open page. It never runs in a subagent's chat or in one only agents wrote in.
 - The idle rewind's timer survives a restart and an update of the plugin. If the prompt cache expired meanwhile, there is one line instead of a rewind.
-- The idle rewind waits for background work that comes back to the chat, such as a timer or a working agent, and goes once that has ended, as long as the cache is still warm. Pi Roam's log names what it waits for. A task that only sleeps until a time doesn't hold it back, because that is mostly a plugin's own housekeeping. **If your plugin's task sleeps like that and then wakes the chat, put `wakes: true` in the task's input.**
 - A rewind to an anchor older than a compaction or a `/clear` misses the cache once.
 
 ## Implementation notes

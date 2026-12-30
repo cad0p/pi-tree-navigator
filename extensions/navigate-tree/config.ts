@@ -35,8 +35,8 @@
  *     Aliased providers (#151) resolve the base provider's key when the
  *     exact key has no entry (see `resolveRewindHintReserve`).
  *   - `idleRewindAfterBackgroundWait` (issue #153): after `maxBackgroundWait`
- *     idle with no background work pending, ask the agent to rewind while the
- *     prompt cache is still warm. `"ui"` (default; `true` is an alias) fires
+ *     idle, whatever runs in the background, ask the agent to rewind while
+ *     the prompt cache is still warm. `"ui"` (default; `true` is an alias) fires
  *     only in sessions with a UI, `"always"` also in RPC / SDK sessions,
  *     `false` / `null` / `"off"` / `"disabled"` never.
  *

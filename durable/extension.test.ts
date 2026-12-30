@@ -7,10 +7,12 @@ import { afterEach, describe, it } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, type Message } from "@earendil-works/pi-ai";
 import {
+  CompactionTask,
   type Conversation,
   createRegistry,
   defineTask,
   Harness,
+  LiveDoc,
   type Storage,
   type TaskId,
 } from "@earendil-works/pi-durable";
@@ -44,7 +46,7 @@ const WORK = fauxAssistantMessage("filler ".repeat(6_000));
 
 /** Another plugin's background work: `steps` are how long it sleeps, works, sleeps again. */
 const Work = defineTask<
-  { steps: number[]; wakes?: true },
+  { steps: number[] },
   { phase: "sleep" | "work"; at: number },
   null,
   object
@@ -223,7 +225,11 @@ async function open({
   registry.install({ name: "other", tasks: [Work, Owner] });
   const opened = await Harness.open(
     storage ?? new MemoryStorage(),
-    { models, registry, settings: { compaction: { enabled: false } } },
+    {
+      models,
+      registry,
+      settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
+    },
     context,
   );
   harness = opened;
@@ -240,35 +246,50 @@ async function open({
       model: { provider: listedAs ?? model.provider, modelId: model.id },
     },
   });
-  const background = (
-    input: { steps: number[]; wakes?: true },
-    conversationId = root.id,
-  ): Promise<TaskId<null>> =>
+  const background = (input: { steps: number[] }): Promise<TaskId<null>> =>
     opened.commit(
       (tx) =>
         tx.createTask(Work, input, {
           ownership: { kind: "conversation" },
-          conversationId,
+          conversationId: root.id,
           background: true,
         }),
       context,
     );
-  /** An agent of this chat, with `input` as its message. */
-  const agent = async (input: string) => {
-    const child = await root.commit(async (tx) => {
+  /** An agent of this chat at work: as in Pi Roam, an ordinary task below its own one brings its answer. */
+  const agent = () =>
+    opened.commit(async (tx) => {
       const taskId = await tx.createTask(Owner, null, {
         ownership: { kind: "conversation" },
         conversationId: root.id,
         background: true,
       });
-      return tx.createConversation({ ownership: { kind: "task", taskId } });
+      await tx.createTask(
+        Work,
+        { steps: [600_000] },
+        { ownership: { kind: "task", taskId } },
+      );
     }, context);
-    const chat = await opened.conversation(child.id, context);
-    assert.ok(chat);
-    return chat.submit({ type: "input", content: input }, context);
-  };
+  /** The compaction pi starts by itself when the context fills up. */
+  const compact = () =>
+    opened.commit(async (tx) => {
+      const taskId = await tx.createTask(
+        CompactionTask,
+        { reason: "threshold" },
+        {
+          ownership: { kind: "conversation" },
+          conversationId: root.id,
+          background: true,
+        },
+      );
+      const live = await tx.doc(LiveDoc, root.id);
+      live.compactions = [
+        { taskId, trigger: "threshold", blocking: false, attempt: 1 },
+      ];
+    }, context);
   return {
     root,
+    compact,
     script,
     requests,
     logs,
@@ -585,73 +606,51 @@ describe("the extension on pi-durable", () => {
     await work(chat);
     chat.script(fauxAssistantMessage("read it"));
     await say(chat.root, "go on");
-    const sent = chat.requests.length;
     chat.script(
       rewind("work-start"),
       fauxAssistantMessage(SUMMARY),
       fauxAssistantMessage("waiting for you"),
     );
     await before(chat);
-    return { ...chat, sent };
+    return chat;
   }
-  const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-  it("rewinds an idle chat while another plugin only sleeps", async () => {
-    const chat = await idleWith(({ background }) =>
-      background({ steps: [600_000] }),
-    );
-    await until(() => chat.faux.getPendingResponseCount() === 0);
-    assert.deepEqual(chat.logs, []);
-  });
-
-  it("rewinds once the work under way has ended, and says what it waited for", async () => {
-    let over = 0;
-    const chat = await idleWith(async ({ background }) => {
-      await background({ steps: [500, 2_500, 600_000] });
-      over = Date.now() + 3_000;
+  for (const [what, start] of [
+    ["another plugin sleeps", (c) => c.background({ steps: [600_000] })],
+    ["another plugin works", (c) => c.background({ steps: [0, 600_000] })],
+    ["an agent runs", (c) => c.agent()],
+  ] satisfies [string, (chat: Opened) => Promise<unknown>][]) {
+    it(`rewinds an idle chat while ${what}`, async () => {
+      const chat = await idleWith(start);
+      await until(() => chat.faux.getPendingResponseCount() === 0);
+      assert.deepEqual(chat.logs, []);
+      assert.ok(
+        (await linesOf(chat.root)).some((line) => line.includes("idle")),
+      );
     });
-    await until(() => chat.requests.length > chat.sent);
-    assert.ok(Date.now() >= over, "both ran at once");
-    await until(() => chat.faux.getPendingResponseCount() === 0);
-    assert.equal(chat.logs.length, 2);
-    assert.match(
-      chat.logs[0] ?? "",
-      /the idle rewind of chat 1 waits for other\.work #\d+/,
-    );
-    assert.match(chat.logs[1] ?? "", /the idle rewind of chat 1 goes on/);
-  });
+  }
 
-  it("waits with the idle rewind for an agent that runs", async () => {
-    let answered = 0;
-    const chat = await idleWith(async ({ agent, faux }) => {
-      faux.setResponses([
-        async () => {
-          await later(3_000);
-          answered = Date.now();
-          return fauxAssistantMessage("found it");
-        },
-        rewind("work-start"),
-        fauxAssistantMessage(SUMMARY),
-        fauxAssistantMessage("waiting for you"),
-      ]);
-      await agent("look for it");
+  it("doesn't rewind a chat that is being compacted", async () => {
+    const { root, script, compact, logs } = await open({
+      files: { "background-work.json": { maxBackgroundWait: 0.02 } },
     });
-    await until(() => chat.faux.getPendingResponseCount() === 0);
-    assert.ok(answered > 0);
-    assert.match(chat.logs[0] ?? "", /waits for other\.agent #\d+/);
-    assert.equal(chat.logs.length, 2);
-  });
-
-  it("holds the idle rewind back for a sleep that wakes the chat", async () => {
-    const chat = await idleWith(({ background }) =>
-      background({ steps: [600_000], wakes: true }),
+    await work({ root, script });
+    script(fauxAssistantMessage("read it"));
+    await say(root, "go on");
+    let end: (() => void) | undefined;
+    script(
+      () =>
+        new Promise((resolve) => {
+          end = () => resolve(fauxAssistantMessage("COMPACTED"));
+        }),
     );
-    await later(4_000);
-    assert.equal(chat.requests.length, chat.sent);
-    assert.equal(chat.logs.length, 1);
-    // A message of the person ends the wait.
-    chat.faux.setResponses([fauxAssistantMessage("yes")]);
-    await say(chat.root, "still there?");
+    await compact();
+    await until(() => end !== undefined);
+    const before = (await entriesOf(root)).length;
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    assert.equal((await entriesOf(root)).length, before);
+    assert.deepEqual(logs, []);
+    end?.();
   });
 
   it("rewinds an idle chat once", async () => {

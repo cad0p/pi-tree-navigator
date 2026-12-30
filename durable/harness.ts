@@ -35,10 +35,7 @@ import { writerOf } from "./writer.ts";
 
 /** What an app adds to its Harness. */
 export interface HarnessHost
-  extends Omit<
-    TreeHost,
-    "chat" | "pendingWork" | "isSubagent" | "isPersonInput"
-  > {
+  extends Omit<TreeHost, "chat" | "isSubagent" | "isPersonInput"> {
   /** The open Harness; undefined before it opens and after it closes. */
   harness(): Harness | undefined;
   /** The context for work outside a task: chord's BACKGROUND_CONTEXT. */
@@ -128,22 +125,24 @@ export type IdleWake = Task<
 >;
 
 /**
- * Whether the idle rewind waits for this background task. Work under way counts,
- * and so does a sleep until something is signalled: that is how a task waits for
- * an agent. A sleep by the clock is mostly a plugin's own housekeeping, which
- * never starts a turn, and looks the same as a timer that does. So a task that
- * sleeps by the clock and then wakes its chat says so: `wakes: true` in its input.
+ * The live tasks a chat is at work on, by pi-durable's own rule: what a
+ * background task owns doesn't keep its chat busy. An agent's task is one, and
+ * the task that brings back its answer is an ordinary one below it.
  */
-export function holdsIdleRewind({
-  record,
-  state: scheduled,
-}: Pick<TaskInspection, "record" | "state">): boolean {
-  if (!record.background || record.kind === IDLE_WAKE_KIND) return false;
-  // Its plugin is gone: it neither works nor ends.
-  if (scheduled.kind === "blocked") return false;
-  if ((record.input as { wakes?: unknown } | null)?.wakes === true) return true;
-  const { state } = record;
-  return state.status !== "sleeping" || state.until === undefined;
+export function foreground(
+  tasks: readonly Pick<TaskInspection, "record">[],
+  chat: ConversationId,
+): TaskInspection["record"][] {
+  const records = new Map<TaskId, TaskInspection["record"]>(
+    tasks.map(({ record }) => [record.id, record]),
+  );
+  const apart = (record: TaskInspection["record"] | undefined): boolean =>
+    record !== undefined &&
+    (record.background ||
+      (record.owner !== undefined && apart(records.get(record.owner))));
+  return [...records.values()].filter(
+    (record) => record.conversationId === chat && !apart(record),
+  );
 }
 
 export function createTreeHost(
@@ -173,6 +172,10 @@ export function createTreeHost(
       const liveTasks = async () =>
         (await harness.inspect(context)).tasks.filter(
           ({ record }) => record.conversationId === chat.id,
+        );
+      const compactions = async () =>
+        (await liveTasks()).filter(
+          ({ record }) => record.background && record.kind === "pi.compaction",
         );
       const moveEnd = async (task: number): Promise<MoveAnswer> => {
         const { state } = await harness.waitForTask<MoveAnswer>(
@@ -221,22 +224,18 @@ export function createTreeHost(
         async busy() {
           const { tasks, submissions } = await harness.inspect(context);
           return (
-            tasks.some(
-              ({ record }) =>
-                record.conversationId === chat.id && !record.background,
-            ) ||
+            foreground(tasks, chat.id).length > 0 ||
             submissions.some(
               (s) => s.conversationId === chat.id && s.status === "queued",
             )
           );
         },
         running: async () =>
-          (await liveTasks()).some(({ record }) => !record.background),
+          foreground((await harness.inspect(context)).tasks, chat.id).length >
+          0,
+        compacting: async () => (await compactions()).length > 0,
         async stopCompaction() {
-          const live = (await liveTasks()).filter(
-            ({ record }) =>
-              record.background && record.kind === "pi.compaction",
-          );
+          const live = await compactions();
           for (const { record } of live) {
             await harness.abortTask(record.id, context);
             await harness.waitForTask(record.id, context);
@@ -315,20 +314,6 @@ export function createTreeHost(
           return known && modelOf(app, known, await chat.agent(context));
         },
       };
-    },
-
-    /** Timers and agents run as background tasks of the chat they wake. */
-    async pendingWork(id) {
-      const { tasks } = (await app.harness()?.inspect(context)) ?? {
-        tasks: [],
-      };
-      return tasks
-        .filter(
-          (task) =>
-            (task.record.conversationId as unknown) === id &&
-            holdsIdleRewind(task),
-        )
-        .map(({ record }) => `${record.kind} #${record.id}`);
     },
 
     /** A subagent's chat is owned by the task that started it. */
