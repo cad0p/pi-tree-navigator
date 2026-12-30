@@ -196,7 +196,7 @@ describe("anchor cache marker (#159)", () => {
     it("walks back from entries without a block to the last one with it", () => {
       const entries = [
         sent("u1", "user", "first prompt"),
-        sent("empty", "user", [{ type: "text", text: "" }]),
+        sent("empty", "user", [{ type: "text", text: " " }]),
         sent("system", "system", "prompt"),
         unseen("c1"),
         sent("a1", "assistant", [{ type: "text", text: "a" }]),

@@ -58,14 +58,14 @@ export function normalizeAnthropicToolCallId(id: string): string {
 
 function lastText(content: unknown): string | undefined {
   if (typeof content === "string")
-    return content.length > 0 ? content : undefined;
+    return content.trim() === "" ? undefined : content;
   if (!Array.isArray(content)) return undefined;
   for (let i = content.length - 1; i >= 0; i--) {
     const block = content[i] as { type?: unknown; text?: unknown } | null;
     if (
       block?.type === "text" &&
       typeof block.text === "string" &&
-      block.text.length > 0
+      block.text.trim() !== ""
     ) {
       return block.text;
     }
@@ -142,11 +142,13 @@ export interface ProjectedEntryLike {
 }
 
 function textsOf(message: unknown): string[] {
-  const { role, content, summary } = message as {
+  const { role, content, summary, stopReason } = message as {
     role?: unknown;
     content?: unknown;
     summary?: unknown;
+    stopReason?: unknown;
   };
+  if (stopReason === "error" || stopReason === "aborted") return [];
   // A result's text is inside its tool_result block.
   if (role === "toolResult" || role === "system") return [];
   if (typeof summary === "string") return [summary];
@@ -164,6 +166,7 @@ function textsOf(message: unknown): string[] {
  * (#175). The branch point itself can be an entry the model never sees: the
  * `start` anchor sits on whatever came last before the first reply, and that
  * is often an extension's own entry or, in Pi Roam, the system prompt.
+ * `entries` end where the request does.
  */
 export function anchorKeyAt(
   entries: readonly ProjectedEntryLike[],
