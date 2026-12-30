@@ -845,7 +845,20 @@ describe("a person in the tree", () => {
     await talk(opened, 1, 2);
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(await wakes(), 0);
-    await chat.setLabel(await rowOf(chat, "a1"), "start");
+    await chat.setLabel(await rowOf(chat, "a1"), "good");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await wakes(), 0);
+    await chat.setLabel(await rowOf(chat, "a1"), "anchor:start");
+    await until(async () => (await wakes()) === 1);
+    assert.deepEqual(logs, []);
+  });
+
+  it("stores the idle timer after a move, which may bring an anchor back", async () => {
+    const opened = await open(undefined, undefined, { priced: true });
+    const { chat, logs, wakes } = opened;
+    await talk(opened, 1, 2);
+    assert.equal(await wakes(), 0);
+    await go(chat, "q2");
     await until(async () => (await wakes()) === 1);
     assert.deepEqual(logs, []);
   });

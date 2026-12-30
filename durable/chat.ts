@@ -556,7 +556,7 @@ export class Chat {
 
   /**
    * A timer that knows, when it fires, whether the chat is at work. One that no rewind can come of isn't stored: the app
-   * would start a chat nobody has open for nothing. Naming an entry can change that, so `setLabel` stores it after all.
+   * would start a chat nobody has open for nothing. A new anchor or a move can change that, so they store it after all.
    */
   #setTimer(fn: () => void, ms: number, mayRewind = true): { clear(): void } {
     let live = true;
@@ -1478,11 +1478,14 @@ export class Chat {
       await this.#saveOutside();
       return true;
     });
-    if (named && label) void this.#storeAfterAll();
+    if (named && label?.startsWith("anchor:")) void this.#storeAfterAll();
     return named;
   }
 
-  /** An entry got a name, perhaps the anchor the chat had none of: an idle timer that wasn't stored is, if its time is still to come. */
+  /**
+   * The branch may have an anchor to rewind to now: an idle timer that wasn't stored is, if its time is still to come.
+   * Whether it pays isn't asked again: one stored for nothing costs one short start of the chat.
+   */
   #storeAfterAll() {
     return this.#safely("storing the idle timer", async () => {
       let due = this.#idleUnstored;
@@ -1696,6 +1699,7 @@ export class Chat {
       if (!written) continue;
       // With a summary its task does that, when it lets the chat go.
       if (!hold) await door.sendWaiting();
+      void this.#storeAfterAll();
       return moved;
     }
     return { kind: "refused", why: "working" };

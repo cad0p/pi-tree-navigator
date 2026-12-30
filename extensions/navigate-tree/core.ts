@@ -2647,8 +2647,8 @@ export interface NavigateTreeDeps {
   loadBackgroundWork?: () => Promise<BackgroundWorkApi | undefined>;
   /**
    * `mayRewind` false: as the session stands now, nothing would come of it when it fires. A host that keeps the idle
-   * timer over a restart needn't keep that one, unless an entry is named before it fires: a new run arms it again, and
-   * another model or a new setting finds no warm cache to pay with.
+   * timer over a restart needn't keep that one, unless an entry is named or the session moves before it fires: a new run
+   * arms it again, and another model or a new setting finds no warm cache to pay with.
    */
   setTimer?: (fn: () => void, ms: number, mayRewind?: boolean) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -5006,7 +5006,7 @@ export function createNavigateTreeCore(
     return idleRewindWorth(ctx, sm, minutes);
   }
 
-  /** The part of {@link idleRewindTable} that a chat at rest keeps until somebody names an entry: a target, enough to save, and a price that pays. */
+  /** The part of {@link idleRewindTable} that a chat at rest keeps until somebody names an entry or moves: a target, enough to save, and a price that pays. */
   function idleRewindWorth(
     ctx: ExtensionContext,
     sm: SessionManager,
