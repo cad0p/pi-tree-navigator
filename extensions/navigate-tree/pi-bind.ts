@@ -18,7 +18,6 @@ import {
   getAgentDir,
   prepareBranchEntries,
   SettingsManager,
-  sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { bindPi } from "./pi-kit.ts";
@@ -41,7 +40,6 @@ bindPi({
   isContextOverflow,
   isRecoverableLength,
   prepareBranchEntries,
-  sessionEntryToContextMessages,
   sessionHost: piSessionHost,
   Type,
 });

@@ -105,7 +105,6 @@ export function bindCore(options: {
     isContextOverflow,
     isRecoverableLength,
     prepareBranchEntries,
-    sessionEntryToContextMessages,
     sessionHost: {
       liveSettings: settings,
       // The context goes out from the mirror at every request.

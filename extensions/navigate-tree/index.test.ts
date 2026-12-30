@@ -32,12 +32,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   type AgentSession,
   buildSessionContext,
   CONFIG_DIR_NAME,
   type ContextUsage,
   type ExtensionAPI,
+  ExtensionRunner,
   estimateTokens,
   SessionManager,
   SettingsManager,
@@ -99,6 +101,7 @@ import navigateTreeDefault, {
   SUMMARY_REQUEST_CUSTOM_TYPE,
   wrapPlainLine,
 } from "./index.ts";
+import { planRequest, type RequestEdits, requestView } from "./request-view.ts";
 import {
   buildRewindCacheMissText,
   REWIND_CACHE_NOTE_TYPE,
@@ -877,16 +880,40 @@ async function fireSessionCompact(
   return id;
 }
 
-/** Fire the `context` handler and return the messages it would send. */
-function fireContext(pi: FakePi, ctx: FakeCtx): Array<Record<string, unknown>> {
-  const handlers = pi.onCalls.get("context");
-  assert.ok(handlers, "factory must register a context handler");
+/**
+ * Build a request as pi does: `turn_start`, then the session's messages (a
+ * copy) through `context_with_system`. Returns the conversation it sends.
+ */
+function fireContext(
+  pi: FakePi,
+  ctx: Pick<FakeCtx, "sessionManager">,
+): Array<Record<string, unknown>> {
+  for (const handler of pi.onCalls.get("turn_start") ?? []) {
+    handler({ type: "turn_start" } as never, ctx as never);
+  }
+  const handlers = pi.onCalls.get("context_with_system");
+  assert.ok(handlers, "factory must register a context_with_system handler");
   assert.equal(handlers.length, 1);
+  const messages = structuredClone(
+    ctx.sessionManager.buildSessionProjection().messages,
+  );
   const result = handlers[0](
-    { type: "context", messages: [] } as never,
+    { type: "context_with_system", messages } as never,
     ctx as never,
-  ) as { messages: Array<Record<string, unknown>> };
-  return result.messages;
+  ) as { messages: AgentMessage[] } | undefined;
+  return (result?.messages ?? messages).filter(
+    (message) => message.role !== "system",
+  ) as never;
+}
+
+/** The conversation sent for `sm`'s branch, with a forced rewind's size. */
+function sentMessages(
+  sm: SessionManager,
+  usage?: RequestEdits["usage"],
+): AgentMessage[] {
+  const { entries, messages } = sm.buildSessionProjection();
+  const view = requestView(messages, planRequest(entries, { usage }));
+  return (view ?? messages).filter((message) => message.role !== "system");
 }
 
 /** Fire the `tool_call` gate for a tool call in `ctx`'s session. */
@@ -1110,11 +1137,10 @@ function userEntry(sm: SessionManager, text: string) {
 // =============================================================================
 // context event handler
 //
-// The public `context` extension event (wired to pi's `Agent.transformContext`
-// → `runner.emitContext`) is the replacement for the deleted
-// `prepareNextTurn` double-wrap. It fires before EVERY LLM call with the
-// session-tree projection; these pins cover the registration, the projection
-// shape, and the post-rewind invariant (the README's headline feature).
+// pi builds every request from the session (`prepareRequest` projects it), and
+// `context_with_system` edits only what the core owns in it (#122). The pure
+// edit is pinned in request-view.test.ts; these pins cover the registration
+// and what a request holds after a rewind.
 // =============================================================================
 
 /**
@@ -1134,70 +1160,103 @@ async function piAiEstimateContextTokens(messages: unknown[]) {
   };
 }
 
+/** One request through pi's own runner, the core's handler among `others`. */
+async function runnerRequest(
+  sm: SessionManager,
+  extensions: Array<Record<string, unknown>>,
+): Promise<AgentMessage[]> {
+  const errors: unknown[] = [];
+  const runner = {
+    extensions: extensions.map((handlers, i) => ({
+      path: `ext${i}`,
+      handlers: new Map(
+        Object.entries(handlers).map(([name, handler]) => [name, [handler]]),
+      ),
+    })),
+    createContext: () => ({ sessionManager: sm }),
+    emitError: (error: unknown) => errors.push(error),
+  };
+  const sent = await ExtensionRunner.prototype.emitContext.call(
+    runner as never,
+    sm.buildSessionProjection().messages,
+  );
+  assert.deepEqual(errors, []);
+  return sent;
+}
+
+describe("the request pi sends (#122)", () => {
+  const section = (text: string) =>
+    ({
+      role: "system",
+      content: "",
+      sections: { codemode: text },
+      timestamp: Date.now(),
+    }) as never;
+  const own = (pi: FakePi) => ({
+    context_with_system: pi.onCalls.get("context_with_system")?.[0],
+  });
+
+  it("a prompt update stays in its place, so the cached prefix holds", async () => {
+    const { sm, pi } = setup();
+    sm.appendMessage(section("server: connecting"));
+    appendTurn(sm, "u1", "a1", 100);
+    const before = await runnerRequest(sm, [own(pi)]);
+    sm.appendMessage(section("server: ready"));
+    appendTurn(sm, "u2", "a2", 200);
+    const after = await runnerRequest(sm, [own(pi)]);
+    assert.deepEqual(after.slice(0, before.length), before);
+    assert.deepEqual(after, sm.buildSessionProjection().messages);
+  });
+
+  it("another extension's edit survives, loaded before or after", async () => {
+    const edit = {
+      context_with_system: (event: { messages: AgentMessage[] }) => ({
+        messages: event.messages.map((message) =>
+          message.role === "user" ? { ...message, content: "EDITED" } : message,
+        ),
+      }),
+    };
+    const rewrite = {
+      context: (event: { messages: AgentMessage[] }) =>
+        edit.context_with_system(event),
+    };
+    const { sm, pi } = setup();
+    sm.appendCustomMessageEntry("note", "written at session start", true);
+    sm.appendMessage(section("prompt"));
+    appendTurn(sm, "u1", "a1", 100);
+    for (const other of [edit, rewrite]) {
+      for (const order of [
+        [other, own(pi)],
+        [own(pi), other],
+      ]) {
+        const sent = await runnerRequest(sm, order);
+        assert.deepEqual(
+          sent.map((m) => m.role),
+          ["system", "custom", "user", "assistant"],
+        );
+        assert.equal((sent[2] as { content: unknown }).content, "EDITED");
+      }
+    }
+  });
+
+  it("writes nothing to the session", async () => {
+    const { sm, pi } = setup();
+    sm.appendMessage(section("prompt"));
+    appendTurn(sm, "u1", "a1", 100);
+    const entries = structuredClone(sm.getEntries());
+    await runnerRequest(sm, [own(pi)]);
+    assert.deepEqual(sm.getEntries(), entries);
+  });
+});
+
 describe("context event handler", () => {
-  it("registers exactly one context handler via pi.on", () => {
+  it("edits the request in context_with_system only (#122)", () => {
+    // Any change made in `context` folds every system message into the
+    // leading prompt, so a handler there would bring the cache misses back.
     const { pi } = setup();
-    const handlers = pi.onCalls.get("context");
-    assert.ok(handlers, "factory must register a context handler");
-    assert.equal(handlers.length, 1);
-  });
-
-  it("buildContextMessages projects the active branch (leaf-relative, no args)", () => {
-    // The deleted wrapper rebuilt messages from buildSessionContext() every
-    // turn; the context handler must produce the same projection from the
-    // PUBLIC ReadonlySessionManager surface (buildContextEntries is exposed,
-    // buildSessionContext is not). Pin the projection equals the session
-    // context's messages on a plain chain.
-    const { sm } = setup();
-    appendTurn(sm, "u1", "a1", 100);
-    appendTurn(sm, "u2", "a2", 200);
-    const projected = __testHooks.buildContextMessages(sm);
-    assert.deepEqual(
-      projected,
-      sm
-        .buildSessionContext()
-        .messages.filter((message) => message.role !== "system"),
-    );
-  });
-
-  it("buildContextMessages is conversation-only (Pi re-attaches the head)", () => {
-    // `context` handlers transform conversation messages only; the runner
-    // filters system state out before the handler and re-attaches the current
-    // head afterwards. Returning a projection that still carries the
-    // persisted system entry would duplicate the head whenever
-    // `forceSystemPrompt` is unset.
-    const { sm } = setup();
-    sm.appendMessage({ role: "system", content: "PERSISTED HEAD" } as never);
-    appendTurn(sm, "u1", "a1", 100);
-    const projected = __testHooks.buildContextMessages(sm);
-    assert.ok(
-      projected.every((message) => message.role !== "system"),
-      "the context payload must not carry system messages",
-    );
-    assert.ok(
-      sm.buildSessionContext().messages.some((m) => m.role === "system"),
-      "the raw session context still contains the persisted system entry",
-    );
-  });
-
-  it("buildContextMessages applies context_edit omissions (projection beats raw entries)", () => {
-    const { sm } = setup();
-    const t1 = appendTurn(sm, "u1", "a1", 100);
-    appendTurn(sm, "u2", "a2", 200);
-    // pi's overflow recovery and the fallback provider omit failed attempts
-    // with a null-replacement context_edit. The wire projection must drop
-    // the message; the raw buildContextEntries walk would reintroduce it.
-    sm.appendContextEdit(t1.assistantId, null);
-    const projected = __testHooks.buildContextMessages(sm);
-    assert.ok(
-      !projected.some((message) => JSON.stringify(message).includes("a1")),
-      "the omitted assistant must not be reintroduced",
-    );
-    assert.ok(
-      sm.buildContextEntries().some((entry) => entry.id === t1.assistantId),
-      "the raw entry walk still contains the omitted entry",
-    );
-    assert.equal(projected.length, sm.buildSessionContext().messages.length);
+    assert.equal(pi.onCalls.get("context"), undefined);
+    assert.equal(pi.onCalls.get("context_with_system")?.length, 1);
+    assert.equal(pi.onCalls.get("turn_start")?.length, 1);
   });
 
   it("withheld results zero the usage of the assistants after them (#101)", async () => {
@@ -1258,7 +1317,7 @@ describe("context event handler", () => {
       content: [{ type: "text", text: "[navigate_tree] Output withheld" }],
     } as never);
 
-    const projected = __testHooks.buildContextMessages(sm);
+    const projected = sentMessages(sm);
     assert.deepEqual(
       projected.flatMap((m) =>
         m.role === "assistant" ? [m.usage.totalTokens] : [],
@@ -1342,7 +1401,7 @@ describe("context event handler", () => {
       usage: usageOf(5_000),
     } as never);
 
-    const projected = __testHooks.buildContextMessages(sm);
+    const projected = sentMessages(sm);
     assert.deepEqual(
       projected.flatMap((m) =>
         m.role === "assistant" ? [m.usage.totalTokens] : [],
@@ -1359,7 +1418,7 @@ describe("context event handler", () => {
     const { sm } = setup();
     appendTurn(sm, "u1", "a1", 100);
     appendTurn(sm, "u2", "a2", 90_000);
-    const projected = __testHooks.buildContextMessages(sm);
+    const projected = sentMessages(sm);
     assert.deepEqual(
       projected,
       sm
@@ -1374,32 +1433,6 @@ describe("context event handler", () => {
     );
   });
 
-  it("handler returns messages = tree projection on every call (no leaf-gating)", () => {
-    // R7: every appendMessage advances the leaf, so a "leaf changed since
-    // last turn" heuristic would fire on essentially every call. Always-
-    // replace degenerates to exactly what the deleted wrapper did. Fire the
-    // captured handler twice with no tree change in between — both must
-    // return the same projection (no pass-through case exists to pin, but
-    // this guards against a future conditional reintroducing gating).
-    const { sm, pi } = setup();
-    appendTurn(sm, "u1", "a1", 100);
-    const handlers = pi.onCalls.get("context");
-    assert.ok(handlers, "factory must register a context handler");
-    const first = handlers[0](
-      { type: "context", messages: [] } as never,
-      { sessionManager: sm } as never,
-    );
-    const second = handlers[0](
-      { type: "context", messages: [] } as never,
-      { sessionManager: sm } as never,
-    );
-    assert.deepEqual(first, second);
-    assert.deepEqual(
-      (first as { messages: unknown[] }).messages,
-      sm.buildSessionContext().messages,
-    );
-  });
-
   it("post-rewind: handler returns anchor chain + branch_summary + continuation, none of the abandoned segment", async () => {
     // The headline invariant (#80 shape): after the summary turn lands, the
     // next LLM call (the very next context event) must see the chain up to
@@ -1411,20 +1444,7 @@ describe("context event handler", () => {
     const f = await rewindFixture({ commit: true });
     assert.ok(f.done, "the rewind must deliver its continuation message");
 
-    const handlers = f.pi.onCalls.get("context");
-    assert.ok(handlers, "factory must register a context handler");
-    const outcome = handlers[0](
-      { type: "context", messages: [] } as never,
-      { sessionManager: f.sm } as never,
-    ) as {
-      messages: Array<{
-        role: string;
-        customType?: string;
-        summary?: string;
-        content?: unknown;
-      }>;
-    };
-    const messages = outcome.messages;
+    const messages = fireContext(f.pi, f.ctx);
     const json = JSON.stringify(messages);
 
     // Ends with branch_summary then the continuation.
@@ -1461,11 +1481,7 @@ describe("context event handler", () => {
     );
 
     // idempotent: a second invocation with no tree change returns the same.
-    const again = handlers[0](
-      { type: "context", messages: [] } as never,
-      { sessionManager: f.sm } as never,
-    );
-    assert.deepEqual(again, outcome);
+    assert.deepEqual(fireContext(f.pi, f.ctx), messages);
   });
 });
 
@@ -7770,21 +7786,14 @@ describe("rewind hint: turn_end handler (#44)", () => {
 
       // pi's runtime persists a sent custom message as a `custom_message`
       // entry via `appendCustomMessageEntry`; emulate that write, then run
-      // the extension's own `context` projection and assert the hint text
-      // survives (no customType filtering in `buildContextMessages`).
+      // the extension's own request handler and assert the hint text survives.
       const text = expectedHint(95);
       sm.appendCustomMessageEntry(REWIND_HINT_CUSTOM_TYPE, text, true);
-      const contextHandlers = pi.onCalls.get("context");
-      assert.ok(contextHandlers, "factory must register a context handler");
-      const projected = contextHandlers[0](
-        { type: "context", messages: [] } as never,
-        { sessionManager: sm } as never,
-      ) as { messages: unknown[] };
       assert.ok(
-        JSON.stringify(projected.messages).includes(
+        JSON.stringify(fireContext(pi, ctx)).includes(
           JSON.stringify(text).slice(1, -1),
         ),
-        "the rewind hint custom_message must survive the context projection",
+        "the rewind hint custom_message must survive the request handler",
       );
     } finally {
       cleanupConfigFixture(fixture);
@@ -11461,7 +11470,7 @@ Active anchors (root → leaf, % of 100k):
         );
         assert.deepEqual(
           wire,
-          assistantUsages(__testHooks.buildContextMessages(f.sm) as never),
+          assistantUsages(sentMessages(f.sm) as never),
           "the forced record changes nothing on the wire",
         );
       } finally {
@@ -11495,7 +11504,7 @@ Active anchors (root → leaf, % of 100k):
         );
         assert.equal(usages.length, 4);
         // This lands via `overrideEntryId`: the planner's entry is still in
-        // the frozen view, so `overrideTargetIndex` finds it by id. The
+        // the frozen view, so it is found by id. The
         // id-not-in-view fallback (F1) is pinned on its own in "no
         // context_edits: an entry id outside the view falls back to the
         // newest usage in it".
@@ -11530,7 +11539,7 @@ Active anchors (root → leaf, % of 100k):
 
     it("no override: every stale assistant stays zeroed", () => {
       const { sm } = staleContext();
-      const projected = __testHooks.buildContextMessages(sm);
+      const projected = sentMessages(sm);
       assert.deepEqual(assistantUsages(projected as never), [10, 0, 0]);
       assert.deepEqual(sessionAssistantUsages(sm), [10, 90_000, 95_000]);
     });
@@ -11539,9 +11548,9 @@ Active anchors (root → leaf, % of 100k):
       const { sm } = setup();
       appendTurn(sm, "u1", "a1", 100);
       appendTurn(sm, "u2", "a2", 90_000);
-      const plain = __testHooks.buildContextMessages(sm);
+      const plain = sentMessages(sm);
       assert.deepEqual(assistantUsages(plain as never), [100, 90_000]);
-      const overridden = __testHooks.buildContextMessages(sm, undefined, {
+      const overridden = sentMessages(sm, {
         tokens: 40_000,
         entryId: "not-in-this-view",
       });
@@ -11558,12 +11567,10 @@ Active anchors (root → leaf, % of 100k):
       // Another context-editing extension hides an older entry while the
       // forced record is pending: a3 and the newer, exact a4 turn stale.
       sm.appendContextEdit(older, null);
-      const plain = assistantUsages(
-        __testHooks.buildContextMessages(sm) as never,
-      );
+      const plain = assistantUsages(sentMessages(sm) as never);
       assert.deepEqual(plain, [5_000, 0, 0, 0], "stale ones are zeroed");
       const scoped = assistantUsages(
-        __testHooks.buildContextMessages(sm, undefined, {
+        sentMessages(sm, {
           tokens: 75_490,
           entryId: planner.assistantId,
         }) as never,
@@ -11689,7 +11696,7 @@ Active anchors (root → leaf, % of 100k):
         const wire = assistantUsages(fireContext(f.pi, f.ctx));
         assert.deepEqual(
           wire,
-          assistantUsages(__testHooks.buildContextMessages(f.sm) as never),
+          assistantUsages(sentMessages(f.sm) as never),
           "an ended record adds no override: each assistant keeps its own usage",
         );
         assert.ok(
@@ -11743,7 +11750,7 @@ Active anchors (root → leaf, % of 100k):
         );
         assert.deepEqual(
           wire,
-          assistantUsages(__testHooks.buildContextMessages(f.sm) as never),
+          assistantUsages(sentMessages(f.sm) as never),
           "an ended record changes nothing on the wire",
         );
         // Positive control for the same shape: pending, it does apply.
@@ -11816,9 +11823,7 @@ Active anchors (root → leaf, % of 100k):
           calibrated <= target,
           `the old fit basis is inside the target: ${calibrated} <= ${target}`,
         );
-        const before = await piEstimate(
-          __testHooks.buildContextMessages(f.sm) as never,
-        );
+        const before = await piEstimate(sentMessages(f.sm) as never);
         assert.ok(
           before.tokens > target,
           `pi sees more than the target: ${before.tokens} > ${target}`,
@@ -12221,9 +12226,7 @@ Active anchors (root → leaf, % of 100k):
       );
       const override = { tokens: 40_000, entryId: "not-in-this-view" };
       assert.deepEqual(
-        assistantUsages(
-          __testHooks.buildContextMessages(sm, undefined, override) as never,
-        ),
+        assistantUsages(sentMessages(sm, override) as never),
         [5_000, 40_000, 90_000, 95_000],
         "the newest VISIBLE assistant carries it",
       );
@@ -12231,7 +12234,7 @@ Active anchors (root → leaf, % of 100k):
       // holds only an aborted reply falls through to the visible one.
       assert.deepEqual(
         assistantUsages(
-          __testHooks.buildContextMessages(sm, undefined, {
+          sentMessages(sm, {
             tokens: 40_000,
             entryId: abortedId,
           }) as never,
