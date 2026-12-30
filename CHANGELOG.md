@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
 
 - *(roam)* Double Escape set to "fork", and /fork, open the list of your own messages (closes #213)
 
+### ⚙️ Miscellaneous Tasks
+
+- A new build starts pi-config's own-packages run (closes #227)
+
 
 ## [0.4.0] - 2026-12-29
 
