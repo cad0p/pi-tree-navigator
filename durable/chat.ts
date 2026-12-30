@@ -556,11 +556,7 @@ export class Chat {
    * A timer that knows, when it fires, whether the chat is at work. One that no rewind can come of isn't stored: the app
    * would start a chat nobody has open for nothing.
    */
-  #setTimer(
-    fn: () => void,
-    ms: number,
-    mayRewind = true,
-  ): { clear(): void } {
+  #setTimer(fn: () => void, ms: number, mayRewind = true): { clear(): void } {
     let live = true;
     this.#timers++;
     const first = !this.#confirming;
