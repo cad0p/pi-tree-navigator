@@ -94,7 +94,7 @@ type Runtime = HookApi & {
   context(
     id: ConversationId,
     context: Context,
-    options: { readonly at: EntryId },
+    options?: { readonly at: EntryId },
   ): Promise<ContextView>;
 };
 
@@ -199,9 +199,11 @@ export function createTree(
     const agent = await api.agent(context);
     const door: RequestDoor = {
       read: async (at) =>
-        (await runtime.context(api.conversationId, context, {
-          at: at as unknown as EntryId,
-        })) as unknown as NativeView,
+        (await (at === undefined
+          ? runtime.context(api.conversationId, context)
+          : runtime.context(api.conversationId, context, {
+              at: at as unknown as EntryId,
+            }))) as unknown as NativeView,
       entries: (after) =>
         allEntries(after, (query, limit, cursor) =>
           api.entries(query, limit, cursor, context),
@@ -254,11 +256,12 @@ export function createTree(
   } as unknown as ToolRegistration;
 
   const generation: Partial<GenerationHooks> = {
-    async beforeRequest(_request, api, context) {
+    async beforeRequest(request, api, context) {
       const { chat, door, agent } = await enter(api, context);
       const messages = await chat.beforeRequest(
         door,
         [...agent.tools, ...agent.callable].map(({ name }) => name),
+        request.messages,
       );
       app.changed?.(chat.id);
       return messages && { messages };
