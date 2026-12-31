@@ -846,6 +846,27 @@ describe("a person in the tree", () => {
     }
   }
 
+  it("sends what a hook puts in the chat's place when no rewind waits", async () => {
+    let replaces = false;
+    const extension: Extension = {
+      name: "more",
+      hooks: [
+        hook(GenerationTask, {
+          beforeRequest: () => (replaces ? { messages: [behind] } : undefined),
+        }),
+      ],
+    };
+    const opened = await open(undefined, undefined, {
+      other: { extension, first: true },
+    });
+    await talk(opened, 1, 1);
+    await rewound(opened, "start", "after");
+    replaces = true;
+    await talk(opened, 2, 2);
+    assert.deepEqual(opened.requests.at(-1), [behind]);
+    assert.deepEqual(opened.logs, []);
+  });
+
   it("leaves a hook's change of an old rewind's instruction", async () => {
     let old = false;
     const extension: Extension = {
