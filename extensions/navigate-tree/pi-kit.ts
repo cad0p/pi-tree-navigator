@@ -9,23 +9,20 @@
  */
 import type * as PiAi from "@earendil-works/pi-ai";
 import type * as Pi from "@earendil-works/pi-coding-agent";
-import type { SessionManager } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionContext,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import type * as Typebox from "typebox";
 
 /** The running session behind a session manager: what only the host can reach. */
 export interface SessionHost {
-  /** The settings the session decides from, when it can be reached. */
-  liveSettings(
-    sm: SessionManager,
-  ):
-    | Pick<Pi.SettingsManager, "getCacheWarmingMode" | "getCompactionSettings">
-    | undefined;
-  /** Whether the running session of `sm` can be reached. */
-  ownsSession(sm: SessionManager): boolean;
-  /** Reload the running session's messages after a branch; false when it cannot. */
-  refreshAgentMessages(sm: SessionManager): boolean;
-  /** Tell other extensions that the history was rewritten. */
+  /**
+   * Tell other extensions that the history was rewritten; false when it
+   * cannot. `ctx` is the one pi gave to the handler that did it.
+   */
   emitSessionTree(
+    ctx: ExtensionContext,
     sm: SessionManager,
     oldLeafId: string | null,
     summaryId: string,
@@ -50,6 +47,10 @@ export interface PiKit {
     | "getCompactionReserveTokens"
     | "getSettings"
   >;
+  /** A settings manager over settings already read (`pi.getSettings()`). */
+  piSettingsFrom: (
+    settings: Record<string, unknown>,
+  ) => ReturnType<PiKit["createPiSettings"]>;
   estimateTokens: typeof Pi.estimateTokens;
   /** pi's own idle cache-warming decision for a prompt (pi-ai). */
   evaluateCacheWarming: typeof PiAi.evaluateCacheWarming;
@@ -72,6 +73,7 @@ export let calculateCost: PiKit["calculateCost"];
 export let collectEntriesForBranchSummary: PiKit["collectEntriesForBranchSummary"];
 export let convertToLlm: PiKit["convertToLlm"];
 export let createPiSettings: PiKit["createPiSettings"];
+export let piSettingsFrom: PiKit["piSettingsFrom"];
 export let estimateTokens: PiKit["estimateTokens"];
 export let evaluateCacheWarming: PiKit["evaluateCacheWarming"];
 export let getAgentDir: PiKit["getAgentDir"];
@@ -94,6 +96,7 @@ export function bindPi(kit: PiKit): void {
     collectEntriesForBranchSummary,
     convertToLlm,
     createPiSettings,
+    piSettingsFrom,
     estimateTokens,
     evaluateCacheWarming,
     getAgentDir,

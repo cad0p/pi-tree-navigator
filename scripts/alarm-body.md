@@ -6,14 +6,12 @@ Step: `STEP_PLACEHOLDER` — see the probe run for the exact FAIL line(s): RUN_U
 
 Probed against `@earendil-works/pi-coding-agent` **VERSION_PLACEHOLDER** (latest).
 
-## The remaining reflection points (after #14, #79, #80)
+## What the extension needs of pi's insides
 
-1. `AgentSession.prototype.prompt` — must remain a **writable plain data property** (the extension stashes the original and replaces it with a capture wrapper). If pi switches it to `#`-private or a getter-only accessor, the patch silently no-ops → `anchor`/`list` keep working but session capture dies → post-rewind `agent.state.messages` refresh returns false (warning surfaces in rewind output).
-2. `agent.state.messages` — must remain a **plain writable field** on pi-agent-core's `Agent` (the extension assigns `agent.state.messages = sessionManager.buildSessionContext().messages` after a rewind). If pi makes `state`/`messages` `#`-private or read-only, the refresh throws (caught → returns false → stale messages until next prompt).
-3. `AgentSession._extensionRunner` — must remain a **plain field** whose `emit` dispatches extension events (the extension emits `session_tree` after a rewind, #79). If it goes `#`-private, the emit is skipped (`historyRewriteNotified: false`) and history-mirroring providers (pi-claude-bridge) keep the pre-rewind context.
-4. Turn-boundary contract (#80) — the agent loop must await `finishTurn` (which awaits the extension `turn_end` dispatch, commits the returned boundary entries and honours `continue`) before draining steering messages. If that breaks, the rewind still lands but its continuation is lost or waits for the next user prompt.
+1. `ExtensionRunner.prototype.createContext` must stay a **writable prototype method** whose return value is the very `ctx` a `turn_end` handler gets, and `ExtensionRunner.prototype.emit` must send events to every extension. The extension wraps the first to find the runner and emits `session_tree` on it after a rewind (#79, #124). If that breaks, rewinds still land, but other extensions don't hear of them (`historyRewriteNotified: false`, one notice to the person): pi-napkin brings no changed notes, pi-claude-bridge keeps the pre-rewind context.
+2. Turn-boundary contract (#80): the agent loop must await `finishTurn` (which awaits the extension `turn_end` dispatch, commits the returned boundary entries and honours `continue`) before draining steering messages. If that breaks, the rewind still lands but its continuation is lost or waits for the next user prompt.
 
-Plus transitive deps: `AgentSession` constructor must assign `this.sessionManager` (plain field), `SessionManager.prototype.buildSessionContext` must exist, `AgentSession`/`SessionManager` must stay exported.
+`SessionManager.prototype.buildSessionContext` must exist too, and `ExtensionRunner` and `SessionManager` must stay exported.
 
 ## What to do
 

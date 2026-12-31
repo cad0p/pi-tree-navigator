@@ -48,7 +48,7 @@ This repo uses [`cad0p/semver-calver-release`](https://github.com/cad0p/semver-c
   - `@earendil-works/pi-ai >=0.87.0` (`isContextOverflow` / `isRecoverableLength`, the overflow checks rewind-driven compaction shares with pi)
   - `typebox ^1.0.0` (used to declare the tool's parameter schema; bundled with pi but listed explicitly so a standalone install resolves correctly).
 - Runtime dependency: [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work), loaded on first use by the [idle rewind](#idle-rewind) for `maxBackgroundWait`. If it cannot be loaded, the idle rewind stays off; nothing else uses it.
-- The reflection bootstrap depends on plain (not `#`-private) internal pi/agent fields: `AgentSession.prototype.prompt` (patched for session capture) and `agent.state.messages` (refreshed after a rewind so the next prompt snapshots the rewound chain). After a rewind the extension also emits `session_tree` through the captured session's plain `_extensionRunner` field (#79; see [History-mirroring providers](#history-mirroring-providers-pi-claude-bridge)). Edits to the request run through the **public** `context_with_system` extension event (see “The request is edited, not rebuilt” below), with no reflection. The rewind's same-run continuation relies on pi's `turn_end` boundary contract (handlers awaited before the steering drain, returned entries committed, `continue` honoured; public since 0.87). Verified against pi 1.3.0 via `scripts/pi-upstream-probe.mjs`.
+- After a rewind the extension emits `session_tree` to the other extensions (see [Other extensions hear of a rewind](#other-extensions-hear-of-a-rewind)). pi has no public call for that, so `ExtensionRunner.prototype.createContext` is wrapped to remember which runner made a handler's `ctx`. Edits to the request run through the **public** `context_with_system` event (see “The request is edited, not rebuilt” below). The rewind's same-run continuation relies on pi's `turn_end` boundary contract (handlers awaited before the steering drain, returned entries committed, `continue` honoured; public since 0.87). `scripts/pi-upstream-probe.mjs` checks all of it against a pi version.
 
 ## What you get
 
@@ -368,7 +368,7 @@ Why this is more involved than just calling pi's `branchWithSummary`:
 
 2. **The request is edited, not rebuilt (#122).** pi builds every request from the session (`buildSessionProjection`), so the turn right after a mid-loop rewind already sees the rewound chain. `extensions/navigate-tree/request-view.ts` changes only what the session cannot say: a pending rewind ends the conversation at its instruction, a failed rewind's result is an error, replies measured before a `context_edit` lose their usage, and a forced turn gets its size. All of it runs in `context_with_system`, and a request with nothing to change is left alone. So other extensions' edits stay, and a system prompt that changes mid-chat stays an update behind the cached messages. A handler that changes anything in `context` makes pi fold those updates into the leading prompt, and each one then misses the whole prompt cache. Rewinds that can't go on are ended at `turn_start`, before pi builds the request. The leading prompt is also moved to the front: pi sends it as the system prompt only when it is the first message, and an extension that writes at session start gets ahead of it.
 
-3. **Reflection bootstrap.** Pi's slash-command `navigateTree` has access to `commandCtx.navigateTree`, which mutates `agent.state.messages`. Tool executes don't get that ctx, so we capture every `AgentSession` instance via the prompt patch and replicate the mutation manually. Without it, the on-disk leaf moves but `agent.state.messages` stays stale.
+3. **pi refreshes its own messages.** A rewind lands in a `turn_end` handler. Right after it pi commits what the handler returned and rebuilds `agent.state.messages` from the session, so the extension doesn't.
 
 4. **`summaryFocus` is mandatory.** The summary is the only thing the agent will see of the collapsed work. The first time the agent uses `rewind`, blanket prompts produce vague summaries; subsequent rewinds are weaker. Forcing the agent to articulate `summaryFocus` (appended to the summary instruction as `Additional focus:`) measurably improves what survives.
 
@@ -402,13 +402,17 @@ A quote is cut, and a model that sees the "…" can take it for lost text and as
 
 Input that arrives after the rewind call (user steers, other extensions' messages such as subagent results or timers) is hidden while the rewind is pending. On success it is re-appended onto the new branch in its original order, and the continuation message flags it as new and still unanswered instead of quoting a user message (the next step follows as `Then your next action is …`). On failure it simply becomes visible again, right after the failed rewind's tool result. To pick a different anchor, press Esc and ask again; a steer without Esc does not cancel the rewind.
 
-The continuation message is returned as a `turn_end` boundary entry with `continue: true`: pi commits it right after the handler, before draining queued steers, and guarantees one more provider request — so it lands ahead of anything typed meanwhile and the run continues even after a text-only summary turn. Its `details` carry `status`, `rewindTo`, `newLabel`, `targetId`, `summaryId`, `collapsedEntries`, `contextBefore`/`contextAfter`, `contextWindow`, `summaryAttempts`, `agentMessagesRefreshed`, `historyRewriteNotified`, `reappendedLateMessages`, and the file lists. The rewind hint stays silent on any turn a rewind owns.
+The continuation message is returned as a `turn_end` boundary entry with `continue: true`: pi commits it right after the handler, before draining queued steers, and guarantees one more provider request — so it lands ahead of anything typed meanwhile and the run continues even after a text-only summary turn. Its `details` carry `status`, `rewindTo`, `newLabel`, `targetId`, `summaryId`, `collapsedEntries`, `contextBefore`/`contextAfter`, `contextWindow`, `summaryAttempts`, `historyRewriteNotified`, `reappendedLateMessages`, and the file lists. The rewind hint stays silent on any turn a rewind owns.
+
+### Other extensions hear of a rewind
+
+After every rewind the extension emits `session_tree` with the payload pi's own `navigateTree` emits (`newLeafId`, `oldLeafId`, `summaryEntry`, `fromExtension: true`). [pi-napkin](https://github.com/cad0p/pi-napkin) uses it to bring the notes that changed, pi-claude-bridge to rebuild its session (below). It goes out whatever started the turn: a typed message, a timer or a finished subagent, also right after `/reload` (#99, #124). `details.historyRewriteNotified` on the continuation message records it. When it is `false` (pi changed, or the emit threw) the rewind itself is complete, and the person gets one notice.
 
 ### History-mirroring providers (pi-claude-bridge)
 
 [pi-claude-bridge](https://www.npmjs.com/package/pi-claude-bridge) serves each turn from its own Claude Code session and rebuilds that session from pi's history only when pi signals a rewrite (`session_tree` / `session_compact`). A tool-driven rewind skipped that signal, so the Claude Code query parked at the `navigate_tree` call kept answering with the whole pre-rewind context: the footer stayed at the old percentage because the real request did too (#79).
 
-After every rewind the extension emits `session_tree` with the payload pi's own `navigateTree` emits (`newLeafId`, `oldLeafId`, `summaryEntry`, `fromExtension: true`), after the `agent.state.messages` refresh. The bridge then rebuilds its session from the rewound chain on the next request. `details.historyRewriteNotified` on the continuation message records whether the event went out (`false` when the runner is unreachable or the emit threw; the rewind itself is complete either way).
+With `session_tree` the bridge rebuilds its session from the rewound chain on the next request.
 
 Cache behavior on the bridge:
 
@@ -417,9 +421,7 @@ Cache behavior on the bridge:
 
 ## Limitations
 
-- **Brittle to pi version bumps.** The fix uses two independent reflection points on internals that aren't part of pi's public API: `AgentSession.prototype.prompt` (session capture) and `agent.state.messages` (refreshed after a rewind). A soft one (#79) is `AgentSession._extensionRunner`, used only to emit `session_tree` after a rewind; if it disappears the rewind still works, but history-mirroring providers (pi-claude-bridge) stop rebuilding and `details.historyRewriteNotified` reports `false`. A former third reflection point (`agent.prepareNextTurn*`) was eliminated in v0.2.0, and pi itself builds every request from the session since 0.87; the per-turn systemPrompt/tools/model/thinkingLevel refreshes come from pi's own `_installAgentNextTurnRefresh` (construction-installed since 0.80.3). If a future pi release renames the two remaining fields, switches them to private (`#`) fields, or restructures the class hierarchy, this breaks. The extension fails loudly: `anchor` still works, the rewind continuation message reports `⚠ reflection bootstrap missing — the rewind landed on disk but the next assistant turn may still see the pre-rewind context. Run \`/reload\` (or restart pi) to recover.`, and you'd see context corruption return on the next prompt.
-
-  **Audited against pi 1.2.0 via `scripts/pi-upstream-probe.mjs` (2026-10; #80 re-audit):** the eliminated reflection points stay eliminated (`agent.prepareNextTurnWithContext`, not needed since pi builds every request from the session, and the `prepareNextTurn` double-wrap). The remaining surface is `AgentSession.prototype.prompt` (session capture) and `agent.state.messages` (post-rewind refresh); both are NOT eliminable for the tool-based design: there is no public per-prompt hook for tool executes, and pi's own `navigateTree` refresh lives on `ExtensionCommandContext`, not the `tool.execute` ctx. #80 deleted the cache-preserving summary request and with it every #33/#75 read (`agent.transformContext` capture, `modelRegistry.streamSimple`, `agent.thinkingBudgets`, `settingsManager.getShowCacheMissNotices()`).
+- **One private spot in pi.** `ExtensionRunner.prototype.createContext` is wrapped to reach the runner that emits `session_tree`. If pi renames it or changes what it returns, rewinds still work, but other extensions no longer hear of them: `details.historyRewriteNotified` is `false` and the person gets one notice. `scripts/pi-upstream-probe.mjs` runs daily and fails on it.
 
 - **Anchor early in the turn.** Whatever's in `agent.state.messages` *before* the `anchor` tool call stays in the kept chain. Everything after gets summarized. Anchor at the *start* of a stage for maximum context savings.
 
@@ -445,7 +447,7 @@ Cache behavior on the bridge:
 
 - **Rewind-driven compaction on pi < 1.3.0: z.ai's overflow message.** `@earendil-works/pi-ai` before 1.3.0 does not recognize z.ai's overflow error (`prompt exceeds max length`, the CN endpoint), so that overflow is not detected and ends the run on the error, as without this extension.
 
-- **The reserve-order warning reads pi's settings from disk.** The `session_start` warning (hint reserve below pi's `compaction.reserveTokens`), and rewind-driven compaction before the session is captured, read pi's settings from disk with the session's project trust. An SDK host that runs a session with in-memory settings, or different trust, can disagree with what they read; the disk source is also shared by sessions in one process (like the hint state).
+- **The reserve-order warning reads pi's settings from disk.** The `session_start` warning (hint reserve below pi's `compaction.reserveTokens`), and rewind-driven compaction on a pi without `pi.getSettings`, read pi's settings from disk with the session's project trust. An SDK host that runs a session with in-memory settings, or different trust, can disagree with what they read; the disk source is also shared by sessions in one process (like the hint state).
 
 - **Rewind-driven compaction and later extensions.** At `turn_end` and `agent_before_settle` it stands down when an earlier handler already set `continue` (e.g. a fallback provider retrying on a larger model). An extension loaded after this one that also recovers runs after the drafts were returned.
 
@@ -453,7 +455,7 @@ Cache behavior on the bridge:
 
 - **A restart during a forced rewind** leaves the forced-rewind message in context with no gate.
 
-- **Loading the extension monkey-patches `AgentSession.prototype.prompt` globally.** Every session in the host pi process picks up the patch on import, including sessions that never call `navigate_tree`. The patch is install-on-import and not reversible within a running pi process; restart pi to fully unload it.
+- **Loading the extension wraps `ExtensionRunner.prototype.createContext` globally.** It notes which runner made each context and changes nothing else. Every session in the host pi process gets the wrapper, including sessions that never call `navigate_tree`. It is installed once, when the extension loads, and not reversible within a running pi process; restart pi to fully unload it.
 
 - **`anchor:` and `branch:` are reserved label prefixes.** Any label written via the `/tree` view (`Shift+L` on the selected entry) or by another extension that begins with `anchor:` will be picked up by `list` and addressable by `rewind`'s `rewindTo` / `newLabel`. `branch:<newLabel>` marks the summary turn of a completed rewind; clearing or renaming it makes a restart on that branch read the rewind as unfinished. Avoid both prefixes in manually-set labels.
 
@@ -463,12 +465,12 @@ Cache behavior on the bridge:
 
 ```bash
 pnpm install
-pnpm test          # helpers + dispatch / in-band rewind / reflection bootstrap
+pnpm test          # helpers + dispatch / in-band rewind / session_tree
 pnpm run lint      # biome check extensions/
 pnpm run typecheck # tsc --noEmit
 ```
 
-Tests cover `extensions/navigate-tree/helpers.ts` (pure helpers in `helpers.test.ts`), `extensions/navigate-tree/index.ts` (action dispatch, schema shape, the in-band rewind: accepted result, solo/nested guards, instruction message, frozen request, hidden re-sends, every ending and its outcome entry, rewind-driven compaction (overflow signals, withholding, forced-rewind gate and attempts, final error, either-or with pi's compaction), TUI renderers, tool-call gate, summary-turn completion, context-event projection, reflection bootstrap, `session_tree` emit — in `index.test.ts`), and `extensions/navigate-tree/summary-prompt.ts` (the byte-exact r5d prompt pin and the stored-summary shape — in `summary-prompt.test.ts`). The suite is fully offline: the summary turn is simulated by appending an assistant message and firing `turn_end`. Manual e2e validation against the current pi release is recommended for any pi version bump (the reflection bootstrap depends on `AgentSession.prototype.prompt` / `agent.state.messages` field shapes, and the same-run continuation on pi's `turn_end` ordering).
+Tests cover `extensions/navigate-tree/helpers.ts` (pure helpers in `helpers.test.ts`), `extensions/navigate-tree/index.ts` (action dispatch, schema shape, the in-band rewind: accepted result, solo/nested guards, instruction message, frozen request, hidden re-sends, every ending and its outcome entry, rewind-driven compaction (overflow signals, withholding, forced-rewind gate and attempts, final error, either-or with pi's compaction), TUI renderers, tool-call gate, summary-turn completion, context-event projection, `session_tree` emit — in `index.test.ts`), and `extensions/navigate-tree/summary-prompt.ts` (the byte-exact r5d prompt pin and the stored-summary shape — in `summary-prompt.test.ts`). The suite is fully offline: the summary turn is simulated by appending an assistant message and firing `turn_end`. Manual e2e validation against the current pi release is recommended for any pi version bump (`session_tree` depends on `ExtensionRunner.prototype.createContext`, and the same-run continuation on pi's `turn_end` ordering).
 
 ### Live summary verification
 

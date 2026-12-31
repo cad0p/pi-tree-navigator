@@ -1,9 +1,9 @@
-# Pi upstream reflection probe — daily check that the two remaining
-# reflection points in navigate-tree still work against the latest
+# Pi upstream reflection probe — daily check that the one private spot
+# navigate-tree uses still works against the latest
 # @earendil-works/pi-coding-agent / @earendil-works/pi-agent-core.
 #
-# Why (issue #17): the extension patches `AgentSession.prototype.prompt`
-# and assigns `agent.state.messages` (pi internals, not public API). Pi
+# Why (issue #17): the extension wraps `ExtensionRunner.prototype.createContext`
+# to reach the runner's `emit` (pi internals, not public API). Pi
 # has broken these before without a version bump surfacing it (0.80.3
 # added prepareNextTurnWithContext and silently dead-ended the
 # prepareNextTurn-only hook until v0.1.1). This probe fails LOUDLY the
@@ -12,11 +12,8 @@
 #
 # How: every day (or on workflow_dispatch) the probe job installs the
 # LATEST pi-coding-agent + pi-agent-core into a temp dir and runs
-# scripts/pi-upstream-probe.mjs against them. The probe checks:
-#   1. AgentSession.prototype.prompt — writable plain data property
-#   2. sessionManager plain-field assignment in AgentSession ctor
-#   3. SessionManager.prototype.buildSessionContext exists
-#   4. Agent.prototype.state readable + state.messages writable
+# scripts/pi-upstream-probe.mjs against them; that file's header lists what
+# it checks.
 # Any FAIL → exit 1 → the alarm step files an issue (deduped by title,
 # label `pi-upstream-probe`). A repeat occurrence comments on the
 # existing open issue instead of creating a duplicate.

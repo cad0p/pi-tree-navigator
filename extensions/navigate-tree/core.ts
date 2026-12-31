@@ -73,6 +73,7 @@ import {
   isCacheWarmingReplayable,
   isContextOverflow,
   isRecoverableLength,
+  piSettingsFrom,
   prepareBranchEntries,
   sessionHost,
   Type,
@@ -224,13 +225,9 @@ function parseAliasProviders(
   return map;
 }
 
-// Two warnings: list-site (read-only path; warns about the next turn's
-// context view) and rewind-site (wrote to disk; leads with that). Both
-// suggest /reload first, then restart pi, in that order.
-const REFLECTION_BOOTSTRAP_WARNING_LIST =
-  "⚠ reflection bootstrap missing — anchors and rewinds still work, but the next assistant turn may snapshot pre-bootstrap context. Run `/reload` (or restart pi) to recover.";
-const REFLECTION_BOOTSTRAP_WARNING_REWIND =
-  "⚠ reflection bootstrap missing — the rewind landed on disk but the next assistant turn may still see the pre-rewind context. Run `/reload` (or restart pi) to recover.";
+/** For the person, not the model, which would only repeat it (#124). */
+export const REWIND_NOT_NOTIFIED_TEXT =
+  "navigate_tree: the rewind is done, but other extensions couldn't be told, so notes or a mirrored chat may be out of date. pi may have changed; please report it at github.com/cad0p/pi-tree-navigator/issues.";
 
 /** True for the summary instruction entry of the rewind `toolCallId` (#90). */
 function isSummaryRequestEntry(
@@ -2529,26 +2526,34 @@ export function createNavigateTreeCore(
   } | null = null;
 
   /**
-   * pi's compaction settings for `model` (#101, S3/S4/D9), or `null`. Read
-   * from the captured session's live settings manager, the one pi decides
-   * from; the disk (with the session's project trust) only when no session
-   * is captured.
+   * pi's settings as this session's files say them, or `undefined` before
+   * `session_start`. Throws on a file pi cannot read either.
+   */
+  function settingsOnDisk() {
+    if (!piSettingsSource) return undefined;
+    const { cwd, agentDir, projectTrusted } = piSettingsSource;
+    return createPiSettings(cwd, agentDir, { projectTrusted });
+  }
+
+  /** The settings pi runs with, or `undefined` (pi without `getSettings`). */
+  function settingsInUse() {
+    const settings = readPiSettings();
+    return settings && piSettingsFrom(settings);
+  }
+
+  /**
+   * pi's compaction settings for `model` (#101, S3/S4/D9), or `null`: those
+   * pi runs with, which are the ones it decides from; the disk only on a pi
+   * that cannot say.
    */
   function piCompaction(
-    sm: SessionManager,
     model: OverflowModel | undefined,
   ): { enabled: boolean; reserveTokens: number } | null {
     try {
-      let settingsManager = sessionHost.liveSettings(sm);
-      if (!settingsManager) {
-        if (!piSettingsSource) return null;
-        settingsManager = createPiSettings(
-          piSettingsSource.cwd,
-          piSettingsSource.agentDir,
-          { projectTrusted: piSettingsSource.projectTrusted },
-        );
-      }
-      const settings = settingsManager.getCompactionSettings(model);
+      const settings = (
+        settingsInUse() ?? settingsOnDisk()
+      )?.getCompactionSettings(model);
+      if (!settings) return null;
       return {
         enabled: settings.enabled,
         reserveTokens: settings.reserveTokens,
@@ -2566,7 +2571,6 @@ export function createNavigateTreeCore(
    * off.
    */
   function rewindCompactionTarget(
-    sm: SessionManager,
     sessionId: string,
     model: OverflowModel | undefined,
   ): { contextWindow: number; target: number } | null {
@@ -2585,7 +2589,7 @@ export function createNavigateTreeCore(
       aliasProviders,
     );
     if (reserve === null) return null;
-    const pc = piCompaction(sm, model);
+    const pc = piCompaction(model);
     if (!pc || pc.enabled) return null;
     return {
       contextWindow: model.contextWindow,
@@ -3083,6 +3087,18 @@ export function createNavigateTreeCore(
       : "the summary request could not be delivered";
   }
 
+  let toldNotNotified = false;
+  // Once is enough: it only happens when pi changed under this extension.
+  function warnNotNotified(ctx: ExtensionContext): void {
+    if (toldNotNotified) return;
+    toldNotNotified = true;
+    try {
+      if (ctx.hasUI) ctx.ui.notify(REWIND_NOT_NOTIFIED_TEXT, "warning");
+    } catch {
+      // The rewind itself is complete: never let a notice end it.
+    }
+  }
+
   // Phase 2 of an in-band rewind (#80): branch from the anchor with the
   // summary the live model just wrote. Nothing is in flight — the summary
   // turn has ended — so the rewind tool call, its tool result, the
@@ -3090,6 +3106,7 @@ export function createNavigateTreeCore(
   // synthetic tool_use is needed to keep the new branch structurally valid.
   // Returns the boundary drafts: the continuation, or an ending.
   async function completeRewind(
+    ctx: ExtensionContext,
     sm: SessionManager,
     sessionId: string,
     pending: PendingRewind,
@@ -3252,23 +3269,24 @@ export function createNavigateTreeCore(
       summaryEntryId,
       pending.anchorMarker,
     );
-    const refreshed = sessionHost.refreshAgentMessages(sm);
     // A landed rewind re-arms the hint (#137): when the kept context is still
     // inside the reserve, no later observation climbs above it, so without
     // this the crossing would stay spent for the rest of the session.
     hintTracker.reset();
     const historyRewriteNotified = await sessionHost.emitSessionTree(
+      ctx,
       sm,
       oldLeafId,
       summaryId,
     );
+    if (!historyRewriteNotified) warnNotNotified(ctx);
     return [
       rewindMessageDraft(
         buildRewindDoneText(pending, afterTokens, {
           ...doneFacts,
           lateCount: reappended,
           idle: pending.idleStarted === true,
-        }) + (refreshed ? "" : `\n\n${REFLECTION_BOOTSTRAP_WARNING_REWIND}`),
+        }),
         {
           status: "done",
           rewindTo: pending.rewindTo,
@@ -3280,7 +3298,6 @@ export function createNavigateTreeCore(
           contextAfter: afterTokens,
           contextWindow: pending.contextWindow,
           summaryAttempts: pending.attempts + 1,
-          agentMessagesRefreshed: refreshed,
           historyRewriteNotified,
           readFiles,
           modifiedFiles,
@@ -3438,7 +3455,7 @@ export function createNavigateTreeCore(
     // Another extension's `continue` owns the turn.
     if (!event.continue && messageEntryId && overflowed(message, ctx.model)) {
       overflowedTurns.add(message);
-      const at = rewindCompactionTarget(sm, sessionId, ctx.model);
+      const at = rewindCompactionTarget(sessionId, ctx.model);
       if (at) {
         rewindTurns.add(message);
         if (message.stopReason === "error") return;
@@ -3681,6 +3698,7 @@ export function createNavigateTreeCore(
     try {
       return deliver(
         await completeRewind(
+          ctx,
           sm,
           sessionId,
           pending,
@@ -3768,7 +3786,7 @@ export function createNavigateTreeCore(
           "error" &&
         overflowed(failed, ctx.model)
       ) {
-        const at = rewindCompactionTarget(sm, sessionId, ctx.model);
+        const at = rewindCompactionTarget(sessionId, ctx.model);
         const result = at
           ? startRewindCompaction(
               sm,
@@ -4173,15 +4191,10 @@ export function createNavigateTreeCore(
    * compaction is off (on, both features are off and D9 says so).
    */
   function reserveOrderWarnings(model: OverflowModel | undefined): string[] {
-    if (!piSettingsSource) return [];
     const warnings: string[] = [];
     try {
-      const settings = createPiSettings(
-        piSettingsSource.cwd,
-        piSettingsSource.agentDir,
-        { projectTrusted: piSettingsSource.projectTrusted },
-      );
-      if (settings.getCompactionSettings(model).enabled) return [];
+      const settings = settingsOnDisk();
+      if (!settings || settings.getCompactionSettings(model).enabled) return [];
       const keys = new Set<string>();
       if (model) keys.add(`${model.provider}/${model.id}`);
       for (const key of hintByModel.keys()) keys.add(key);
@@ -4484,7 +4497,7 @@ export function createNavigateTreeCore(
     // the hint and rewind-driven compaction are off, and the crossing shows
     // why (TUI only; headless stays silent). The crossing is spent.
     // (`compaction.enabled` has no per-model override: no `ctx.model` read.)
-    if (piCompaction(sm as SessionManager, undefined)?.enabled) {
+    if (piCompaction(undefined)?.enabled) {
       if (ctx.hasUI) ctx.ui.notify(REWIND_COMPACTION_OFF_TEXT, "error");
       return;
     }
@@ -4643,30 +4656,19 @@ export function createNavigateTreeCore(
 
   /**
    * The `cacheWarming` mode pi runs with (#179), asked of pi's own settings
-   * manager: the live session's when it can be reached, else the one this
-   * session's files produce (as `piCompaction` does). Its
+   * manager over this session's files. Its
    * `getCacheWarmingMode()` validates the configured value against pi's own
    * list, falls back to pi's own default — "streaming" before pi 1.5.1,
    * "idle" since — and reads the global layer only, which is where pi reads
-   * this key and where `getSettings()` cannot tell it from the project layer.
+   * this key and where `getSettings()` cannot tell it from the project layer:
+   * so that one is asked only before the files are known.
    *
-   * `undefined` when neither manager is reachable (a pi before cache warming
+   * `undefined` when neither can be asked (a pi before cache warming
    * has no such setting): nothing is known, so nothing is said.
    */
-  function piCacheWarmingMode(
-    sm: SessionManager,
-  ): CacheWarmingMode | undefined {
+  function piCacheWarmingMode(): CacheWarmingMode | undefined {
     try {
-      let manager = sessionHost.liveSettings(sm);
-      if (!manager) {
-        if (!piSettingsSource) return undefined;
-        manager = createPiSettings(
-          piSettingsSource.cwd,
-          piSettingsSource.agentDir,
-          { projectTrusted: piSettingsSource.projectTrusted },
-        );
-      }
-      return manager.getCacheWarmingMode();
+      return (settingsOnDisk() ?? settingsInUse())?.getCacheWarmingMode();
     } catch {
       // A pi that cannot answer: its settings are unreadable or rejected.
       return undefined;
@@ -4749,7 +4751,7 @@ export function createNavigateTreeCore(
           promptTokens,
           ctx.model,
           sm,
-          piCacheWarmingMode(sm),
+          piCacheWarmingMode(),
         ),
       );
       if (!economics?.fire) return undefined;
@@ -4850,7 +4852,7 @@ export function createNavigateTreeCore(
         return;
       }
       if (hasUI && !state.warned) {
-        const cacheWarming = piCacheWarmingMode(sm);
+        const cacheWarming = piCacheWarmingMode();
         const warning =
           cacheWarming === undefined
             ? undefined
@@ -5155,7 +5157,6 @@ Operations (set \`action\`):
         const totalTokens = leafId
           ? estimateAtEntry(allEntries, leafId, byId, modelId, estIndex)
           : estimateActiveBranchTokens(sm);
-        const reflectionOk = sessionHost.ownsSession(sm);
 
         // The shared anchor viewer (#141): rewind targets only.
         const anchors = formatActiveAnchors(
@@ -5169,10 +5170,7 @@ Operations (set \`action\`):
         );
         const count = anchors.names.length;
 
-        const reflectionWarning = reflectionOk
-          ? ""
-          : ` · ${REFLECTION_BOOTSTRAP_WARNING_LIST}`;
-        const header = `[list] · ${count} label${count === 1 ? "" : "s"} · ctx ${formatPct1(totalTokens, cw)}${cw > 0 ? ` of ${formatWindow(cw)}` : ""}${reflectionWarning}`;
+        const header = `[list] · ${count} label${count === 1 ? "" : "s"} · ctx ${formatPct1(totalTokens, cw)}${cw > 0 ? ` of ${formatWindow(cw)}` : ""}`;
         const body = count ? anchors.text : "No labels on the active branch.";
         return {
           content: [{ type: "text", text: `${header}\n\n${body}` }],
@@ -5180,7 +5178,6 @@ Operations (set \`action\`):
             count,
             contextTokens: totalTokens,
             contextWindow: cw,
-            reflectionOk,
           },
         };
       }
@@ -5536,7 +5533,7 @@ Operations (set \`action\`):
         return pending.instructionSent === true || over;
       }
       if (forcedActive(sessionId)) return true;
-      return over && rewindCompactionTarget(sm, sessionId, model) !== null;
+      return over && rewindCompactionTarget(sessionId, model) !== null;
     },
   };
 }
@@ -5610,13 +5607,4 @@ export const coreTestHooks = {
     if (record === undefined) records.delete(sessionId);
     else records.set(sessionId, { ...record });
   },
-  /**
-   * The reflection-bootstrap-missing warning strings, split per site.
-   * Exported so tests can pin the per-site verbatim wording (the `list`
-   * site is read-only and uses the read-only phrasing; the `rewind` site
-   * writes to disk and uses the write phrasing). Tests assert literal
-   * containment at each site to catch drift.
-   */
-  REFLECTION_BOOTSTRAP_WARNING_LIST,
-  REFLECTION_BOOTSTRAP_WARNING_REWIND,
 };

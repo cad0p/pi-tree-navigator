@@ -32,6 +32,7 @@ bindPi({
   collectEntriesForBranchSummary,
   convertToLlm,
   createPiSettings: (...args) => SettingsManager.create(...args),
+  piSettingsFrom: (settings) => SettingsManager.inMemory(settings),
   estimateTokens,
   getAgentDir,
   evaluateCacheWarming,
