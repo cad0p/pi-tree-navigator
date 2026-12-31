@@ -65,7 +65,9 @@ function messageKeys(messages: readonly AgentMessage[]): string[] {
         ? message.toolCallId
         : message.role === "custom"
           ? message.customType
-          : "";
+          : message.role === "assistant"
+            ? message.responseId
+            : "";
     const key = `${message.role} ${message.timestamp} ${kind}`;
     const count = seen.get(key) ?? 0;
     seen.set(key, count + 1);
@@ -133,9 +135,13 @@ export function requestView(
   }));
   // While a rewind waits for its summary the conversation ends at its
   // instruction, so every attempt sends the same messages. A system message
-  // behind it stays: it says which tools and prompt are in force.
-  const kept = given.filter(({ key }) => !late.has(key));
-  if (instruction && !given.some(({ key }) => key === instruction.key)) {
+  // behind it stays: it says which tools and prompt are in force. Without the
+  // instruction there is no such place, and what came later goes by key.
+  const end = given.findIndex(({ key }) => key === instruction?.key);
+  const kept = given.filter(({ message, key }, i) =>
+    end < 0 ? !late.has(key) : i <= end || message.role === "system",
+  );
+  if (instruction && end < 0) {
     kept.push({
       ...instruction,
       message: structuredClone(instruction.message),

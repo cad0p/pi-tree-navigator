@@ -148,6 +148,34 @@ describe("requestView (#122)", () => {
     assert.deepEqual(out, given.slice(0, 3));
   });
 
+  it("a message another extension adds behind the instruction does not go out, a prompt update does", () => {
+    const { given, out } = view(
+      [system("prompt", 1), custom("instruction", 2), system("update", 3)],
+      { instructionEntryId: "e1" },
+      (messages) => [...messages, user("added", 9)],
+    );
+    assert.deepEqual(out, given.slice(0, 3));
+  });
+
+  it("a late message is dropped though another of its moment stands before it", () => {
+    const { given, out } = view(
+      [system("prompt", 1), custom("instruction", 2), user("late", 3)],
+      { instructionEntryId: "e1" },
+      ([prompt, ...rest]) => [prompt, user("added", 3), ...rest],
+    );
+    assert.deepEqual(out, given.slice(0, 3));
+  });
+
+  it("the size goes on the planner's reply though another of its moment stands before it", () => {
+    const planner = { ...reply(20, 2), responseId: "r1" } as AgentMessage;
+    const { out } = view(
+      [system("prompt", 1), planner],
+      { usage: { tokens: 7, entryId: "e1" } },
+      ([prompt, ...rest]) => [prompt, reply(5, 2), ...rest],
+    );
+    assert.deepEqual(usages(out), [5, 7]);
+  });
+
   it("a failed rewind's result is an error, with the text the request has", () => {
     const { given, out } = view(
       [system("prompt", 1), result("a", 2), result("b", 2)],

@@ -802,6 +802,98 @@ describe("a person in the tree", () => {
     });
   }
 
+  const instruction = (message: Message) =>
+    /Summarize only messages/.test(words(message));
+  const behind = { role: "user", content: "keep going", timestamp: 9 } as const;
+  const doings: [string, (messages: Message[]) => Message[]][] = [
+    ["adds a message behind it", (messages) => [...messages, behind]],
+    ["takes it out", (messages) => messages.filter((m) => !instruction(m))],
+    ["puts something else in the chat's place", () => [behind]],
+  ];
+  for (const changed of [false, true]) {
+    for (const [what, change] of doings) {
+      it(`ends a rewind's request at its instruction when a hook before it ${what}${changed ? " and the system prompt has changed" : ""}`, async () => {
+        let part = "one";
+        const extension: Extension = {
+          name: "more",
+          hooks: [
+            hook(GenerationTask, {
+              beforeRequest: ({ messages }) => {
+                if (messages.some(instruction)) {
+                  return { messages: change([...messages]) };
+                }
+                if (changed && messages.length > 3) part = "two";
+                return undefined;
+              },
+            }),
+          ],
+        };
+        const opened = await open(undefined, undefined, {
+          inPlace: true,
+          part: () => part,
+          other: { extension, first: true },
+        });
+        await talk(opened, 1, 1);
+        const { summary } = await rewound(opened, "start", "after");
+        const at = summary.findIndex(instruction);
+        assert.deepEqual(
+          summary.slice(at).map(({ role }) => role),
+          changed ? ["user", "system"] : ["user"],
+        );
+        assert.deepEqual(said(summary).slice(0, 2), ["q1", "a1"]);
+        assert.deepEqual(opened.logs, []);
+      });
+    }
+  }
+
+  it("sends what a hook puts in the chat's place when no rewind waits", async () => {
+    let replaces = false;
+    const extension: Extension = {
+      name: "more",
+      hooks: [
+        hook(GenerationTask, {
+          beforeRequest: () => (replaces ? { messages: [behind] } : undefined),
+        }),
+      ],
+    };
+    const opened = await open(undefined, undefined, {
+      other: { extension, first: true },
+    });
+    await talk(opened, 1, 1);
+    await rewound(opened, "start", "after");
+    replaces = true;
+    await talk(opened, 2, 2);
+    assert.deepEqual(opened.requests.at(-1), [behind]);
+    assert.deepEqual(opened.logs, []);
+  });
+
+  it("leaves a hook's change of an old rewind's instruction", async () => {
+    let old = false;
+    const extension: Extension = {
+      name: "more",
+      hooks: [
+        hook(GenerationTask, {
+          beforeRequest: ({ messages }) =>
+            old
+              ? { messages: messages.filter((m) => !instruction(m)) }
+              : undefined,
+        }),
+      ],
+    };
+    const opened = await open(undefined, undefined, {
+      other: { extension, first: true },
+    });
+    await talk(opened, 1, 1);
+    await rewound(opened, "start", "after");
+    await go(opened.chat, "## Goal Ship it.");
+    old = true;
+    await talk(opened, 2, 2);
+    const request = said(opened.requests.at(-1));
+    assert.deepEqual(request.slice(-2), ["## Goal\nShip it.", "q2"]);
+    assert.ok(!opened.requests.at(-1)?.some(instruction));
+    assert.deepEqual(opened.logs, []);
+  });
+
   it("summarizes the branch it leaves when asked", async () => {
     const storage = kept(new MemoryStorage());
     const first = await open(storage);
