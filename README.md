@@ -447,7 +447,7 @@ Cache behavior on the bridge:
 
 - **Rewind-driven compaction on pi < 1.3.0: z.ai's overflow message.** `@earendil-works/pi-ai` before 1.3.0 does not recognize z.ai's overflow error (`prompt exceeds max length`, the CN endpoint), so that overflow is not detected and ends the run on the error, as without this extension.
 
-- **The reserve-order warning reads pi's settings from disk.** The `session_start` warning (hint reserve below pi's `compaction.reserveTokens`), and rewind-driven compaction before the session is captured, read pi's settings from disk with the session's project trust. An SDK host that runs a session with in-memory settings, or different trust, can disagree with what they read; the disk source is also shared by sessions in one process (like the hint state).
+- **The reserve-order warning reads pi's settings from disk.** The `session_start` warning (hint reserve below pi's `compaction.reserveTokens`), and rewind-driven compaction on a pi without `pi.getSettings`, read pi's settings from disk with the session's project trust. An SDK host that runs a session with in-memory settings, or different trust, can disagree with what they read; the disk source is also shared by sessions in one process (like the hint state).
 
 - **Rewind-driven compaction and later extensions.** At `turn_end` and `agent_before_settle` it stands down when an earlier handler already set `continue` (e.g. a fallback provider retrying on a larger model). An extension loaded after this one that also recovers runs after the drafts were returned.
 
@@ -455,7 +455,7 @@ Cache behavior on the bridge:
 
 - **A restart during a forced rewind** leaves the forced-rewind message in context with no gate.
 
-- **Loading the extension monkey-patches `AgentSession.prototype.prompt` globally.** Every session in the host pi process picks up the patch on import, including sessions that never call `navigate_tree`. The patch is install-on-import and not reversible within a running pi process; restart pi to fully unload it.
+- **Loading the extension wraps `ExtensionRunner.prototype.createContext` globally.** It notes which runner made each context and changes nothing else. Every session in the host pi process gets the wrapper, including sessions that never call `navigate_tree`. It is installed once, when the extension loads, and not reversible within a running pi process; restart pi to fully unload it.
 
 - **`anchor:` and `branch:` are reserved label prefixes.** Any label written via the `/tree` view (`Shift+L` on the selected entry) or by another extension that begins with `anchor:` will be picked up by `list` and addressable by `rewind`'s `rewindTo` / `newLabel`. `branch:<newLabel>` marks the summary turn of a completed rewind; clearing or renaming it makes a restart on that branch read the rewind as unfinished. Avoid both prefixes in manually-set labels.
 

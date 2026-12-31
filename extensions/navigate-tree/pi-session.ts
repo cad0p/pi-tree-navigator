@@ -26,8 +26,8 @@ export function rememberRunners(): void {
   if (proto[WRAPPED_KEY] || typeof proto.createContext !== "function") return;
   const createContext = proto.createContext;
   const map = runners();
-  proto.createContext = function (this: ExtensionRunner) {
-    const ctx = createContext.call(this);
+  proto.createContext = function (this: ExtensionRunner, ...args) {
+    const ctx = createContext.apply(this, args);
     map.set(ctx, this);
     return ctx;
   };

@@ -24,7 +24,7 @@
  * `session_tree` after a rewind. If pi renames it, a rewind still works, the
  * person gets one notice and `historyRewriteNotified` is false.
  *
- * Verified against pi 1.3.0 via `scripts/pi-upstream-probe.mjs`.
+ * Verified against pi 1.12.0 via `scripts/pi-upstream-probe.mjs`.
  * pi builds every request from the session; request-view.ts edits it in
  * the public `context_with_system` event, with no reflection. The rewind summary is written in-band by the live model
  * (#80): no out-of-loop summarization request exists.
