@@ -2,21 +2,13 @@
 /**
  * pi-tree-navigator upstream reflection probe.
  *
- * Verifies the two remaining reflection points (plus their transitive
- * dependencies) still exist with the required shape in the installed
+ * Verifies that what the extension needs of pi's insides (plus its
+ * dependencies) still exists with the required shape in the installed
  * @earendil-works/pi-coding-agent / @earendil-works/pi-agent-core.
  *
- * Reflection points (after #14, #79, #80):
- *   1. `AgentSession.prototype.prompt` — must be a writable plain data
- *      property (not `#`-private, not a getter-only accessor). The
- *      extension stashes the original and replaces it with a wrapper.
- *   2. `session.agent.state.messages` — `agent` is pi-agent-core's Agent
- *      (exposed as a plain field on AgentSession), `agent.state` must be
- *      readable and `agent.state.messages` writable (plain fields, not
- *      `#`-private). The extension assigns `agent.state.messages = ...`.
- *   3. `AgentSession._extensionRunner` + `ExtensionRunner.emit` (#79) — the
- *      rewind emits `session_tree` through it so history-mirroring
- *      extensions (pi-claude-bridge) rebuild from the rewound chain.
+ * The one private spot (#79, #99, #124): `ExtensionRunner.prototype`'s
+ * `createContext` is wrapped to remember which runner made a handler's
+ * `ctx`, and that runner's `emit` sends `session_tree` after a rewind.
  *
  * Load-bearing host ordering (#80): the in-band rewind completes in a
  * `turn_end` handler and returns its continuation as a boundary entry with
@@ -30,12 +22,10 @@
  * are gone.
  *
  * Transitive dependencies:
- *   - `AgentSession` constructor assigns `this.sessionManager` (plain
- *     field) — `findOwningSession` compares it to `ctx.sessionManager`.
  *   - `SessionManager.prototype.buildSessionContext()` still exists.
  *   - `SessionManager.prototype.getEntries` / `getBranch` / `getLabel`
  *     exist (the rewind hint's anchor walk, #84).
- *   - `AgentSession` + `SessionManager` are still exported from the
+ *   - `ExtensionRunner` + `SessionManager` are still exported from the
  *     package root.
  *
  * Runtime import surface: the probe also extracts every runtime named
@@ -86,7 +76,7 @@ function resolveDist(pkgName, entry = "dist/index.js") {
   return null;
 }
 
-let AgentSession, SessionManager, Agent, SettingsManager;
+let SessionManager, Agent, SettingsManager;
 
 try {
   const codingAgentDist = resolveDist("@earendil-works/pi-coding-agent");
@@ -97,36 +87,15 @@ try {
   }
 
   const codingAgent = await import(pathToFileURL(codingAgentDist));
-  AgentSession = codingAgent.AgentSession;
   SessionManager = codingAgent.SessionManager;
   SettingsManager = codingAgent.SettingsManager;
 
   const core = await import(pathToFileURL(coreDist));
   Agent = core.Agent;
 
-  // --- 1. AgentSession.prototype.prompt ---
-  check("AgentSession exported", typeof AgentSession === "function", typeof AgentSession);
-  const proto = AgentSession.prototype;
-  const promptDesc = Object.getOwnPropertyDescriptor(proto, "prompt");
-  check(
-    "prompt is own data property",
-    !!promptDesc && "value" in promptDesc && !promptDesc.get,
-    JSON.stringify(promptDesc ? { writable: promptDesc.writable, hasGet: !!promptDesc.get } : null),
-  );
-  check("prompt is writable", !promptDesc || promptDesc.writable !== false, "");
-  check("prompt is a function", typeof proto.prompt === "function", typeof proto.prompt);
-
-  // --- 2. sessionManager plain instance field (constructor assignment) ---
-  // The d.ts says `readonly sessionManager: SessionManager`. Verify the dist
-  // source assigns `this.sessionManager =` (plain field, not `this.#...`).
   const sessionSrc = readFileSync(
     path.join(path.dirname(codingAgentDist), "core/agent-session.js"),
     "utf8",
-  );
-  check(
-    "sessionManager plain-field assignment",
-    /this\.sessionManager\s*=\s*config\.sessionManager/.test(sessionSrc),
-    sessionSrc.includes("this.#sessionManager") ? "FOUND #-private" : "plain this.sessionManager = found",
   );
 
   // --- 3. SessionManager.buildSessionContext ---
@@ -137,7 +106,7 @@ try {
     typeof SessionManager?.prototype?.buildSessionContext,
   );
   // The extension calls it with NO args and expects { messages } back
-  // (index.ts: refreshAgentMessages). A signature change (required param)
+  // (core.ts, estimateActiveBranchTokens). A signature change (required param)
   // or a return-shape change would pass the existence check above but
   // throw/break at runtime — so call it for real. The stub carries the
   // 0.87+/1.x `buildSessionProjection` dependency (the 1.x implementation
@@ -175,36 +144,7 @@ try {
     );
   }
 
-  // --- 4. Agent.state accessor + messages writable ---
   check("Agent exported (pi-agent-core)", typeof Agent === "function", typeof Agent);
-  const stateDesc = Object.getOwnPropertyDescriptor(Agent.prototype, "state");
-  check(
-    "Agent.prototype.state readable",
-    !!stateDesc && !!stateDesc.get,
-    JSON.stringify(stateDesc ? { hasGet: !!stateDesc.get, hasValue: "value" in stateDesc } : null),
-  );
-
-  // agent.state.messages: the extension ASSIGNS it. In pi-agent-core the
-  // state setter copies the array (see agent.js createMutableAgentState:
-  // `set messages(nextMessages) { messages = nextMessages.slice() }`).
-  // Verify the accessor pair exists in source (stronger than a bare
-  // `includes("messages")` — catches getter-only messages, which would
-  // make the assignment throw in strict mode / silently no-op).
-  const agentSrc = readFileSync(
-    path.join(path.dirname(coreDist), "agent.js"),
-    "utf8",
-  );
-  check(
-    "state.messages writable (source: set messages accessor)",
-    /set\s+messages\s*\(/.test(agentSrc) &&
-      /get\s+messages\s*\(/.test(agentSrc) &&
-      !agentSrc.includes("this.#state"),
-    agentSrc.includes("this.#state")
-      ? "#-private state"
-      : /set\s+messages\s*\(/.test(agentSrc)
-        ? "set messages accessor found"
-        : "set messages accessor MISSING",
-  );
 
   // --- 7. SessionManager.getSessionId (#33/#75) ---
   check(
@@ -213,25 +153,38 @@ try {
     typeof SessionManager?.prototype?.getSessionId,
   );
 
-  // --- 7d. AgentSession._extensionRunner + ExtensionRunner.emit (#79) ---
-  // After a rewind the extension emits `session_tree` through the captured
-  // session's runner, mirroring pi's own navigateTree, so history-mirroring
-  // extensions (pi-claude-bridge) rebuild. A `#`-private runner or a missing
-  // `emit` makes the notification a silent no-op (`historyRewriteNotified:
-  // false`) and the bridge keeps the pre-rewind context.
-  check(
-    "AgentSession._extensionRunner plain field (#79)",
-    /this\._extensionRunner\s*=/.test(sessionSrc) &&
-      !sessionSrc.includes("this.#extensionRunner"),
-    /this\._extensionRunner\s*=/.test(sessionSrc)
-      ? "plain this._extensionRunner = found"
-      : "_extensionRunner assignment MISSING",
-  );
-  check(
-    "ExtensionRunner.emit is prototype method (#79)",
-    typeof codingAgent.ExtensionRunner?.prototype?.emit === "function",
-    typeof codingAgent.ExtensionRunner?.prototype?.emit,
-  );
+  // --- 7d. a handler's ctx leads to its runner (#79, #99, #124) ---
+  // A real runner with one `turn_end` handler: the ctx it gets must be the
+  // object `createContext` returned, or `session_tree` never goes out.
+  const Runner = codingAgent.ExtensionRunner;
+  let sameCtx = false;
+  let ctxDetail = "";
+  try {
+    const made = new Set();
+    const runner = Object.create(Runner.prototype);
+    let got;
+    runner.extensions = [
+      { path: "probe", handlers: new Map([["turn_end", [(_event, ctx) => void (got = ctx)]]]) },
+    ];
+    runner.createContext = () => {
+      const ctx = {};
+      made.add(ctx);
+      return ctx;
+    };
+    await runner.emitBoundary({ type: "turn_end" }, async () => ({}));
+    sameCtx = made.has(got);
+  } catch (e) {
+    ctxDetail = e instanceof Error ? e.message : String(e);
+  }
+  check("turn_end handlers get the ctx createContext made (#124)", sameCtx, ctxDetail);
+  for (const name of ["createContext", "emit"]) {
+    const desc = Object.getOwnPropertyDescriptor(Runner?.prototype ?? {}, name);
+    check(
+      `ExtensionRunner.${name} is a writable prototype method`,
+      typeof desc?.value === "function" && desc.writable === true,
+      typeof desc?.value,
+    );
+  }
   check(
     "navigateTree emits session_tree (#79 payload parity)",
     /type:\s*"session_tree"/.test(sessionSrc),

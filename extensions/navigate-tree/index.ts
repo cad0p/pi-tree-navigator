@@ -2,9 +2,9 @@
  * navigate-tree — agent-callable session tree navigation.
  *
  * See README “Implementation notes” for the user-facing narrative
- * (in-band summary turn, edits to the request, reflection
- * bootstrap). This file-level JSDoc carries only source-internal facts
- * the README doesn't.
+ * (in-band summary turn, edits to the request, telling other extensions).
+ * This file-level JSDoc carries only source-internal facts the README
+ * doesn't.
  *
  * `/tree`-visible artifacts (empirical):
  *   • The abandoned branch of every rewind ends with the rewind tool
@@ -19,24 +19,10 @@
  *     user-text rendering and the API doesn't reject it. No walk-up
  *     logic at anchor time.
  *
- * Reflection bootstrap replicates pi's own slash-command line
- * verbatim (kept symmetric so a pi rename here surfaces as the
- * runtime warning rather than silently drifting):
- *
- *   this.agent.state.messages = this.sessionManager.buildSessionContext().messages;
- *
- * Risks of the reflection approach:
- *   • If pi switches either of the two fields this extension reads —
- *     `AgentSession.prototype.prompt` or `agent.state.messages` —
- *     to ES `#` private fields, this breaks fundamentally.
- *   • If pi renames or restructures any of these fields, this breaks.
- *   • `AgentSession._extensionRunner` (#79) is read only to emit
- *     `session_tree` after a rewind; losing it degrades silently
- *     (`historyRewriteNotified: false`, history mirrors stay stale).
- *   • Patches `AgentSession.prototype.prompt` globally on import; not
- *     reversible without a process restart; affects every session in
- *     the pi process, including sessions that never call
- *     `navigate_tree`.
+ * `ExtensionRunner.prototype.createContext` is wrapped once per process
+ * (pi-session.ts), for every session in it: the way to the runner that emits
+ * `session_tree` after a rewind. If pi renames it, a rewind still works, the
+ * person gets one notice and `historyRewriteNotified` is false.
  *
  * Verified against pi 1.3.0 via `scripts/pi-upstream-probe.mjs`.
  * pi builds every request from the session; request-view.ts edits it in
@@ -52,11 +38,10 @@ import {
   type ReadEnv,
 } from "./core.ts";
 import "./pi-bind.ts";
-import { patchAgentSessionPrototype, sessionTestHooks } from "./pi-session.ts";
+import { rememberRunners } from "./pi-session.ts";
 import { registerRows } from "./rows.ts";
 
 export * from "./core.ts";
-export { MAX_SESSION_REFS } from "./pi-session.ts";
 export { wrapPlainLine } from "./rows.ts";
 
 /** pi's entry point: the factory bound to the live process environment. */
@@ -69,7 +54,7 @@ export function createNavigateTreeExtension(
   readEnv: ReadEnv,
   deps: NavigateTreeDeps = {},
 ) {
-  patchAgentSessionPrototype();
+  rememberRunners();
   createNavigateTreeCore(pi, readEnv, deps);
   registerRows(pi);
 }
@@ -79,12 +64,10 @@ export function createNavigateTreeExtension(
  *
  * The `__` prefix and individual member names are subject to change in any
  * release without a semver-major bump. Intended exclusively for hermetic
- * tests within this package; the hooks reach into module-internal state
- * (the `AgentSession.prototype` patch, the `seenSessions` WeakSet, the
- * `sessionInstances` array) and are
- * not designed for external consumption.
+ * tests within this package; the hooks reach into module-internal state and
+ * are not designed for external consumption.
  *
  * If you found this via `node_modules` archaeology, you're holding it
  * wrong — use the registered tool surface (`navigate_tree`) instead.
  */
-export const __testHooks = { ...sessionTestHooks, ...coreTestHooks };
+export const __testHooks = coreTestHooks;

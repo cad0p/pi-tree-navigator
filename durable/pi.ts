@@ -99,6 +99,7 @@ export function bindCore(options: {
     collectEntriesForBranchSummary,
     convertToLlm,
     createPiSettings: settings,
+    piSettingsFrom: (own) => SettingsManager.inMemory(own),
     estimateTokens,
     evaluateCacheWarming,
     getAgentDir: () => options.agentDir,
@@ -108,11 +109,7 @@ export function bindCore(options: {
     isRecoverableLength,
     prepareBranchEntries,
     sessionHost: {
-      liveSettings: settings,
-      // The context goes out from the mirror at every request.
-      ownsSession: () => true,
-      refreshAgentMessages: () => true,
-      emitSessionTree: async (sm) => {
+      emitSessionTree: async (_ctx, sm) => {
         await rewound.get(sm)?.();
         return true;
       },

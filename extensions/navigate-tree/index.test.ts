@@ -1,5 +1,5 @@
 /**
- * Tests for navigate-tree dispatch + reflection bootstrap.
+ * Tests for navigate-tree dispatch and the in-band rewind.
  *
  * Node test runner. Run with: pnpm test
  *
@@ -11,10 +11,8 @@
  *   - A minimal fake `ExtensionAPI` captures the registered tool and routes
  *     `setLabel` calls into `sm.appendLabelChange` so `sm.getLabel` reflects
  *     state set by the tool.
- *   - Tests that exercise reflection install a fake AgentSession-shaped
- *     object on the module-internal `sessionInstances` array via
- *     `__testHooks.captureSession` (the prototype patch is restored between
- *     tests via `__testHooks.resetPrototype()` in `afterEach`).
+ *   - Tests of `session_tree` give the handlers a ctx made by pi's own
+ *     `ExtensionRunner.createContext` (`ctxOfRunner`).
  *   - `rewind` is in-band (#80): the tool call only returns the summary
  *     instruction; tests then append the model's summary turn to the
  *     SessionManager and fire the registered `turn_end` handlers, exactly as
@@ -34,7 +32,6 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
-  type AgentSession,
   buildSessionContext,
   CONFIG_DIR_NAME,
   type ContextUsage,
@@ -84,7 +81,6 @@ import navigateTreeDefault, {
   firstNextStep,
   lastPromptTokens,
   MAX_HINT_WALK_DEPTH,
-  MAX_SESSION_REFS,
   MAX_SUMMARY_ATTEMPTS,
   MIN_REWIND_SAVINGS_TOKENS,
   MIN_SUMMARY_FOCUS_LENGTH,
@@ -92,6 +88,7 @@ import navigateTreeDefault, {
   PREFER_OLDEST_ANCHOR,
   REWIND_ABORTED_TEXT,
   REWIND_CUSTOM_TYPE,
+  REWIND_NOT_NOTIFIED_TEXT,
   REWIND_OUTCOME_CUSTOM_TYPE,
   SIBLING_CANCELLED_REASON,
   SIBLING_CANCELLED_TEXT,
@@ -130,10 +127,6 @@ import {
   buildSummaryInstruction,
   buildSummaryRequestText,
 } from "./summary-prompt.ts";
-
-afterEach(() => {
-  __testHooks.resetPrototype();
-});
 
 /**
  * A test-owned environment for instances built through this wrapper (and so
@@ -570,63 +563,34 @@ function setup(
   return { sm, pi, ctx, tool, env };
 }
 
-/**
- * Build a fake AgentSession-shaped object with the mutable `agent.state`
- * surface the reflection bootstrap touches. Cast through unknown so the test
- * doesn't depend on every field of the real class.
- */
-interface FakeAgentSession {
-  sessionManager: SessionManager;
-  /** Plain field on `AgentSession`; the settings the session decides from. */
-  settingsManager?: SettingsManager;
-  agent: {
-    state: { systemPrompt: string; messages: unknown[]; tools: unknown[] };
-    prepareNextTurn?: unknown;
-    prepareNextTurnWithContext?: unknown;
-  };
-  /** Plain field on `AgentSession`; the rewind emits `session_tree` on it (#79). */
-  _extensionRunner?: { emit?: (event: unknown) => Promise<unknown> | unknown };
-}
-
-function makeFakeSession(
-  sm: SessionManager,
-  settings?: Record<string, unknown>,
-): FakeAgentSession {
-  return {
-    sessionManager: sm,
-    // pi's own manager, so a read through `settingsManager` answers as pi's
-    // session would (#179). Absent when the fixture has no settings at all.
-    ...(settings === undefined
-      ? {}
-      : { settingsManager: SettingsManager.inMemory(settings) }),
-    agent: {
-      state: { systemPrompt: "SYSTEM", messages: [], tools: [] },
-      prepareNextTurn: undefined,
-      prepareNextTurnWithContext: undefined,
-    },
-  };
+/** `ctx` as a real pi runner makes it; `emit` gets what is sent to the runner. */
+function ctxOfRunner(
+  ctx: FakeCtx,
+  emit: (event: Record<string, unknown>) => Promise<unknown>,
+): FakeCtx {
+  const runner = Object.create(ExtensionRunner.prototype) as ExtensionRunner;
+  Object.assign(runner, { emit });
+  return Object.defineProperties(
+    runner.createContext(),
+    Object.getOwnPropertyDescriptors(ctx),
+  ) as unknown as FakeCtx;
 }
 
 /**
  * Build the canonical rewindable fixture: an anchored first assistant turn
  * plus N follow-up turns (default 3) whose cumulative usage totals grow well
  * past MIN_REWIND_SAVINGS_TOKENS above the anchor (the #21 floor rejects
- * sub-floor rewinds, so every successful-rewind fixture must clear it),
- * optionally with a captured AgentSession so the reflection bootstrap finds
- * it.
+ * sub-floor rewinds, so every successful-rewind fixture must clear it).
  */
 function setupRewindable(
   sm: SessionManager,
   pi: FakePi,
   opts: {
-    capture?: boolean;
     turnsAfter?: number;
     rewindToName?: string;
     tokenCounts?: number[];
-    /** The session's settings, for a read through `settingsManager` (#179). */
-    settings?: Record<string, unknown>;
   } = {},
-): { fake?: FakeAgentSession; anchorId: string } {
+): { anchorId: string } {
   const rewindToName = opts.rewindToName ?? "start";
   const turnsAfter = opts.turnsAfter ?? 3;
   const tokenCounts = opts.tokenCounts ?? [
@@ -636,11 +600,6 @@ function setupRewindable(
   pi.pi.setLabel(t1.assistantId, `anchor:${rewindToName}`);
   for (let i = 0; i < turnsAfter; i++) {
     appendTurn(sm, `u${i + 2}`, `a${i + 2}`, tokenCounts[i + 1] ?? 100);
-  }
-  if (opts.capture) {
-    const fake = makeFakeSession(sm, opts.settings);
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    return { fake, anchorId: t1.assistantId };
   }
   return { anchorId: t1.assistantId };
 }
@@ -1081,7 +1040,6 @@ async function toolCallAttempt(
  */
 async function rewindFixture(
   opts: {
-    capture?: boolean;
     summary?: string;
     commit?: boolean;
     /** Stub `getSessionFile()`: the in-memory session has no file. */
@@ -1093,9 +1051,7 @@ async function rewindFixture(
     const file = opts.sessionFile;
     f.sm.getSessionFile = () => file;
   }
-  const { fake, anchorId } = setupRewindable(f.sm, f.pi, {
-    capture: opts.capture ?? true,
-  });
+  const { anchorId } = setupRewindable(f.sm, f.pi);
   const oldLeafBeforeCall = f.sm.getLeafId();
   const { result } = await requestRewind(f);
   const leafBeforeSummary = f.sm.getLeafId();
@@ -1105,7 +1061,6 @@ async function rewindFixture(
   const messages = rewindMessages(f.pi);
   return {
     ...f,
-    fake,
     anchorId,
     result,
     oldLeafBeforeCall,
@@ -1921,105 +1876,6 @@ describe("dispatch: list action", () => {
     const header = result.content[0].text.split("\n")[0];
     assert.ok(!header.includes(" of "), `header had ' of ': ${header}`);
   });
-
-  it("includes the reflection-bootstrap warning when no captured session", async () => {
-    // No __testHooks.captureSession() called \u2014 reflection finds nothing.
-    const { tool, ctx } = setup();
-    const result = await tool.execute(
-      "tc-1",
-      { action: "list" },
-      undefined,
-      undefined,
-      ctx,
-    );
-    assert.match(result.content[0].text, /reflection bootstrap missing/);
-    assert.equal(result.details.reflectionOk, false);
-  });
-
-  it("clears the reflection warning when the owning session is captured", async () => {
-    const { sm, tool, ctx } = setup();
-    const fake = makeFakeSession(sm);
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    const result = await tool.execute(
-      "tc-1",
-      { action: "list" },
-      undefined,
-      undefined,
-      ctx,
-    );
-    assert.doesNotMatch(result.content[0].text, /reflection bootstrap missing/);
-    assert.equal(result.details.reflectionOk, true);
-  });
-
-  it("list and rewind warnings cite their site-specific REFLECTION_BOOTSTRAP_WARNING constants verbatim", async () => {
-    // Two SSOT constants — one per emission site — because the prose
-    // differs (`list` is read-only; `rewind` wrote to disk). Pin literal
-    // containment of the matching constant at each site so a future
-    // drift (e.g. dropping the /reload recovery hint at one site, or
-    // accidentally swapping the constants between sites) surfaces here.
-    const listSentinel = __testHooks.REFLECTION_BOOTSTRAP_WARNING_LIST;
-    const rewindSentinel = __testHooks.REFLECTION_BOOTSTRAP_WARNING_REWIND;
-    assert.ok(listSentinel.length > 0, "list-warning must be non-empty");
-    assert.ok(rewindSentinel.length > 0, "rewind-warning must be non-empty");
-    // The two are distinct — distinct prose for distinct call shapes.
-    // (If they ever converge again, this asserts that fact deliberately.)
-    assert.notEqual(
-      listSentinel,
-      rewindSentinel,
-      "list and rewind warnings must use site-specific phrasing",
-    );
-    // Both share the recovery hint with `/reload` mentioned
-    // (`/reload` is the lighter-weight recovery and is named first;
-    // restarting pi is the heavier alternative). A regression that
-    // drops `/reload` from either constant surfaces here.
-    assert.match(
-      listSentinel,
-      /\/reload/,
-      "list-warning must mention /reload as a recovery option",
-    );
-    assert.match(
-      rewindSentinel,
-      /\/reload/,
-      "rewind-warning must mention /reload as a recovery option",
-    );
-
-    // List site: no captured session — reflection finds nothing. The
-    // list-specific constant must appear verbatim; the rewind-specific
-    // constant must NOT (they're cross-site distinct).
-    {
-      const { tool, ctx } = setup();
-      const result = await tool.execute(
-        "tc-list",
-        { action: "list" },
-        undefined,
-        undefined,
-        ctx,
-      );
-      assert.ok(
-        result.content[0].text.includes(listSentinel),
-        "list output must include REFLECTION_BOOTSTRAP_WARNING_LIST verbatim",
-      );
-      assert.ok(
-        !result.content[0].text.includes(rewindSentinel),
-        "list output must NOT include the rewind-specific phrasing",
-      );
-    }
-
-    // Rewind site: same conditions — the bootstrap-missing footer on the
-    // continuation message (#80: written once the summary turn lands) must
-    // contain the rewind-specific constant verbatim, NOT the list one.
-    {
-      const { done } = await rewindFixture({ capture: false });
-      assert.ok(
-        done.message.content.includes(rewindSentinel),
-        "rewind continuation must include REFLECTION_BOOTSTRAP_WARNING_REWIND verbatim",
-      );
-      assert.ok(
-        !done.message.content.includes(listSentinel),
-        "rewind continuation must NOT include the list-specific phrasing",
-      );
-    }
-  });
 });
 
 // =============================================================================
@@ -2645,7 +2501,7 @@ describe("dispatch: rewind phase 1 (summary request)", () => {
 
   it("does not mutate the tree, send a message, or write a label", async () => {
     const { sm, pi, tool, ctx } = setup();
-    setupRewindable(sm, pi, { capture: true });
+    setupRewindable(sm, pi);
     appendToolCallAssistant(sm, [{ id: "tc-rewind", name: TOOL_NAME }]);
     const entriesBefore = sm.getEntries().length;
     const leafBefore = sm.getLeafId();
@@ -2949,7 +2805,6 @@ describe("rewind phase 2: completion", () => {
       contextAfter: d.contextAfter,
       contextWindow: 1_000_000,
       summaryAttempts: 1,
-      agentMessagesRefreshed: true,
       historyRewriteNotified: false,
       readFiles: [],
       modifiedFiles: [],
@@ -3003,27 +2858,6 @@ describe("rewind phase 2: completion", () => {
     assert.deepEqual(rest, []);
   });
 
-  it("refreshes agent.state.messages to the rewound chain", async () => {
-    const f = await rewindFixture();
-    assert.ok(f.fake);
-    assert.equal(f.done.message.details.agentMessagesRefreshed, true);
-    assert.deepEqual(
-      f.fake.agent.state.messages,
-      f.sm.buildSessionContext().messages,
-    );
-  });
-
-  it("bootstrap-missing: continuation carries the rewind warning and refreshed=false", async () => {
-    const f = await rewindFixture({ capture: false });
-    assert.equal(f.done.message.details.status, "done");
-    assert.equal(f.done.message.details.agentMessagesRefreshed, false);
-    assert.ok(
-      f.done.message.content.endsWith(
-        `\n\n${__testHooks.REFLECTION_BOOTSTRAP_WARNING_REWIND}`,
-      ),
-    );
-  });
-
   it("strips any preamble before '## Goal' from the stored summary", async () => {
     const f = await rewindFixture({
       summary: `Sure — here is the summary.\n\n${SUMMARY_TEXT}\n\n`,
@@ -3068,26 +2902,16 @@ describe("rewind phase 2: completion", () => {
     });
   });
 
-  it("emits session_tree after the rewind so history mirrors rebuild (#79)", async () => {
-    // pi-claude-bridge mirrors the conversation in a Claude Code session and
-    // rebuilds it only on `session_tree` / `session_compact`. A tool-driven
-    // rewind must emit the same event pi's own navigateTree emits, AFTER the
-    // branch and the agent-state refresh, so a handler reading the session
-    // sees the rewound chain.
+  it("emits session_tree after the rewind, on the runner that gave the ctx (#79, #124)", async () => {
+    // No typed prompt anywhere here: the ctx alone leads to the runner.
     const f = setup();
     setupRewindable(f.sm, f.pi);
-    const fake = makeFakeSession(f.sm);
     const events: Array<Record<string, unknown>> = [];
-    let messagesAtEmit: unknown[] | undefined;
     let deliveredBeforeEmit = -1;
-    fake._extensionRunner = {
-      emit: async (event) => {
-        events.push(event as Record<string, unknown>);
-        messagesAtEmit = fake.agent.state.messages;
-        deliveredBeforeEmit = rewindMessages(f.pi).length;
-      },
-    };
-    __testHooks.captureSession(fake as unknown as AgentSession);
+    f.ctx = ctxOfRunner(f.ctx, async (event) => {
+      events.push(event);
+      deliveredBeforeEmit = rewindMessages(f.pi).length;
+    });
     await requestRewind(f);
     assert.equal(events.length, 0, "phase 1 must not emit");
     const { entryId } = await summaryTurn(f);
@@ -3109,7 +2933,6 @@ describe("rewind phase 2: completion", () => {
       done.details.summaryId,
     );
     assert.equal(event.fromExtension, true);
-    assert.deepEqual(messagesAtEmit, f.sm.buildSessionContext().messages);
     assert.equal(
       deliveredBeforeEmit,
       0,
@@ -3117,22 +2940,43 @@ describe("rewind phase 2: completion", () => {
     );
   });
 
-  it("reports historyRewriteNotified=false without a reachable runner (#79)", async () => {
+  it("without a reachable runner: historyRewriteNotified=false, one notice to the person, no word to the model", async () => {
     const f = await rewindFixture();
-    assert.equal(f.done.message.details.agentMessagesRefreshed, true);
     assert.equal(f.done.message.details.historyRewriteNotified, false);
+    assert.doesNotMatch(f.done.message.content, /reload/);
+    assert.deepEqual(f.ctx.notifyCalls, [
+      [REWIND_NOT_NOTIFIED_TEXT, "warning"],
+    ]);
+  });
+
+  it("another copy of the extension in the process reaches the runner too (#99)", async () => {
+    setup(); // the first copy wraps `createContext`
+    const path = "./pi-session.ts?another-copy";
+    const copy = (await import(path)) as typeof import("./pi-session.ts");
+    copy.rememberRunners();
+    const f = setup();
+    const { anchorId } = setupRewindable(f.sm, f.pi);
+    const summaryId = f.sm.branchWithSummary(anchorId, "s");
+    const events: unknown[] = [];
+    const ctx = ctxOfRunner(f.ctx, async (event) => events.push(event));
+    assert.equal(
+      await copy.piSessionHost.emitSessionTree(
+        ctx as never,
+        f.sm,
+        null,
+        summaryId,
+      ),
+      true,
+    );
+    assert.equal(events.length, 1);
   });
 
   it("a throwing session_tree handler does not fail the rewind (#79)", async () => {
     const f = setup();
     setupRewindable(f.sm, f.pi);
-    const fake = makeFakeSession(f.sm);
-    fake._extensionRunner = {
-      emit: async () => {
-        throw new Error("handler boom");
-      },
-    };
-    __testHooks.captureSession(fake as unknown as AgentSession);
+    f.ctx = ctxOfRunner(f.ctx, async () => {
+      throw new Error("handler boom");
+    });
     await requestRewind(f);
     await summaryTurn(f);
     const done = rewindMessages(f.pi)[0].message;
@@ -3143,7 +2987,7 @@ describe("rewind phase 2: completion", () => {
 
   it("a throwing pi.sendMessage cannot affect delivery (rewind messages never use it)", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     (
       f.pi.pi as unknown as { sendMessage: (...args: unknown[]) => void }
     ).sendMessage = () => {
@@ -3170,7 +3014,7 @@ describe("rewind phase 2: completion", () => {
 
   it("setLabel throw falls back to appendLabelChange for the new label", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     (f.pi.pi as { setLabel: typeof f.pi.pi.setLabel }).setLabel = () => {
       throw new Error("stale session runtime");
@@ -3187,9 +3031,6 @@ describe("rewind phase 2: completion", () => {
     f.pi.pi.setLabel(tA.assistantId, "anchor:a");
     appendTurn(f.sm, "u2", "a2", 12_000);
     appendTurn(f.sm, "u3", "a3", 18_000);
-    __testHooks.captureSession(
-      makeFakeSession(f.sm) as unknown as AgentSession,
-    );
 
     await requestRewind(f, { ...REWIND_ARGS, rewindTo: "a", newLabel: "b" });
     await summaryTurn(f, SUMMARY_TEXT, "stop", { commit: true });
@@ -3246,7 +3087,7 @@ describe("rewind phase 2: completion", () => {
 
   it("keeps entries from a handler earlier in the chain: [foreign, ours]", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     const foreign: BoundaryDraft = {
       type: "custom_message",
@@ -3276,7 +3117,7 @@ describe("rewind phase 2: completion", () => {
     // when one draft fails; a draft targeting an entry the rewind abandoned
     // would take the continuation down with it.
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     const anchorId = f.sm
       .getBranch()
       .find((e) => f.sm.getLabel(e.id) === "anchor:start")?.id;
@@ -3386,7 +3227,7 @@ describe("rewind phase 2: completion", () => {
 describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
   async function pending() {
     const f = setup();
-    const { anchorId } = setupRewindable(f.sm, f.pi, { capture: true });
+    const { anchorId } = setupRewindable(f.sm, f.pi);
     const { callId } = await requestRewind(f);
     return { ...f, anchorId, callId };
   }
@@ -3705,7 +3546,7 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
     // Reachable case: the kill switch was on while the session built up, so
     // no `start` exists, and it is unset before the summary turn starts.
     const f = setup({ env: { PI_NAVIGATE_TREE_START_ANCHOR: "0" } });
-    setupRewindable(f.sm, f.pi, { capture: true, rewindToName: "cg" });
+    setupRewindable(f.sm, f.pi, { rewindToName: "cg" });
     await requestRewind(f, { ...REWIND_ARGS, rewindTo: "cg" });
     assert.equal(
       __testHooks.findLabeledEntry(f.sm, START_ANCHOR_LABEL),
@@ -3865,7 +3706,7 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
 
   it("instruction never committed: the request ends it 'could not be delivered' (§15.5)", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     // Another handler's invalid draft drops the whole list (instruction too).
     const call = appendToolCallAssistant(f.sm, [
       { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
@@ -3895,7 +3736,7 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
 
   it("instruction never committed and no request seen: the attempt's turn_end ends it", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     const call = appendToolCallAssistant(f.sm, [
       { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
     ]);
@@ -3925,7 +3766,7 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
     // message entry id) read as a summary attempt whose instruction never
     // came — and its ending hid the assistant while rewriting its result.
     const f = setup();
-    const { anchorId } = setupRewindable(f.sm, f.pi, { capture: true });
+    const { anchorId } = setupRewindable(f.sm, f.pi);
     const call = appendToolCallAssistant(f.sm, [
       { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
     ]);
@@ -3985,7 +3826,7 @@ describe("rewind phase 2: failed attempts are hidden and re-sent (#90)", () => {
     // must reach the new branch (#149 — collectLateEntries now starts at the
     // assistant, so it covers what landed before the tool ran).
     const g = setup();
-    setupRewindable(g.sm, g.pi, { capture: true });
+    setupRewindable(g.sm, g.pi);
     const call2 = appendToolCallAssistant(g.sm, [
       { id: "tc-rewind", name: TOOL_NAME, arguments: REWIND_ARGS },
     ]);
@@ -4323,7 +4164,7 @@ describe("rewind: an ending dropped by pi (#90)", () => {
 
   it("a dropped agent_before_settle ending is re-applied at the next request", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     await fireAgentBeforeSettle(f.pi, f.ctx, { commit: false });
     assert.equal(outcomeEntries(f.sm).length, 0, "pi dropped the list");
@@ -4354,7 +4195,7 @@ describe("rewind: an ending dropped by pi (#90)", () => {
 
   it("a dropped turn_end ending is re-applied at agent_settled", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     const message = assistantMessage([], "aborted", 100);
     const entryId = f.sm.appendMessage(message as never);
@@ -4370,7 +4211,7 @@ describe("rewind: an ending dropped by pi (#90)", () => {
 
   it("a dropped exhausted-attempts ending is re-applied at agent_before_settle with continue", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     await summaryTurn(f, "no goal 1", "stop", { commit: true });
     await summaryTurn(f, "no goal 2", "stop", { commit: true });
@@ -4396,7 +4237,7 @@ describe("rewind: an ending dropped by pi (#90)", () => {
   it("a dropped failed ending re-applied at an aborted / errored settle does not continue", async () => {
     for (const outcome of ["aborted", "error"] as const) {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await requestRewind(f);
       await summaryTurn(f, "no goal 1", "stop", { commit: true });
       await summaryTurn(f, "no goal 2", "stop", { commit: true });
@@ -4409,7 +4250,7 @@ describe("rewind: an ending dropped by pi (#90)", () => {
 
   it("a committed ending is not re-applied", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     await fireAgentBeforeSettle(f.pi, f.ctx);
     fireContext(f.pi, f.ctx);
@@ -4425,7 +4266,7 @@ describe("rewind: reused tool-call ids (#90)", () => {
   for (const id of ["X", ""]) {
     it(`two rewinds sharing toolCallId ${JSON.stringify(id)}: frozen view, rewrite and ending follow each rewind's own entries`, async () => {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await requestRewind(f, REWIND_ARGS, id);
       await fireAgentBeforeSettle(f.pi, f.ctx);
       assert.equal(outcomeEntries(f.sm).length, 1);
@@ -4484,7 +4325,7 @@ describe("rewind: reused tool-call ids (#90)", () => {
 
     it(`an attempt calling a tool with the rewind's id ${JSON.stringify(id)} is an attempt, not the rewind turn (matched by messageEntryId)`, async () => {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await requestRewind(f, REWIND_ARGS, id);
       const { entryId, resultIds } = await toolCallAttempt(f, [id]);
       const instructions = f.sm
@@ -4504,7 +4345,7 @@ describe("rewind: reused tool-call ids (#90)", () => {
 
     it(`the rewind turn's boundary skipped: a later turn calling ${JSON.stringify(id)} is not taken for it (matched by messageEntryId)`, async () => {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       appendToolCallAssistant(f.sm, [
         { id, name: TOOL_NAME, arguments: REWIND_ARGS },
       ]);
@@ -4550,7 +4391,7 @@ describe("rewind: restart while pending (#90 O8)", () => {
   it("an orphan instruction (no branch: label, no outcome) is ended aborted at session_start", async () => {
     await withSessionStart(async (fixture) => {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await requestRewind(f);
       const attempt = await summaryTurn(f, "partial", "stop", {
         commit: false,
@@ -4573,7 +4414,7 @@ describe("rewind: restart while pending (#90 O8)", () => {
   it("orphan hiding skips a steer typed while pending (it sits before attempt 1); the steer stays visible", async () => {
     await withSessionStart(async (fixture) => {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await requestRewind(f);
       const steerId = f.sm.appendMessage({
         role: "user",
@@ -4594,7 +4435,7 @@ describe("rewind: restart while pending (#90 O8)", () => {
   it("orphan hiding stops after MAX_SUMMARY_ATTEMPTS assistant turns", async () => {
     await withSessionStart(async (fixture) => {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await requestRewind(f);
       const ids: string[] = [];
       for (let i = 0; i < 4; i++) {
@@ -4656,7 +4497,7 @@ describe("rewind: restart while pending (#90 O8)", () => {
   it("a later rewind's outcome with the same toolCallId does not resolve an orphan (matched by instructionEntryId)", async () => {
     await withSessionStart(async (fixture) => {
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       // Rewind 1 (id "X") dies mid-flight: no outcome is ever written.
       await requestRewind(f, REWIND_ARGS, "X");
       // A fresh instance (nothing pending) runs rewind 2, reusing "X", and
@@ -5074,7 +4915,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("joins text blocks with a newline: a preamble block before the summary completes", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     await summaryBlocksTurn(f, ["Here is the summary:", SUMMARY_TEXT]);
     const done = rewindMessages(f.pi)[0].message;
@@ -5087,7 +4928,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
   it("a heading split across blocks is joined with a newline, not glued", async () => {
     // `""` join would yield "## GoalShip it." — no `## Goal\b` heading.
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     await summaryBlocksTurn(f, ["## Goal", "Ship it.\n\n## Next Steps\n1. x"]);
     const done = rewindMessages(f.pi)[0].message;
@@ -5136,7 +4977,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("re-appends a late user steer and another extension's message, in order, onto the new branch", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     const userId = appendLateUser(f.sm, "steer: also fix the docs");
     const customId = f.sm.appendCustomMessageEntry(
@@ -5175,7 +5016,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("the continuation follows the re-appended entries once delivered", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     appendLateUser(f.sm, "steer");
     await summaryTurn(f, SUMMARY_TEXT, "stop", { commit: true });
@@ -5190,7 +5031,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("the late note is byte-exact for one message", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     appendLateUser(f.sm, "steer");
     await summaryTurn(f);
@@ -5207,7 +5048,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("does not re-append this extension's own instruction message (#90)", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     // A failed attempt first: the retry re-sends, nothing appended.
     await summaryTurn(f, "Okay, summarizing now.", "stop", { commit: true });
@@ -5223,7 +5064,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("does not re-append a rewind-hint message that landed after the rewind call", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     f.sm.appendCustomMessageEntry(
       REWIND_HINT_CUSTOM_TYPE,
@@ -5245,7 +5086,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("a re-appended hidden custom message stays hidden (display: false)", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     f.sm.appendCustomMessageEntry("timer", "tick", false, { n: 1 });
     await summaryTurn(f);
@@ -5264,7 +5105,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("entries before the rewind call are not re-appended", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     f.sm.appendCustomMessageEntry("subagent-result", "early", true, {});
     appendLateUser(f.sm, "early user");
     appendTurn(f.sm, "u9", "a9", 34_000);
@@ -5277,7 +5118,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("a throwing re-append does not fail the rewind and is not counted", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     appendLateUser(f.sm, "lost steer");
     f.sm.appendCustomMessageEntry("subagent-result", "kept", true, {});
@@ -5308,7 +5149,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("an estimator throw after the branch still delivers the continuation with contextAfter 0", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     const sm = f.sm as unknown as {
       branchWithSummary: (...a: unknown[]) => string;
@@ -5330,7 +5171,6 @@ describe("rewind phase 2: multi-block text and late entries", () => {
     const done = rewindMessages(f.pi)[0].message;
     assert.equal(done.details.status, "done");
     assert.equal(done.details.contextAfter, 0);
-    assert.equal(done.details.agentMessagesRefreshed, false);
     assert.match(done.content, / → 0\.0% of 1\.0M\n\n/);
     assert.ok(
       f.sm.getBranch().some((e) => e.type === "branch_summary"),
@@ -5340,7 +5180,7 @@ describe("rewind phase 2: multi-block text and late entries", () => {
 
   it("a throwing getBranch before the write ends it with the completion reason", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     const sm = f.sm as unknown as { getBranch: () => unknown };
     const origGetBranch = sm.getBranch;
@@ -5699,9 +5539,6 @@ describe("dispatch: rewind newLabel uniqueness", () => {
     appendTurn(sm, "u3", "a3", 22_000);
     appendTurn(sm, "u4", "a4", 28_000);
 
-    const fake = makeFakeSession(sm);
-    __testHooks.captureSession(fake as unknown as AgentSession);
-
     const entriesBefore = sm.getEntries().length;
     const leafBefore = sm.getLeafId();
 
@@ -5994,148 +5831,6 @@ describe("dispatch: anchor cap (#141)", () => {
     } finally {
       cleanupConfigFixture(fixture);
     }
-  });
-});
-
-// =============================================================================
-// refreshAgentMessages
-// =============================================================================
-
-describe("refreshAgentMessages", () => {
-  it("returns false when no session was captured", () => {
-    const sm = SessionManager.inMemory("/tmp");
-    assert.equal(__testHooks.refreshAgentMessages(sm), false);
-  });
-
-  it("returns false when agent.state is missing", () => {
-    const sm = SessionManager.inMemory("/tmp");
-    const fake = {
-      sessionManager: sm,
-      // agent present but state missing
-      agent: { state: undefined, prepareNextTurn: undefined },
-    };
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    assert.equal(__testHooks.refreshAgentMessages(sm), false);
-  });
-
-  it("mutates agent.state.messages on success", () => {
-    const sm = SessionManager.inMemory("/tmp");
-    sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "hello" }],
-    } as never);
-    const fake = makeFakeSession(sm);
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    assert.equal(fake.agent.state.messages.length, 0);
-    assert.equal(__testHooks.refreshAgentMessages(sm), true);
-    assert.deepEqual(
-      fake.agent.state.messages,
-      sm.buildSessionContext().messages,
-    );
-  });
-});
-
-// =============================================================================
-// captureSession reaping
-// =============================================================================
-
-describe("captureSession reaping", () => {
-  it("deduplicates the same session and bounds growth across many distinct sessions", () => {
-    // Register a batch of short-lived sessions well above
-    // MAX_SESSION_REFS so the reaper has work to do; the seenSessions
-    // WeakSet dedupes within the same identity, and the sessionInstances
-    // array gets reaped once length exceeds MAX_SESSION_REFS.
-    //
-    // Since WeakRef GC timing is non-deterministic, the bounded
-    // assertion is the contract: the array doesn't grow proportional to
-    // the number of pushes. (`Bun.gc(true)` is best-effort; if the
-    // runtime doesn't expose it, we still get the dedupe + reap
-    // bookkeeping.)
-    const pushes = MAX_SESSION_REFS * 6 + 4; // comfortably above the cap
-    for (let i = 0; i < pushes; i++) {
-      const sm = SessionManager.inMemory("/tmp");
-      const fake = makeFakeSession(sm);
-      __testHooks.captureSession(fake as unknown as AgentSession);
-      // Drop our reference each iteration so the WeakRef can be reaped.
-    }
-    // Best-effort GC nudge.
-    const g = (globalThis as { Bun?: { gc?: (sync: boolean) => void } }).Bun;
-    if (typeof g?.gc === "function") g.gc(true);
-    // Force the reaper to run by capturing one more session. The reaper
-    // is gated inside `captureSession` on `length > MAX_SESSION_REFS` \u2014
-    // it only runs at push time, never externally.
-    const trailerSm = SessionManager.inMemory("/tmp");
-    const trailerFake = makeFakeSession(trailerSm);
-    __testHooks.captureSession(trailerFake as unknown as AgentSession);
-
-    const refs = __testHooks.sessionRefCount();
-    // Loose bound: the array shouldn't grow proportional to the number
-    // of pushes once the reaper has fired.
-    assert.ok(refs <= pushes + 1, `sessionRefCount=${refs} grew unbounded`);
-    // Tighter bound when GC ran: post-reap, only live ref(s) remain.
-    // (most of the prior pushes were dead, plus the trailer = at most
-    // a few \u2014 well under MAX_SESSION_REFS.)
-    if (typeof g?.gc === "function") {
-      assert.ok(
-        refs <= MAX_SESSION_REFS,
-        `sessionRefCount=${refs}; expected the reaper to bound it at MAX_SESSION_REFS=${MAX_SESSION_REFS}`,
-      );
-    }
-  });
-
-  it("dedupes the same session on repeated capture", () => {
-    const sm = SessionManager.inMemory("/tmp");
-    const fake = makeFakeSession(sm);
-    const before = __testHooks.sessionRefCount();
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    const afterFirst = __testHooks.sessionRefCount();
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    const afterRepeats = __testHooks.sessionRefCount();
-    assert.equal(afterFirst - before, 1);
-    assert.equal(afterRepeats, afterFirst);
-  });
-
-  it("resetPrototype clears seenSessions so a re-captured identity isn't deduped", () => {
-    // Pre-reset: capturing the same identity twice dedupes (afterRepeat
-    // === afterFirst). Post-reset: the SAME identity captures freshly,
-    // proving the WeakSet was rebound. WeakSet has no .clear() so this
-    // pins the rebind contract — a regression that drops the rebind in
-    // resetPrototype would silently observe stale dedupe across tests.
-    const sm = SessionManager.inMemory("/tmp");
-    const fake = makeFakeSession(sm);
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    const afterFirst = __testHooks.sessionRefCount();
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    const afterRepeat = __testHooks.sessionRefCount();
-    assert.equal(afterRepeat, afterFirst, "pre-reset: dedupe is active");
-
-    __testHooks.resetPrototype();
-    // After reset, sessionInstances is drained and seenSessions is fresh.
-    assert.equal(__testHooks.sessionRefCount(), 0);
-    // Re-capturing the SAME identity must succeed (count goes from 0 → 1).
-    __testHooks.captureSession(fake as unknown as AgentSession);
-    assert.equal(__testHooks.sessionRefCount(), 1);
-  });
-
-  it("captureSession tolerates a session with no agent internals", () => {
-    // The deleted installPrepareNextTurn hook (which read agent.state.*
-    // at prompt time) had an early-exit for sessions with no agent; the
-    // replacement context-event refresh captures sessions for
-    // refreshAgentMessages only, so a session without agent internals
-    // must be capturable without throwing — findOwningSession just won't
-    // match it.
-    const sm = SessionManager.inMemory("/tmp");
-    const ghost = { sessionManager: sm }; // no `agent` field at all
-    const before = __testHooks.sessionRefCount();
-    assert.doesNotThrow(() =>
-      __testHooks.captureSession(ghost as unknown as AgentSession),
-    );
-    // The ghost is captured (ref count advanced) but findOwningSession
-    // still resolves nothing for it (it has no agent.state.messages to
-    // refresh — refreshAgentMessages returns false).
-    assert.equal(__testHooks.sessionRefCount(), before + 1);
-    assert.equal(__testHooks.refreshAgentMessages(sm), false);
   });
 });
 
@@ -6771,9 +6466,6 @@ describe("dispatch: rewind beforeTokens fallback", () => {
       role: "user",
       content: [{ type: "text", text: "u3" }],
     } as never);
-
-    const fake = makeFakeSession(sm);
-    __testHooks.captureSession(fake as unknown as AgentSession);
 
     // Pre-snapshot: leaf at execute time IS NOT a role==='assistant'
     // entry. This is the precondition for the fallback branch — without
@@ -7858,7 +7550,7 @@ describe("rewind hint: suppressed on turns a rewind owns (#80)", () => {
         JSON.stringify({ rewindHintReserveTokens: 100_000 }),
       );
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await runSessionStart(f.pi, f.ctx, fixture);
       f.ctx.setContextUsage(usageAt(95));
 
@@ -7901,7 +7593,7 @@ describe("rewind hint: suppressed on turns a rewind owns (#80)", () => {
         JSON.stringify({ rewindHintReserveTokens: 100_000 }),
       );
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await runSessionStart(f.pi, f.ctx, fixture);
       f.ctx.setContextUsage(usageAt(95));
 
@@ -7941,7 +7633,7 @@ describe("rewind hint: suppressed on turns a rewind owns (#80)", () => {
         JSON.stringify({ rewindHintReserveTokens: 100_000 }),
       );
       const f = setup();
-      setupRewindable(f.sm, f.pi, { capture: true });
+      setupRewindable(f.sm, f.pi);
       await runSessionStart(f.pi, f.ctx, fixture);
       f.ctx.setContextUsage(usageAt(95));
       const turn = assistantMessage([{ type: "text", text: "work" }], "stop");
@@ -7979,7 +7671,7 @@ describe("rewind hint: suppressed on turns a rewind owns (#80)", () => {
       );
       const f = setup();
       // Anchor `a`, not `start`: the auto start anchor must be the writer.
-      setupRewindable(f.sm, f.pi, { capture: true, rewindToName: "a" });
+      setupRewindable(f.sm, f.pi, { rewindToName: "a" });
       await runSessionStart(f.pi, f.ctx, fixture);
       assert.deepEqual(f.ctx.notifyCalls, []);
       f.ctx.setContextUsage(usageAt(95));
@@ -10871,13 +10563,9 @@ Active anchors (root → leaf, % of 100k):
         piSettings: { compaction: { enabled: !live } },
       });
       try {
-        const session = {
-          sessionManager: f.sm,
-          settingsManager: SettingsManager.inMemory({
-            compaction: { enabled: live },
-          }),
-        };
-        __testHooks.captureSession(session as unknown as AgentSession);
+        Object.assign(f.pi.pi, {
+          getSettings: () => ({ compaction: { enabled: live } }),
+        });
         f.ctx.setContextUsage(usageAt(90, WINDOW));
         fireTurnEnd(f.pi, f.ctx);
         assert.equal(
@@ -12272,7 +11960,7 @@ describe("anchor estimates from a measured reply below the anchor (#138)", () =>
     f: ReturnType<typeof setup>,
     summary = LONG_SUMMARY,
   ): Promise<string> {
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     await summaryTurn(f, summary);
     const done = rewindMessages(f.pi)[0].message.details;
@@ -12609,7 +12297,7 @@ describe("anchor estimates from a measured reply below the anchor (#138)", () =>
 
   it("a reply whose gaps estimate as much as the classic tail is not used", async () => {
     const f = setup();
-    const { anchorId } = setupRewindable(f.sm, f.pi, { capture: true });
+    const { anchorId } = setupRewindable(f.sm, f.pi);
     // A measured reply straight off the anchor: the anchor is the classic
     // baseline, so its gap equals the whole tail — never an improvement.
     const leaf = f.sm.getLeafId();
@@ -12957,10 +12645,6 @@ function idleHarness(
   });
   if (opts.rewindable ?? true) {
     setupRewindable(sm, pi, {
-      capture: true,
-      // `settings: null` is the fixture with no pi settings at all: no
-      // `getSettings` and no session manager either.
-      settings: settings === null ? undefined : settings,
       tokenCounts: opts.tokenCounts ?? IDLE_TOKEN_COUNTS,
     });
   }
@@ -13402,7 +13086,7 @@ describe("idle rewind (#153)", () => {
       await ok.run();
       assert.deepEqual(ok.ctx.notifyCalls, []);
       // No pi settings at all: nothing knows the mode, so nothing is said
-      // (#179 reads them from the session's own manager).
+      // (#179).
       const old = idleHarness({ settings: null });
       await old.run();
       assert.deepEqual(old.ctx.notifyCalls, []);
@@ -13752,7 +13436,7 @@ describe("anchor cache marker in the summary request (#159)", () => {
 
   it("marks the anchor only in the summary request, moving the identity marker", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     // A normal request: untouched.
     assert.equal(await fireRequest(f.pi, f.ctx, payload("a1")), undefined);
     await requestRewind(f);
@@ -13790,7 +13474,7 @@ describe("anchor cache marker in the summary request (#159)", () => {
 
   it("anchor block not in the payload: the request goes out unchanged", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     assert.equal(
       await fireRequest(f.pi, f.ctx, payload("something else")),
@@ -13800,7 +13484,7 @@ describe("anchor cache marker in the summary request (#159)", () => {
 
   it("a non-Anthropic payload: unchanged", async () => {
     const f = setup();
-    setupRewindable(f.sm, f.pi, { capture: true });
+    setupRewindable(f.sm, f.pi);
     await requestRewind(f);
     assert.equal(
       await fireRequest(f.pi, f.ctx, { model: "gpt", input: [] }),
