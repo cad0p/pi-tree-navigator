@@ -101,6 +101,15 @@ export interface TreeHost {
     id: number,
     name: "tree-navigator.json" | "background-work.json",
   ): Promise<string | undefined>;
+  /**
+   * What other plugins tell the model after a rewind: `shown` are the texts of
+   * the user's side that the chat still has. `from` names who says it. The
+   * rewind waits for the answer.
+   */
+  rewound?(
+    id: number,
+    shown: readonly string[],
+  ): Promise<readonly { readonly from: string; readonly text: string }[]>;
   /** A chat without a person: no notices, and no idle rewind but with the mode "always". */
   isSubagent(id: number): Promise<boolean>;
   /** What the person typed, where the app stores more around it. */

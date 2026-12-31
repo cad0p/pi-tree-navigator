@@ -162,6 +162,7 @@ export function createTreeHost(
     said: (input, content) => app.said?.(input, content),
     isPersonInput,
     folderFile: async (id, name) => app.folderFile?.(id, name),
+    rewound: async (id, shown) => (await app.rewound?.(id, shown)) ?? [],
     notify: (id, text, level) => app.notify(id, text, level),
     log: (message) => app.log(message),
 
