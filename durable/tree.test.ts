@@ -802,40 +802,76 @@ describe("a person in the tree", () => {
     });
   }
 
-  for (const how of ["adds a message behind it", "takes it out"]) {
-    it(`ends a rewind's request at its instruction when a hook before it ${how}`, async () => {
-      const asks = (message: Message | undefined) =>
-        message !== undefined && /Summarize only messages/.test(words(message));
-      const extension: Extension = {
-        name: "more",
-        hooks: [
-          hook(GenerationTask, {
-            beforeRequest: ({ messages }) => {
-              if (!asks(messages.at(-1))) return undefined;
-              return {
-                messages:
-                  how === "takes it out"
-                    ? messages.slice(0, -1)
-                    : [
-                        ...messages,
-                        { role: "user", content: "keep going", timestamp: 9 },
-                      ],
-              };
-            },
-          }),
-        ],
-      };
-      const opened = await open(undefined, undefined, {
-        inPlace: true,
-        other: { extension, first: true },
+  const instruction = (message: Message) =>
+    /Summarize only messages/.test(words(message));
+  const behind = { role: "user", content: "keep going", timestamp: 9 } as const;
+  const doings: [string, (messages: Message[]) => Message[]][] = [
+    ["adds a message behind it", (messages) => [...messages, behind]],
+    ["takes it out", (messages) => messages.filter((m) => !instruction(m))],
+    ["puts something else in the chat's place", () => [behind]],
+  ];
+  for (const changed of [false, true]) {
+    for (const [what, change] of doings) {
+      it(`ends a rewind's request at its instruction when a hook before it ${what}${changed ? " and the system prompt has changed" : ""}`, async () => {
+        let part = "one";
+        const extension: Extension = {
+          name: "more",
+          hooks: [
+            hook(GenerationTask, {
+              beforeRequest: ({ messages }) => {
+                if (messages.some(instruction)) {
+                  return { messages: change([...messages]) };
+                }
+                if (changed && messages.length > 3) part = "two";
+                return undefined;
+              },
+            }),
+          ],
+        };
+        const opened = await open(undefined, undefined, {
+          inPlace: true,
+          part: () => part,
+          other: { extension, first: true },
+        });
+        await talk(opened, 1, 1);
+        const { summary } = await rewound(opened, "start", "after");
+        const at = summary.findIndex(instruction);
+        assert.deepEqual(
+          summary.slice(at).map(({ role }) => role),
+          changed ? ["user", "system"] : ["user"],
+        );
+        assert.deepEqual(said(summary).slice(0, 2), ["q1", "a1"]);
+        assert.deepEqual(opened.logs, []);
       });
-      await talk(opened, 1, 1);
-      const { summary } = await rewound(opened, "start", "after");
-      assert.ok(asks(summary.at(-1)));
-      assert.equal(summary.filter(asks).length, 1);
-      assert.deepEqual(opened.logs, []);
-    });
+    }
   }
+
+  it("leaves a hook's change of an old rewind's instruction", async () => {
+    let old = false;
+    const extension: Extension = {
+      name: "more",
+      hooks: [
+        hook(GenerationTask, {
+          beforeRequest: ({ messages }) =>
+            old
+              ? { messages: messages.filter((m) => !instruction(m)) }
+              : undefined,
+        }),
+      ],
+    };
+    const opened = await open(undefined, undefined, {
+      other: { extension, first: true },
+    });
+    await talk(opened, 1, 1);
+    await rewound(opened, "start", "after");
+    await go(opened.chat, "## Goal Ship it.");
+    old = true;
+    await talk(opened, 2, 2);
+    const request = said(opened.requests.at(-1));
+    assert.deepEqual(request.slice(-2), ["## Goal\nShip it.", "q2"]);
+    assert.ok(!opened.requests.at(-1)?.some(instruction));
+    assert.deepEqual(opened.logs, []);
+  });
 
   it("summarizes the branch it leaves when asked", async () => {
     const storage = kept(new MemoryStorage());

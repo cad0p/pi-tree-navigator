@@ -933,15 +933,13 @@ export class Chat {
         await this.#emit("turn_start", {});
         await this.#save(door);
       } while (await this.#sync(door));
-      // Another hook has put something else in the chat's place: that goes out.
-      const request =
-        this.#mirror.touched && given
-          ? this.#request(
-              await this.#coreView(),
-              await door.read(this.#mirror.last),
-              given,
-            )
-          : undefined;
+      const request = this.#mirror.touched
+        ? this.#request(
+            await this.#coreView(),
+            await door.read(this.#mirror.last),
+            given,
+          )
+        : undefined;
       await this.#emit("message_start", {
         message: { role: "assistant", content: [] },
       });
@@ -965,19 +963,23 @@ export class Chat {
    * an entry, so no message is taken from the mirror. The core's context says
    * where the request ends, which calls it calls failed, and what a reply's
    * usage still counts (pi-ai sizes the next answer by it).
+   *
+   * Undefined when another hook has put something else in the chat's place:
+   * that goes out. Not while a rewind waits for its summary: the next reply is
+   * taken as one, so from the request for it on, all goes out as it is stored.
    */
   #request(
     context: readonly Message[],
     view: NativeView,
-    given: Given,
-  ): Message[] {
+    given: Given | undefined,
+  ): Message[] | undefined {
     const { sm } = this.#mirror;
     const { entries } = sm.buildSessionProjection();
     const keyOf = (id: string, message: Message) =>
       message.role === "toolResult" ? id + " " + message.toolCallId : id;
     const told = new Map<string, Message>();
     let at = 0;
-    let last: string | undefined;
+    let last: SessionEntry | undefined;
     let cut = false;
     for (const { sourceEntry, messages } of entries) {
       const count = messages.filter((m) => m.role !== "system").length;
@@ -993,24 +995,25 @@ export class Chat {
         told.set(keyOf(id, message), message);
       }
       at += count;
-      if (count > 0) last = sourceEntry.id;
+      if (count > 0) last = sourceEntry;
     }
+    const asks =
+      last?.type === "custom_message" &&
+      last.customType === SUMMARY_REQUEST_CUSTOM_TYPE;
+    if (!given && !asks) return undefined;
     let end = view.entries.length;
-    if (cut) {
-      const native = last && this.#mirror.nativeOf(last);
-      end = view.entries.findIndex((e) => e.id === native) + 1;
-      if (end === 0) throw new Error("the summary request is not in the chat");
+    let asked = end;
+    if (cut || asks) {
+      const native = last && this.#mirror.nativeOf(last.id);
+      asked = view.entries.findIndex((e) => e.id === native);
+      if (asked < 0) throw new Error("the summary request is not in the chat");
+      if (cut) end = asked + 1;
     }
     const sent = view.entries.slice(0, end).map((entry, i): Sent => {
       const id = this.#mirror.piIdOf(entry.id);
       const source = sm.getEntry(id);
-      // The next reply is taken as the summary, so the request for it goes out
-      // as it is stored, with nothing of another hook behind it.
-      const asks =
-        source?.type === "custom_message" &&
-        source.customType === SUMMARY_REQUEST_CUSTOM_TYPE;
       const messages = (view.contributions[i] ?? []).flatMap((stored, n) => {
-        const change = asks ? undefined : given.get(entry.id + " " + n);
+        const change = i < asked ? given?.get(entry.id + " " + n) : undefined;
         return change && sameMessage(change.was, stored)
           ? change.now
           : [stored];
