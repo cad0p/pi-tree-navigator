@@ -21,7 +21,7 @@ import { TreePaneToken } from "./contract.web.ts";
 import { ForkFrom, OpenTree, TreeCommands } from "./double-escape.tsx";
 import { ExportChat, ExportChatAs, ExportPart } from "./export.tsx";
 import styles from "./line.module.css";
-import { messages } from "./messages.ts";
+import { messages, showMessages } from "./messages.ts";
 import { TreePane } from "./pane.tsx";
 import { navigateTreePlugin } from "./plugin.ts";
 
@@ -161,5 +161,9 @@ export default defineFacet((_host, self) => {
     part: navigateTreePlugin.id("export"),
     component: ExportPart,
   });
-  self.contribute(Translations, messages.translations);
+  // One contribution: a registry takes only one from a facet.
+  self.contribute(Translations, [
+    ...messages.translations,
+    ...showMessages.translations,
+  ]);
 });

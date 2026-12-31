@@ -23,6 +23,7 @@ import {
   TOOL_NAME,
 } from "../extensions/navigate-tree/helpers.ts";
 import { type Line, type LineSource, lineOf, rewindLine } from "./lines.ts";
+import type { Drawn } from "./tree.ts";
 
 /** The kinds this extension writes. */
 export const KINDS = {
@@ -45,6 +46,16 @@ export const KINDS = {
   /** A line for the person only: what pi's terminal shows as a notice. */
   notice: "tree.notice",
 } as const;
+
+/** Pi Roam draws each as a message of its own; an answer only when it has words. */
+const MESSAGES = new Set(["pi.harness.input", "pi.user", "pi.sessions.chat"]);
+/** Drawn between two messages, where no link of Pi Roam's can lead. */
+const BETWEEN = new Set([
+  "pi.assistant",
+  "pi.tool-result",
+  "pi.compaction",
+  "pi.reset",
+]);
 
 /** The hidden call that keeps a run open for the core (see chat.ts). */
 export const TURN_CALL_PREFIX = "tree-turn-";
@@ -284,6 +295,10 @@ export class Mirror {
   readonly #foreign = new Map<string, readonly Message[]>();
   /** When each named entry got its name, in milliseconds. */
   readonly #named = new Map<string, number>();
+  /** The Durable entries a person can be shown in the chat, oldest first. */
+  readonly #drawn: number[] = [];
+  /** The ones drawn between two of those. */
+  readonly #between = new Set<number>();
   #out: PiEntry[] = [];
   #replaying = false;
   #touched = false;
@@ -448,10 +463,20 @@ export class Mirror {
 
   #noteNative(entry: {
     id: number;
+    kind: string;
+    data?: unknown;
     model?: readonly Message[];
     head?: number;
     edits?: readonly NativeEdit[];
   }): void {
+    const { id, kind } = entry;
+    const words =
+      kind === "pi.assistant" &&
+      entry.model?.[0]?.role === "assistant" &&
+      textOf(entry.model).trim() !== "";
+    const line = OWN.has(kind) && record(entry.data)?.line !== undefined;
+    if (words || line || MESSAGES.has(kind)) this.#drawn.push(id);
+    else if (BETWEEN.has(kind)) this.#between.add(id);
     if (entry.model && entry.model.length > 0) {
       this.#withModel.push({ id: entry.id, head: entry.head !== undefined });
       const last = entry.model.at(-1);
@@ -465,6 +490,48 @@ export class Mirror {
       else this.#omitted.delete(edit.target);
       this.#edited.set(edit.target, formOf(edit));
     }
+  }
+
+  /**
+   * The Durable entry to show in the chat for a pi entry, on any branch: its
+   * own, or the nearest one drawn, with the side it is on. Steps and a
+   * compaction stand right above the message after them; what draws nothing
+   * belongs to the one before it.
+   */
+  drawnAt(piId: string): Drawn | undefined {
+    let native = this.#nativeOf.get(piId);
+    const own = native !== undefined;
+    for (let id: string | null = piId; native === undefined && id !== null; ) {
+      id = this.sm.getEntry(id)?.parentId ?? null;
+      if (id !== null) native = this.#nativeOf.get(id);
+    }
+    if (native === undefined) {
+      const [first] = this.#drawn;
+      return first === undefined ? undefined : { entry: first, side: "after" };
+    }
+    let from = 0;
+    let to = this.#drawn.length;
+    while (from < to) {
+      const middle = (from + to) >> 1;
+      if ((this.#drawn[middle] as number) < native) from = middle + 1;
+      else to = middle;
+    }
+    const after = this.#drawn[from];
+    const before = this.#drawn[from - 1];
+    if (after === native && own) return { entry: native };
+    const next = after !== undefined && {
+      entry: after,
+      side: "after" as const,
+    };
+    const last = before !== undefined && {
+      entry: before,
+      side: "before" as const,
+    };
+    return (
+      (after === native || this.#between.has(native)
+        ? next || last
+        : last || next) || undefined
+    );
   }
 
   #bind(piId: string, native: number): void {
@@ -705,6 +772,8 @@ export class Mirror {
       }
       this.#noteNative({
         id,
+        kind: draft.kind,
+        data: draft.data,
         model: draft.model,
         head: draft.head === "self" ? id : draft.head,
         edits: draft.edits,
@@ -785,6 +854,8 @@ export class Mirror {
       }
       this.#noteNative({
         id,
+        kind: draft.kind,
+        data: draft.data,
         model: draft.model,
         head: draft.head === "self" ? id : draft.head,
         edits: draft.edits,

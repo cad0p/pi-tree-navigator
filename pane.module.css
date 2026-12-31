@@ -241,6 +241,14 @@
 	-webkit-line-clamp: 3;
 }
 
+/* It only looks; what is under the line changes the chat. */
+.show {
+	display: flex;
+	padding-block-end: var(--semantic-dimension-space-padding-small);
+	border-block-end: var(--semantic-dimension-border-width-default) solid
+		var(--semantic-color-border-secondary);
+}
+
 .question {
 	font-weight: var(--semantic-font-weight-ui-selected);
 }

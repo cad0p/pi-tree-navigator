@@ -1391,7 +1391,11 @@ export class Chat {
       const stay =
         entry !== undefined && sameplace(sm, pick(entry, this.#said).target);
       const exact = view.here !== null && sameplace(sm, view.here);
-      return { ...view, stay, exact };
+      const rows = view.rows.map((row) => {
+        const drawn = this.#mirror.drawnAt(row.id);
+        return drawn ? { ...row, drawn } : row;
+      });
+      return { ...view, rows, stay, exact };
     });
   }
 
