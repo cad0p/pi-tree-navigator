@@ -59,7 +59,7 @@ const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const write = (name, value) => fs.writeFileSync(dir + "/" + name, JSON.stringify(value, null, 2) + "\n");
 for (const name of ["pc.json", "plugin.json"]) write(name, { ...read(dir + "/" + name), version });
 const { name, description, license } = read(root + "/package.json");
-write("package.json", { name, version, type: "module", description, license, peerDependencies: { "@earendil-works/pi-roam": "^1.11.0" } });
+write("package.json", { name, version, type: "module", description, license, peerDependencies: { "@earendil-works/pi-roam": ">=1.10.0 <2.0.0" } });
 ' "$stage" "$version" "$root"
 node scripts/check-archive-imports.mjs "$stage"
 if [[ -n "$folder" ]]; then
