@@ -546,7 +546,17 @@ export class Chat {
   async #rewound(): Promise<void> {
     try {
       const shown = this.#mirror.shown();
-      const said = (await this.#host.rewound?.(this.id, shown)) ?? [];
+      const signal = this.#signal;
+      // Stop doesn't wait for them: the rewind itself is done.
+      const stopped = new Promise<undefined>((resolve) => {
+        if (signal?.aborted) resolve(undefined);
+        signal?.addEventListener("abort", () => resolve(undefined), {
+          once: true,
+        });
+      });
+      const said =
+        (await Promise.race([this.#host.rewound?.(this.id, shown), stopped])) ??
+        [];
       for (const { from, text } of said) {
         this.#mirror.sm.appendCustomMessageEntry(from, text, true);
       }

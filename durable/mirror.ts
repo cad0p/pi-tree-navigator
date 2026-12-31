@@ -394,7 +394,7 @@ export class Mirror {
     }
   }
 
-  /** The texts of the user's side that the model gets, each once: other writers' edits stand wherever the chat goes. */
+  /** The texts of the user's side that the model gets, each once, where it stands last: other writers' edits stand wherever the chat goes. */
   shown(): string[] {
     const texts = this.sm
       .buildSessionProjection()
@@ -414,7 +414,7 @@ export class Mirror {
           part.type === "text" ? [part.text] : [],
         );
       });
-    return [...new Set(texts)];
+    return [...new Set(texts.reverse())].reverse();
   }
 
   /**
