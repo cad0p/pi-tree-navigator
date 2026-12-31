@@ -802,6 +802,41 @@ describe("a person in the tree", () => {
     });
   }
 
+  for (const how of ["adds a message behind it", "takes it out"]) {
+    it(`ends a rewind's request at its instruction when a hook before it ${how}`, async () => {
+      const asks = (message: Message | undefined) =>
+        message !== undefined && /Summarize only messages/.test(words(message));
+      const extension: Extension = {
+        name: "more",
+        hooks: [
+          hook(GenerationTask, {
+            beforeRequest: ({ messages }) => {
+              if (!asks(messages.at(-1))) return undefined;
+              return {
+                messages:
+                  how === "takes it out"
+                    ? messages.slice(0, -1)
+                    : [
+                        ...messages,
+                        { role: "user", content: "keep going", timestamp: 9 },
+                      ],
+              };
+            },
+          }),
+        ],
+      };
+      const opened = await open(undefined, undefined, {
+        inPlace: true,
+        other: { extension, first: true },
+      });
+      await talk(opened, 1, 1);
+      const { summary } = await rewound(opened, "start", "after");
+      assert.ok(asks(summary.at(-1)));
+      assert.equal(summary.filter(asks).length, 1);
+      assert.deepEqual(opened.logs, []);
+    });
+  }
+
   it("summarizes the branch it leaves when asked", async () => {
     const storage = kept(new MemoryStorage());
     const first = await open(storage);

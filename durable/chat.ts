@@ -33,6 +33,7 @@ import {
   type BackgroundWorkApi,
   createNavigateTreeCore,
   type NavigateTreeCore,
+  SUMMARY_REQUEST_CUSTOM_TYPE,
 } from "../extensions/navigate-tree/core.ts";
 import {
   formatIdleMinutes,
@@ -1003,8 +1004,13 @@ export class Chat {
     const sent = view.entries.slice(0, end).map((entry, i): Sent => {
       const id = this.#mirror.piIdOf(entry.id);
       const source = sm.getEntry(id);
+      // The next reply is taken as the summary, so the request for it goes out
+      // as it is stored, with nothing of another hook behind it.
+      const asks =
+        source?.type === "custom_message" &&
+        source.customType === SUMMARY_REQUEST_CUSTOM_TYPE;
       const messages = (view.contributions[i] ?? []).flatMap((stored, n) => {
-        const change = given.get(entry.id + " " + n);
+        const change = asks ? undefined : given.get(entry.id + " " + n);
         return change && sameMessage(change.was, stored)
           ? change.now
           : [stored];
