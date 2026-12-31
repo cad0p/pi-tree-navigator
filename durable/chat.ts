@@ -89,6 +89,8 @@ import {
 
 /** pi's functions a chat needs besides the core's own. */
 export interface ChatKit extends MirrorKit {
+  /** `then` runs after each rewind of `sm`, before the model is told that it is done. */
+  onRewound(sm: SessionManager, then: () => Promise<void>): void;
   orderToolResults(messages: Message[]): Message[];
   /** All system messages as one, with what holds after the last of them. */
   currentSystemMessage(messages: Message[]): Message | undefined;
@@ -396,6 +398,7 @@ export class Chat {
     this.#mirror = new Mirror(kit, cwd, `c${id}`, (branchPoint) =>
       branchPoint === this.#stays?.at ? this.#stays.front : undefined,
     );
+    kit.onRewound(this.#mirror.sm, () => this.#rewound());
     this.#core = createNavigateTreeCore(this.#api(), (n) => host.readEnv(n), {
       loadBackgroundWork: async () => ({
         readBackgroundWorkPolicy: (options) => this.#waitPolicy(options),
@@ -537,6 +540,31 @@ export class Chat {
       message.display,
       message.details,
     );
+  }
+
+  /** What other plugins have to say after a rewind, right behind its summary: in the CLI they hear `session_tree`. */
+  async #rewound(): Promise<void> {
+    try {
+      const shown = this.#mirror.shown();
+      const signal = this.#signal;
+      // Stop doesn't wait for them: the rewind itself is done.
+      const stopped = new Promise<undefined>((resolve) => {
+        if (signal?.aborted) resolve(undefined);
+        signal?.addEventListener("abort", () => resolve(undefined), {
+          once: true,
+        });
+      });
+      const said =
+        (await Promise.race([this.#host.rewound?.(this.id, shown), stopped])) ??
+        [];
+      for (const { from, text } of said) {
+        this.#mirror.sm.appendCustomMessageEntry(from, text, true);
+      }
+    } catch (error) {
+      this.#host.log(
+        `navigate_tree: what other plugins add after a rewind of chat ${this.id} failed: ${String(error)}`,
+      );
+    }
   }
 
   /** Start a run with a message of the core. */

@@ -29,7 +29,7 @@ import {
 } from "../node_modules/@earendil-works/pi-ai/dist/providers/faux.js";
 import { cacheExpired } from "./chat.ts";
 import { createTree } from "./extension.ts";
-import { readSettings } from "./harness.ts";
+import { type HarnessHost, readSettings } from "./harness.ts";
 import navigateTree from "./index.ts";
 import type { Line } from "./lines.ts";
 import { TURN_CALL_PREFIX } from "./mirror.ts";
@@ -142,6 +142,8 @@ interface Options {
   extension?: boolean;
   /** As in Pi Roam, where an update replaces the extension in a process that goes on. */
   updates?: boolean;
+  /** What another plugin says after a rewind; only with `updates`. */
+  rewound?: HarnessHost["rewound"];
   /** The app lists the model under this provider, as Pi Roam does; replies say "faux". */
   listedAs?: string;
 }
@@ -151,6 +153,7 @@ async function open({
   storage,
   extension = true,
   updates = false,
+  rewound,
   listedAs,
 }: Options = {}) {
   const piDir = mkdtempSync(join(tmpdir(), "tree-"));
@@ -211,6 +214,7 @@ async function open({
         readEnv: () => undefined,
         notify: (_id, text) => notices.push(text),
         log: (text) => logs.push(text),
+        rewound,
       },
       bindCore({ agentDir: piDir, settings }),
     );
@@ -433,6 +437,32 @@ describe("the extension on pi-durable", () => {
     script(fauxAssistantMessage("yes"));
     await say(root, "still there?");
     assert.ok(!textOf(requests.at(-1) ?? []).includes("filler"));
+  });
+
+  it("puts what other plugins say after a rewind behind its summary", async () => {
+    let seen: readonly string[] = [];
+    const { root, script, requests, logs } = await open({
+      updates: true,
+      rewound: async (_id, shown) => {
+        seen = shown;
+        return [{ from: "notes", text: "A note has changed." }];
+      },
+    });
+    await work({ root, script });
+    script(
+      rewind("work-start"),
+      fauxAssistantMessage(SUMMARY),
+      fauxAssistantMessage("done"),
+    );
+    await say(root, "go on");
+    assert.deepEqual(logs, []);
+    assert.ok(seen.includes("the task"));
+    assert.ok(!seen.includes("do the work"));
+    const last = (requests.at(-1) ?? []).map((message) => textOf([message]));
+    const at = last.findIndex((text) => text.includes("Ship the thing."));
+    assert.ok(last[at + 1]?.includes("A note has changed."));
+    // What stays goes out as before, so the provider's cache holds.
+    assert.deepEqual(requests.at(-1)?.slice(0, at), requests[1]?.slice(0, at));
   });
 
   for (const listedAs of [undefined, "an-account"]) {

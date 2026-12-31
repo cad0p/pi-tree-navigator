@@ -394,6 +394,29 @@ export class Mirror {
     }
   }
 
+  /** The texts of the user's side that the model gets, each once, where it stands last: other writers' edits stand wherever the chat goes. */
+  shown(): string[] {
+    const texts = this.sm
+      .buildSessionProjection()
+      .entries.flatMap(({ sourceEntry, messages }) => {
+        const given = this.#given.get(this.nativeOf(sourceEntry.id) ?? -1);
+        const now: readonly (typeof messages)[number][] =
+          given?.edit.action === "omit"
+            ? []
+            : (given?.edit.messages ?? messages);
+        return now;
+      })
+      .flatMap((message) => {
+        if (message.role !== "user" && message.role !== "custom") return [];
+        const { content } = message;
+        if (typeof content === "string") return [content];
+        return content.flatMap((part) =>
+          part.type === "text" ? [part.text] : [],
+        );
+      });
+    return [...new Set(texts.reverse())].reverse();
+  }
+
   /**
    * Add the entries that are new since the last call, oldest first. Returns the
    * ones another writer made; `compacted` says one of them started a new context.

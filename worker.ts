@@ -75,6 +75,49 @@ type FolderFile = (
   context: Context,
 ) => Promise<string | undefined>;
 
+/**
+ * Plugins that have something to tell the model after a rewind, by name. Each
+ * gets the texts the chat still shows, and answers what comes behind the
+ * summary; undefined when there is nothing new.
+ */
+const REWOUND = Symbol.for("pi-tree-navigator.rewound");
+type Rewound = (
+  conversation: ConversationKey,
+  shown: readonly string[],
+  context: Context,
+) => Promise<string | undefined>;
+/** A rewind waits no longer than this for them. */
+const REWOUND_MS = 15_000;
+
+/** Asks them all at once; one that fails or takes too long says nothing. */
+async function rewound(id: number, shown: readonly string[]) {
+  const plugins = (globalThis as { [REWOUND]?: Map<string, Rewound> })[REWOUND];
+  const answers = [...(plugins ?? [])].map(async ([from, ask]) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("it took too long")),
+        REWOUND_MS,
+      );
+    });
+    try {
+      const text = await Promise.race([
+        ask(conversationKey(id as never), shown, context),
+        late,
+      ]);
+      return text ? [{ from, text }] : [];
+    } catch (error) {
+      log(
+        `navigate_tree: ${from} said nothing after a rewind: ${String(error)}`,
+      );
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  return (await Promise.all(answers)).flat();
+}
+
 // Where Pi Roam's own unit binds the person's pi files.
 const agentDir = join(homedir(), ".config", "pi");
 const settings = () => readSettings(agentDir);
@@ -259,6 +302,7 @@ export default defineFacet((host) => {
             name,
             context,
           ),
+        rewound,
         docs: { live: LiveDoc, inbox: InboxDoc },
         recordUsage: (tx, id, model, usage) =>
           recordUsage(tx, id, "models", `${model.provider}/${model.id}`, usage),

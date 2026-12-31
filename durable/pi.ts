@@ -88,6 +88,8 @@ export function bindCore(options: {
   settings: () => Record<string, unknown>;
 }): ChatKit {
   const settings = () => SettingsManager.inMemory(options.settings());
+  /** What a chat does once one of its rewinds has landed. */
+  const rewound = new WeakMap<object, () => Promise<void>>();
   bindPi({
     buildSessionContext,
     buildSessionProjection,
@@ -110,7 +112,10 @@ export function bindCore(options: {
       // The context goes out from the mirror at every request.
       ownsSession: () => true,
       refreshAgentMessages: () => true,
-      emitSessionTree: async () => true,
+      emitSessionTree: async (sm) => {
+        await rewound.get(sm)?.();
+        return true;
+      },
     },
     Type,
   });
@@ -119,6 +124,9 @@ export function bindCore(options: {
       const sm = SessionManager.inMemory(cwd);
       sm.newSession({ id });
       return sm;
+    },
+    onRewound(sm, then) {
+      rewound.set(sm, then);
     },
     convertToLlm: (messages) => convertToLlm(messages) as Message[],
     sessionEntryToContextMessages,
