@@ -61,3 +61,53 @@ export const messages = navigateTreePlugin.messages({
     allRows: "Whole tree",
   },
 });
+
+/**
+ * The words of "Show in chat", in every language Pi Roam has: a catalog of
+ * its own, because one has to be whole in each of its languages.
+ */
+export const showMessages = navigateTreePlugin.messages(
+  {
+    en: {
+      show: "Show in chat",
+      before: "Show the message before it",
+      after: "Show the message after it",
+    },
+    de: {
+      show: "Im Chat zeigen",
+      before: "Nachricht davor zeigen",
+      after: "Nachricht danach zeigen",
+    },
+    es: {
+      show: "Mostrar en el chat",
+      before: "Mostrar el mensaje anterior",
+      after: "Mostrar el mensaje siguiente",
+    },
+    fr: {
+      show: "Afficher dans le chat",
+      before: "Afficher le message précédent",
+      after: "Afficher le message suivant",
+    },
+    ja: {
+      show: "チャットで表示",
+      before: "直前のメッセージを表示",
+      after: "直後のメッセージを表示",
+    },
+    ko: {
+      show: "채팅에서 보기",
+      before: "바로 앞 메시지 보기",
+      after: "바로 다음 메시지 보기",
+    },
+    "zh-Hans": {
+      show: "在聊天中显示",
+      before: "显示它前面的消息",
+      after: "显示它后面的消息",
+    },
+    "zh-Hant": {
+      show: "在聊天中顯示",
+      before: "顯示它前面的訊息",
+      after: "顯示它後面的訊息",
+    },
+  },
+  "show",
+);

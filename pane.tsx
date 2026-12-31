@@ -5,16 +5,19 @@
  */
 import {
   Button,
+  ButtonLink,
   Dropdown,
   EmptyState,
   Search,
   Text,
   TextArea,
 } from "@earendil-works/elanor-react";
+import type { EntryId } from "@earendil-works/pi-durable";
 import type { Context, SessionId } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import {
   type Access,
+  ChatBubbleIcon,
   ChevronRightIcon,
   ErrorLine,
   ExpandMoreIcon,
@@ -26,7 +29,10 @@ import {
   usePopup,
 } from "@earendil-works/pi-roam/v1/web";
 import { useSessionTabs } from "@earendil-works/pi-roam/v1/web/coding";
-import type { SidePartProps } from "@earendil-works/pi-roam/v1/web/transcript";
+import {
+  type SidePartProps,
+  TranscriptEntryLink,
+} from "@earendil-works/pi-roam/v1/web/transcript";
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -42,7 +48,7 @@ import type { MoveAnswer } from "./durable/chat.ts";
 import type { TreeFilter, TreeRow, TreeView } from "./durable/tree.ts";
 import { foldRows, type Shown } from "./folds.ts";
 import { askForTree, onForkAsk, takeForkAsk } from "./fork-ask.ts";
-import { messages } from "./messages.ts";
+import { messages, showMessages } from "./messages.ts";
 import styles from "./pane.module.css";
 import { TreeRemote } from "./remote.ts";
 
@@ -385,6 +391,7 @@ function Tree({ session, conversation, reader, mover, changes }: TreeProps) {
           onJoin={() => setPicked(asking)}
           reader={reader}
           row={asking}
+          session={session}
           skipPrompt={answer.skipPrompt}
         />
       ) : shown.length > 0 ? (
@@ -675,9 +682,11 @@ function FilterPicker({
 }
 
 interface FootProps {
-  readonly row: Pick<TreeRow, "id" | "text" | "label" | "namedAt">;
+  readonly row: Pick<TreeRow, "id" | "text" | "label" | "namedAt"> &
+    Partial<TreeRow>;
   /** When it got its name, in words. */
   readonly named: string | undefined;
+  readonly session: SessionId;
   readonly conversation: ConversationKey;
   readonly reader: Reader;
   readonly mover: Mover | undefined;
@@ -692,6 +701,41 @@ interface FootProps {
   readonly onDone: (words: string, text?: string) => void;
   /** It shows a move another page asked for, and keeps its end on screen. */
   readonly onJoin: () => void;
+}
+
+/** Pi Roam's own link to a message: it only shows the place, nothing is written. */
+function Show({
+  session,
+  conversation,
+  row,
+}: Pick<FootProps, "session" | "conversation" | "row">) {
+  const { t } = useMessages(showMessages);
+  if (row.drawn === undefined) return null;
+  const { entry, side } = row.drawn;
+  return (
+    <TranscriptEntryLink
+      conversation={conversation}
+      entry={entry as EntryId}
+      session={session}
+    >
+      {(href) => (
+        <div className={styles.show}>
+          <ButtonLink
+            className={styles.choice}
+            // A second press goes there again.
+            data-pi-roam-reactivate=""
+            data-tree-show=""
+            hierarchy="secondary"
+            href={href}
+            iconStart={<ChatBubbleIcon />}
+            semantic="neutral"
+          >
+            {t(side ?? "show")}
+          </ButtonLink>
+        </div>
+      )}
+    </TranscriptEntryLink>
+  );
 }
 
 type Step = "ask" | "instructions" | "name";
@@ -814,6 +858,9 @@ function Foot(props: FootProps) {
     >
       <p className={styles.picked}>{row.text}</p>
       {props.named ? <Text className={styles.note}>{props.named}</Text> : null}
+      {step === "ask" && !moving.pending ? (
+        <Show conversation={conversation} row={row} session={props.session} />
+      ) : null}
       {fork && !already && step === "ask" ? (
         <Text className={styles.note}>{t("forkQuestion")}</Text>
       ) : null}

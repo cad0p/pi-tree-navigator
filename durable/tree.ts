@@ -22,6 +22,12 @@ export type TreeFilter = (typeof TREE_FILTERS)[number];
 
 export type RowKind = "user" | "assistant" | "summary" | "error" | "other";
 
+/** Where the chat shows an entry; with a side, by the message next to it. */
+export interface Drawn {
+  readonly entry: number;
+  readonly side?: "before" | "after";
+}
+
 export interface TreeRow {
   readonly id: string;
   /**
@@ -38,6 +44,8 @@ export interface TreeRow {
   readonly above: string | null;
   /** On the branch the agent sees. */
   readonly on: boolean;
+  /** Where the chat shows it; missing when the chat draws nothing yet. */
+  readonly drawn?: Drawn;
 }
 
 export interface TreeView {
