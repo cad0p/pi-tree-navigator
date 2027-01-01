@@ -143,6 +143,8 @@ describe("a message that waited when the run is stopped", () => {
 
   it("stands also when a session-tree summary is the one stopped", async () => {
     const { screen, sm } = screenOf(["one", "two"]);
+    // Opened, so the file knows the screen (pi redraws the transcript at startup).
+    screen.renderInitialMessages();
     // A summary is running: no run, so nothing is streaming, and pi's Esc here
     // calls `abortBranchSummary` instead of the restore path.
     screen.session.isStreaming = false;
@@ -191,6 +193,7 @@ describe("a message that waited when the run is stopped", () => {
     await settle();
     // A new screen over the same session, as opening the file again makes.
     const again = screenOf([], first.sm);
+    again.screen.session.isIdle = true;
     await settle();
     assert.equal(stoodAtEnd(first.sm.getBranch()), 2);
     again.screen.setupEditorSubmitHandler();
