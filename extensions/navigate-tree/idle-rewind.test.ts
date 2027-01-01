@@ -17,7 +17,7 @@ import {
   IDLE_REWIND_CUSTOM_TYPE,
   IDLE_REWIND_DONE_TEXT,
   IDLE_REWIND_MIN_NOTE_COST,
-  IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS,
+  IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS_TOKENS,
   IDLE_REWIND_NOTE_TYPE,
   IDLE_REWIND_OUTPUT_TOKENS,
   IDLE_REWIND_PERSIST_THEN_REWIND,
@@ -155,7 +155,7 @@ describe("idle-rewind expected savings (#157)", () => {
 
   it("constants mirror pi's cache warming and the measured return rate", () => {
     assert.equal(IDLE_REWIND_RETURN_PROBABILITY, 0.65);
-    assert.equal(IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS, 0.01);
+    assert.equal(IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS_TOKENS, 2_000);
     assert.equal(IDLE_REWIND_MIN_NOTE_COST, 0.005);
     assert.equal(IDLE_REWIND_SUMMARY_TOKENS, 1_200);
     assert.equal(IDLE_REWIND_APPENDED_TOKENS, 2_000);
@@ -184,9 +184,77 @@ describe("idle-rewind expected savings (#157)", () => {
     assert.equal(e.fire, true);
   });
 
-  it("Opus break-even at $0.01: 54k fires, 53k does not (26k kept)", () => {
+  it("the floor is the model's own price for 2,000 tokens (#253)", () => {
+    // 2,000 tokens at Opus 5.5's $5/M cache write is the $0.01 it was.
+    near(
+      evaluateIdleRewind(70_000, 44_000, opus, true).minimumExpectedSavings,
+      0.01,
+    );
+    // A model with no cache-write price pays for them at its input price:
+    // deepseek-v4.1-flash, $0.3/M.
+    const cheap = linear({
+      input: 0.3,
+      output: 1.2,
+      cacheRead: 0.007,
+      cacheWrite: 0,
+    });
+    near(
+      evaluateIdleRewind(70_000, 44_000, cheap, false).minimumExpectedSavings,
+      2_000 * 0.3e-6,
+    );
+  });
+
+  it("twice the prices of a model fire at the same prompt (#253)", () => {
+    // The floor is a token count, so it scales with the model: a model that
+    // costs twice what Opus 5.5 does needs the same prompt, not twice as many
+    // tokens (a fixed $0.01 would have asked for more).
+    const twice = linear({
+      input: 2 * OPUS.input,
+      output: 2 * OPUS.output,
+      cacheRead: 2 * OPUS.cacheRead,
+      cacheWrite: 2 * OPUS.cacheWrite,
+    });
+    const opusAt = evaluateIdleRewind(54_000, 28_000, opus, true);
+    const twiceAt = evaluateIdleRewind(54_000, 28_000, twice, true);
+    near(twiceAt.minimumExpectedSavings, 2 * opusAt.minimumExpectedSavings);
+    near(twiceAt.expectedSavings, 2 * opusAt.expectedSavings);
+    assert.equal(opusAt.fire, true);
+    assert.equal(twiceAt.fire, true);
+    assert.equal(evaluateIdleRewind(53_000, 27_000, twice, true).fire, false);
+    // What still moves it is a price RATIO, not the level: a cache read at
+    // 20% of the write price pays back less of the same saved prompt.
+    const dearRead = linear({ ...OPUS, cacheRead: 1 });
+    assert.equal(
+      evaluateIdleRewind(54_000, 28_000, dearRead, true).fire,
+      false,
+    );
+  });
+
+  it("Opus break-even: 54k fires, 53k does not (26k kept)", () => {
     assert.equal(evaluateIdleRewind(54_000, 28_000, opus, true).fire, true);
     assert.equal(evaluateIdleRewind(53_000, 27_000, opus, true).fire, false);
+  });
+
+  it("a cheap model's fired wake names no dollar sum (#253)", () => {
+    // ministral-3b-latest, $/M: input 0.1, output 0.1, cache read 0.01, no
+    // cache write. Priced in tokens the floor is $0.0002 for it, so it fires
+    // at 24k with 5k kept, where the miss it avoids is worth $0.0018 — and
+    // the note then names no sum at all rather than (~$0.00).
+    const tiny = linear({
+      input: 0.1,
+      output: 0.1,
+      cacheRead: 0.01,
+      cacheWrite: 0,
+    });
+    const e = evaluateIdleRewind(24_000, 19_000, tiny, false);
+    assert.equal(e.fire, true);
+    assert.ok(e.minimumExpectedSavings > 0);
+    assert.ok(e.missAvoided > 0);
+    assert.ok(e.missAvoided < IDLE_REWIND_MIN_NOTE_COST);
+    const base =
+      "navigate_tree: rewinding after 30m idle to avoid a cache miss on your next reply";
+    assert.equal(buildIdleRewindNoteText(30, e.missAvoided), base);
+    assert.ok(!buildIdleRewindNoteText(30, e.missAvoided).includes("$"));
   });
 
   it("a small context does not pay, past the token floor", () => {
