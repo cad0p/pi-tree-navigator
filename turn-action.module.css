@@ -8,22 +8,25 @@
 }
 
 .button {
-  /* The same size as the foot's other icons, and a finger's target on a phone. */
+  /* A finger's own box (44 px), the icon as bright as the foot's other actions: never reading as disabled. */
   position: relative;
-  color: color-mix(
-    in oklab,
-    var(--semantic-color-text-secondary) 88%,
-    var(--semantic-color-background-canvas)
-  );
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  color: var(--semantic-color-text-secondary);
+  cursor: pointer;
 }
 
-@media (pointer: coarse) {
-  .button::after {
-    content: "";
-    position: absolute;
-    inset-block: calc(-1 * var(--semantic-dimension-space-gap-small));
-    inset-inline: calc(-1 * var(--semantic-dimension-space-gap-small));
-  }
+.button:hover {
+  color: var(--semantic-color-text-primary);
+}
+
+.button:focus-visible {
+  outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--semantic-dimension-radius-small);
 }
 
 .note {
