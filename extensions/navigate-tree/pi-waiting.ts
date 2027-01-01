@@ -175,7 +175,7 @@ export function registerWaiting(pi: ExtensionAPI): void {
       [...lost, typed].filter((text) => text.trim()).join("\n\n"),
     );
     ctx.ui.notify(
-      "A message that waited for a summary was never sent: it is back in the box",
+      "A message that waited was never sent: it is back in the box",
       "info",
     );
   });
