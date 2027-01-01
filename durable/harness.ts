@@ -186,7 +186,7 @@ export function createTreeHost(
         const { outcome } = state;
         if (outcome.status === "completed") return outcome.result;
         if (outcome.status === "aborted") return { kind: "cancelled" };
-        if (moves) await freeChat(harness, moves.docs, chat.id, context);
+        if (moves) await freeChat(harness, moves.docs, chat.id, app);
         return {
           kind: "failed",
           error:

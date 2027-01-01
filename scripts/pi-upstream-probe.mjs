@@ -11,7 +11,9 @@
  * `ctx`, and that runner's `emit` sends `session_tree` after a rewind.
  *
  * The second: `InteractiveMode.prototype`'s `queueCompactionMessage` and
- * `AgentSession.prototype`'s `navigateTree` are wrapped, so that what waits for a `/tree` summary goes out when that fails.
+ * `AgentSession.prototype`'s `navigateTree` and `abort` are wrapped, so that
+ * what waits for a `/tree` summary goes out when that fails, but not into a
+ * session that closes.
  *
  * Load-bearing host ordering (#80): the in-band rewind completes in a
  * `turn_end` handler and returns its continuation as a boundary entry with
@@ -204,6 +206,17 @@ try {
       /async navigateTree\([\s\S]*?this\._branchSummaryAbortController = abortController/.test(
         sessionSrc,
       ),
+  );
+  const runtimeSrc = readFileSync(
+    path.join(path.dirname(codingAgentDist), "core/agent-session-runtime.js"),
+    "utf8",
+  );
+  check(
+    "a closing session is aborted before its session_shutdown (two places)",
+    runtimeSrc.match(
+      /await this\.session\.abort\(\);\s*await emitSessionShutdownEvent\(/g,
+    )?.length === 2 &&
+      typeof codingAgent.AgentSession?.prototype?.abort === "function",
   );
   check(
     "navigateTree emits session_tree (#79 payload parity)",

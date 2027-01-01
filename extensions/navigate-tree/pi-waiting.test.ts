@@ -21,6 +21,9 @@ function screenOf() {
         };
       });
     }
+    async abort() {
+      fail();
+    }
   }
   class Screen {
     list: string[] = [];
@@ -57,6 +60,27 @@ describe("a message written while /tree summarizes", () => {
     assert.deepEqual(sent, ["one", "two"]);
   });
 
+  it("does not go into a session that closes", async () => {
+    const { screen, sent, sm, move } = screenOf();
+    move();
+    screen.queueCompactionMessage("one", "steer");
+    await screen.session.abort();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(sent, []);
+    assert.deepEqual(neverSent(sm.getEntries()), ["one"]);
+  });
+
+  it("goes out when the session can't be written", async () => {
+    const { screen, sent, sm, move, end } = screenOf();
+    sm.appendCustomEntry = () => {
+      throw new Error("ENOSPC");
+    };
+    move();
+    screen.queueCompactionMessage("one", "steer");
+    await end();
+    assert.deepEqual(sent, ["one"]);
+  });
+
   it("leaves a compaction's messages to pi", async () => {
     const { screen, sent, sm } = screenOf();
     screen.session.isCompacting = true;
@@ -81,6 +105,11 @@ describe("a message written while /tree summarizes", () => {
     assert.deepEqual(left(["waits", "a"], ["waits", "b"], ["says", "a"]), [
       "b",
     ]);
+    // One text holds the other.
+    assert.deepEqual(
+      left(["waits", "yes do it"], ["waits", "yes"], ["says", "yes do it"]),
+      ["yes"],
+    );
     // Taken back with alt+up, which joins them.
     assert.deepEqual(
       left(["waits", "a"], ["waits", "b"], ["says", "a\n\nb"]),

@@ -284,17 +284,25 @@ export async function freeChat(
   harness: Harness,
   docs: RunDocs,
   chat: ConversationId,
-  context: Context,
+  { context, log }: { context: Context; log(text: string): void },
 ): Promise<void> {
   const held = (await harness.snapshot(docs.live, chat, context))?.run?.taskId;
   if (held === undefined) return;
   const task = await harness.commit((tx) => tx.task(held), context);
   if (task?.kind !== MOVE_KIND || task.state.status !== "terminal") return;
   const handle = await harness.conversation(chat, context);
-  await harness.commit(async (tx) => {
-    const live = await tx.doc(docs.live, chat);
-    if (live.run?.taskId !== held) return;
-    await letGo(tx, docs, chat, held);
-    if (handle) await sendWaiting(tx, docs, handle, { moved: false });
-  }, context);
+  const free = (send: boolean) =>
+    harness.commit(async (tx) => {
+      const live = await tx.doc(docs.live, chat);
+      if (live.run?.taskId !== held) return;
+      await letGo(tx, docs, chat, held);
+      if (send && handle) await sendWaiting(tx, docs, handle, { moved: false });
+    }, context);
+  try {
+    await free(true);
+  } catch (error) {
+    // The chat must come free whatever keeps the message from going.
+    log(`navigate_tree: what waited was not sent: ${String(error)}`);
+    await free(false);
+  }
 }

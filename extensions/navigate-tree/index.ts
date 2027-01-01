@@ -25,9 +25,9 @@
  * person gets one notice and `historyRewriteNotified` is false.
  *
  * `InteractiveMode.prototype.queueCompactionMessage` and
- * `AgentSession.prototype.navigateTree` are wrapped the same way
- * (pi-waiting.ts): a message written while `/tree` summarizes goes out also
- * when that summary fails or is cancelled. If pi renames it, the message waits
+ * `navigateTree` and `abort` of `AgentSession.prototype` are wrapped the same
+ * way (pi-waiting.ts): a message written while `/tree` summarizes goes out also
+ * when that summary fails or is cancelled. If pi renames one, the message waits
  * for the next move, as in pi alone.
  *
  * Verified against pi 1.12.0 via `scripts/pi-upstream-probe.mjs`.
