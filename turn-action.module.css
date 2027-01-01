@@ -1,21 +1,23 @@
-/* "Go back here" beside the end of a turn (turn-action.tsx): the answer's own Copy and Quote, a finger's room on a
- * phone as an invisible box, never over the words above it. */
+/* "Go back here" beside the end of a turn (turn-action.tsx): the answer's own Copy and Quote, and a finger's room on a
+ * phone as an area the box does not take: 44 px reachable, nothing drawn, no line of its own. */
 
 .turn {
   display: inline-flex;
   align-items: center;
-  gap: var(--semantic-dimension-space-gap-small);
+  margin: 0;
+  padding: 0;
+  vertical-align: middle;
 }
 
 .button {
-  /* Copy and Quote's own look, byte for byte with rows.module.css (the transcript's own footer): no box, no fill, the
-   * icon at the row's size and the 60% dim of a live action (Elanor's disabled 40% is not this), full on hover, focus or
-   * press. Only the touch area is ours: a finger's 44 px, drawn by nothing. */
+  /* Copy and Quote's own look, from rows.module.css (the transcript's own footer): no box, no fill, the icon at the row's
+   * size and the 60% dim of a live action (Elanor's disabled 40% is not this), full on hover, focus or press. */
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-inline-size: 44px;
-  min-block-size: 44px;
+  inline-size: var(--semantic-dimension-size-icon);
+  block-size: var(--semantic-dimension-size-icon);
   margin: 0;
   padding: 0;
   border: 0;
@@ -27,8 +29,26 @@
     var(--semantic-transition-fade-content-timing-function);
 }
 
+/* The finger's own box: an unseen 44 px around the icon. It is a pseudo-element, so the button's own box stays the
+ * icon's and the row it stands on keeps its line — beside Copy and Quote, and alone on a turn's time row. */
+.button::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-start: 50%;
+  inline-size: 44px;
+  block-size: 44px;
+  transform: translate(-50%, -50%);
+}
+
 .button:is(:hover, :focus-visible, :active) {
   opacity: 1;
+}
+
+.button:focus-visible {
+  outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--semantic-dimension-radius-small);
 }
 
 .button svg {
