@@ -135,10 +135,12 @@ describe("a message that waited when the run is stopped", () => {
               : entry.type,
         ),
       [
+        // Written down before the run is stopped, so a close in between keeps them.
+        "custom:waiting",
+        "custom:waiting",
+        "custom:waiting",
+        // Then the stopped run's own last word, and the messages after it.
         "message:assistant",
-        "custom:waiting",
-        "custom:waiting",
-        "custom:waiting",
         "custom:stood",
         "message:user",
         "custom:stood",
