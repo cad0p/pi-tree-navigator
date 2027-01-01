@@ -5,26 +5,26 @@ import { neverSent, sendWaitingMessages, WAITING_KIND } from "./pi-waiting.ts";
 
 /** A stand-in for pi's screen: a list that is emptied before it is sent. */
 function screenOf() {
-  let idle = () => {};
+  let fail = () => {};
   const sent: string[] = [];
   const sm = SessionManager.inMemory();
+  class Session {
+    isCompacting = false;
+    _branchSummaryAbortController: AbortController | undefined;
+    sessionManager = sm;
+    navigateTree() {
+      this._branchSummaryAbortController = new AbortController();
+      return new Promise<never>((_resolve, reject) => {
+        fail = () => {
+          this._branchSummaryAbortController = undefined;
+          reject(new Error("the summary failed"));
+        };
+      });
+    }
+  }
   class Screen {
     list: string[] = [];
-    session = {
-      isCompacting: true,
-      _branchSummaryAbortController: new AbortController() as
-        | AbortController
-        | undefined,
-      sessionManager: sm,
-      waitForIdle: () =>
-        new Promise<void>((resolve) => {
-          const before = idle;
-          idle = () => {
-            before();
-            resolve();
-          };
-        }),
-    };
+    session = new Session();
     queueCompactionMessage(text: string, _mode: "steer" | "followUp") {
       this.list.push(text);
     }
@@ -34,20 +34,21 @@ function screenOf() {
       sent.push(...list);
     }
   }
-  sendWaitingMessages(Screen.prototype as never);
-  sendWaitingMessages(Screen.prototype as never);
+  sendWaitingMessages(Screen.prototype as never, Session.prototype);
+  sendWaitingMessages(Screen.prototype as never, Session.prototype);
   const screen = new Screen();
+  const move = () => void screen.session.navigateTree().catch(() => {});
   const end = async () => {
-    screen.session.isCompacting = false;
-    idle();
+    fail();
     await new Promise((resolve) => setTimeout(resolve, 5));
   };
-  return { screen, sent, sm, end };
+  return { screen, sent, sm, move, end };
 }
 
 describe("a message written while /tree summarizes", () => {
-  it("goes out once when the summary ends, in order", async () => {
-    const { screen, sent, sm, end } = screenOf();
+  it("goes out once when the summary fails, in order", async () => {
+    const { screen, sent, sm, move, end } = screenOf();
+    move();
     screen.queueCompactionMessage("one", "steer");
     screen.queueCompactionMessage("two", "steer");
     assert.deepEqual(sent, []);
@@ -57,10 +58,10 @@ describe("a message written while /tree summarizes", () => {
   });
 
   it("leaves a compaction's messages to pi", async () => {
-    const { screen, sent, sm, end } = screenOf();
-    screen.session._branchSummaryAbortController = undefined;
+    const { screen, sent, sm } = screenOf();
+    screen.session.isCompacting = true;
     screen.queueCompactionMessage("one", "steer");
-    await end();
+    await new Promise((resolve) => setTimeout(resolve, 5));
     assert.deepEqual(sent, []);
     assert.deepEqual(sm.getEntries(), []);
   });

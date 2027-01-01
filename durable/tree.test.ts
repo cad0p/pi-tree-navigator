@@ -1062,10 +1062,11 @@ describe("a person in the tree", () => {
         context,
       );
       await until(async () => (await waiting(root)).length === 1);
-      void chat.cancelMove();
+      void root.abort(context);
       return fauxAssistantMessage("too late");
     });
     assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
+    assert.deepEqual(await waiting(root), ["report"]);
     assert.equal((await go(chat, "q2")).kind, "moved");
     assert.deepEqual(await waiting(root), ["report"]);
     assert.equal(await chat.working(), false);
@@ -1074,6 +1075,28 @@ describe("a person in the tree", () => {
       "report",
       "q4",
     ]);
+  });
+
+  it("wakes the chat with an agent's report after a cancel, as the CLI does", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async (_ctx, options) => {
+      void root.submit(
+        { type: "input", content: "report", onAbort: "keep" },
+        context,
+      );
+      await until(async () => (await waiting(root)).length === 1);
+      void chat.cancelMove();
+      await new Promise<void>((resolve) =>
+        options?.signal?.addEventListener("abort", () => resolve()),
+      );
+      return fauxAssistantMessage("too late");
+    }, fauxAssistantMessage("to the report"));
+    assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
+    await until(async () => (await waiting(root)).length === 0);
+    await until(async () => !(await chat.working()));
+    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 3), "report"]);
   });
 
   it("goes on after a restart, with the message", async () => {

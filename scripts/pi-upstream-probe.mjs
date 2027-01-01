@@ -10,8 +10,8 @@
  * `createContext` is wrapped to remember which runner made a handler's
  * `ctx`, and that runner's `emit` sends `session_tree` after a rewind.
  *
- * The second: `InteractiveMode.prototype`'s `queueCompactionMessage` is
- * wrapped, so that what waits for a `/tree` summary goes out when that fails.
+ * The second: `InteractiveMode.prototype`'s `queueCompactionMessage` and
+ * `AgentSession.prototype`'s `navigateTree` are wrapped, so that what waits for a `/tree` summary goes out when that fails.
  *
  * Load-bearing host ordering (#80): the in-band rewind completes in a
  * `turn_end` handler and returns its continuation as a boundary entry with
@@ -199,10 +199,11 @@ try {
     );
   }
   check(
-    "a /tree summary holds _branchSummaryAbortController, and its end resolves waitForIdle",
-    /finally\s*\{[^}]*?_branchSummaryAbortController === abortController[\s\S]{0,160}?_resolveIdleWaitIfIdle\(\)/.test(
-      sessionSrc,
-    ) && typeof codingAgent.AgentSession?.prototype?.waitForIdle === "function",
+    "AgentSession.navigateTree is a prototype method that holds _branchSummaryAbortController",
+    typeof codingAgent.AgentSession?.prototype?.navigateTree === "function" &&
+      /async navigateTree\([\s\S]*?this\._branchSummaryAbortController = abortController/.test(
+        sessionSrc,
+      ),
   );
   check(
     "navigateTree emits session_tree (#79 payload parity)",

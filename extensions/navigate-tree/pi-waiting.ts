@@ -5,8 +5,9 @@
  * When the summary fails or is cancelled pi sends nothing, and the message
  * waits for the next move or compaction. Here it goes out then too, from the
  * place where the chat still is. pi tells nobody that such a summary ended, so
- * `InteractiveMode.queueCompactionMessage`, which puts the message there, is
- * wrapped. The sending is pi's own `flushCompactionQueue`: it empties the list
+ * two methods are wrapped: `AgentSession.navigateTree`, whose end is the
+ * summary's, and `InteractiveMode.queueCompactionMessage`, which puts the
+ * message there. The sending is pi's own `flushCompactionQueue`: it empties the list
  * before it sends, so a message goes out once whoever calls it first.
  *
  * pi has that list in memory only. The text is therefore written to the
@@ -14,6 +15,7 @@
  * session is opened again.
  */
 import {
+  AgentSession,
   type ExtensionAPI,
   InteractiveMode,
   type SessionEntry,
@@ -25,7 +27,15 @@ export const WAITING_KIND = "navigate-tree-waiting";
 
 // On the prototype and once per process, as in pi-session.ts.
 const WRAPPED_KEY = Symbol.for("pi-tree-navigator.queue-wrapped.v1");
+const MOVES_KEY = Symbol.for("pi-tree-navigator.moves.v1");
 const CLOSING_KEY = Symbol.for("pi-tree-navigator.closing-sessions.v1");
+
+/** The move each session is making; settled when it has ended, never rejected. */
+function moves(): WeakMap<object, Promise<void>> {
+  const shared = globalThis as { [MOVES_KEY]?: WeakMap<object, Promise<void>> };
+  shared[MOVES_KEY] ??= new WeakMap();
+  return shared[MOVES_KEY];
+}
 
 /** Sessions that pi closes: that cancels their summary too, and sends nothing. */
 function closing(): WeakSet<object> {
@@ -40,7 +50,6 @@ interface Screen {
     readonly isCompacting: boolean;
     readonly _branchSummaryAbortController?: AbortController;
     readonly sessionManager: SessionManager;
-    waitForIdle(): Promise<void>;
   };
   queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
   flushCompactionQueue(options: { willRetry: boolean }): Promise<void>;
@@ -49,13 +58,13 @@ interface Screen {
 /** Send what waits once the summary has ended, however it ended. */
 async function sendAfterSummary(screen: Screen): Promise<void> {
   const { session } = screen;
-  await session.waitForIdle();
-  // pi goes first: after a move it draws the chat anew and then sends.
-  await new Promise((resolve) => setImmediate(resolve));
-  // The next one has begun, or an older pi calls this idle.
-  while (session.isCompacting) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  for (let move = moves().get(session); move; move = moves().get(session)) {
+    await move;
+    // pi goes first: after a move it draws the chat anew and then sends.
+    await new Promise((resolve) => setImmediate(resolve));
   }
+  // A compaction has begun: pi sends at its end.
+  if (session.isCompacting) return;
   // pi quits or opens another session; the text comes back with this one.
   if (screen.session !== session || closing().has(session.sessionManager)) {
     return;
@@ -63,12 +72,35 @@ async function sendAfterSummary(screen: Screen): Promise<void> {
   await screen.flushCompactionQueue({ willRetry: false });
 }
 
+type Mover = {
+  navigateTree(
+    ...args: Parameters<AgentSession["navigateTree"]>
+  ): Promise<Awaited<ReturnType<AgentSession["navigateTree"]>>>;
+};
+
 export function sendWaitingMessages(
   proto = InteractiveMode.prototype as unknown as Screen,
+  mover: Mover = AgentSession.prototype,
 ): void {
   const marked = proto as Screen & { [WRAPPED_KEY]?: true };
   const queue = proto.queueCompactionMessage;
-  if (marked[WRAPPED_KEY] || typeof queue !== "function") return;
+  const navigate = mover.navigateTree;
+  if (
+    marked[WRAPPED_KEY] ||
+    typeof queue !== "function" ||
+    typeof navigate !== "function"
+  ) {
+    return;
+  }
+  mover.navigateTree = function (this: object, ...args) {
+    const result = navigate.apply(this as AgentSession, args);
+    // A second move is refused while one runs: the first one's end counts.
+    if (!moves().has(this)) {
+      const over = () => void moves().delete(this);
+      moves().set(this, result.then(over, over));
+    }
+    return result;
+  };
   proto.queueCompactionMessage = function (this: Screen, text, mode) {
     queue.call(this, text, mode);
     // A compaction sends what waits at every end by itself.

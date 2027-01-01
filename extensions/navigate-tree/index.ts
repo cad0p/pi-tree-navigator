@@ -24,7 +24,8 @@
  * `session_tree` after a rewind. If pi renames it, a rewind still works, the
  * person gets one notice and `historyRewriteNotified` is false.
  *
- * `InteractiveMode.prototype.queueCompactionMessage` is wrapped the same way
+ * `InteractiveMode.prototype.queueCompactionMessage` and
+ * `AgentSession.prototype.navigateTree` are wrapped the same way
  * (pi-waiting.ts): a message written while `/tree` summarizes goes out also
  * when that summary fails or is cancelled. If pi renames it, the message waits
  * for the next move, as in pi alone.

@@ -282,8 +282,23 @@ export function createTreeHost(
         },
         moveEnd,
         async cancelMove(task) {
-          await harness.abortTask(task as unknown as TaskId, context);
-          await harness.waitForTask(task as unknown as TaskId, context);
+          if (!moves) return;
+          const { docs } = moves;
+          const id = task as unknown as TaskId;
+          const input = (await harness.commit((tx) => tx.task(id), context))
+            ?.input as { queued?: readonly number[] } | undefined;
+          await harness.abortTask(id, context);
+          await harness.waitForTask(id, context);
+          // To the task a Cancel looks like a Stop, after which an agent's
+          // report starts nothing. After a Cancel it does, as in the CLI.
+          await chat.commit(
+            (tx) =>
+              sendWaiting(tx, docs, chat, {
+                moved: false,
+                queued: input?.queued,
+              }),
+            context,
+          );
         },
         async sendWaiting() {
           if (!moves) return;
