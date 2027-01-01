@@ -6613,11 +6613,14 @@ async function runSessionStart(
 ): Promise<void> {
   const handlers = pi.onCalls.get("session_start");
   assert.ok(handlers, "factory must register a session_start handler");
-  assert.equal(handlers.length, 1);
+  // The core's, then the one of pi-waiting.ts.
+  assert.equal(handlers.length, 2);
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = fixture.agentDir;
   try {
-    await handlers[0]({ type: "session_start", reason } as never, ctx as never);
+    for (const handler of handlers) {
+      await handler({ type: "session_start", reason } as never, ctx as never);
+    }
   } finally {
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

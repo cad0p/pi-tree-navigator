@@ -1013,7 +1013,7 @@ describe("a person in the tree", () => {
     assert.deepEqual(opened.logs, []);
   });
 
-  it("keeps the message waiting when the summary fails or is cancelled", async () => {
+  it("sends the messages from where the chat is when the summary fails or is cancelled", async () => {
     const opened = await open();
     const { root, chat, script } = opened;
     await talk(opened, 1, 3);
@@ -1024,49 +1024,32 @@ describe("a person in the tree", () => {
         stopReason: "error",
         errorMessage: "no credit",
       });
-    });
+    }, fauxAssistantMessage("to late"));
     const failed = await go(chat, "q2", true);
     assert.equal(failed.kind, "failed");
     assert.match((failed as { error: string }).error, /no credit/);
-    assert.deepEqual(await waiting(root), ["late"]);
+    await until(async () => !(await chat.working()));
+    assert.deepEqual(await waiting(root), []);
+    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 3), "late"]);
 
-    // Again, with the message still there.
     script(async (_ctx, options) => {
+      void say(root, "later").catch(() => {});
+      await until(async () => (await waiting(root)).length === 1);
       void chat.cancelMove();
       await new Promise<void>((resolve) =>
         options?.signal?.addEventListener("abort", () => resolve()),
       );
       return fauxAssistantMessage("too late");
-    });
+    }, fauxAssistantMessage("to later"));
     assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
-    assert.deepEqual(await waiting(root), ["late"]);
-    assert.equal(await chat.working(), false);
-    assert.equal(opened.requests.length, 5);
-
-    script(fauxAssistantMessage("to both"));
-    await say(root, "next");
+    await until(async () => !(await chat.working()));
+    assert.deepEqual(await waiting(root), []);
     assert.deepEqual(said(opened.requests.at(-1)), [
       ...pairs(1, 3),
       "late",
-      "next",
+      "to late",
+      "later",
     ]);
-  });
-
-  it("sends what still waits after a failed summary with the next move", async () => {
-    const opened = await open();
-    const { root, chat, script } = opened;
-    await talk(opened, 1, 3);
-    script(async () => {
-      void say(root, "late").catch(() => {});
-      await until(async () => (await waiting(root)).length === 1);
-      return fauxAssistantMessage("", { stopReason: "error" });
-    });
-    assert.equal((await go(chat, "q2", true)).kind, "failed");
-    script(fauxAssistantMessage("from there"));
-    assert.equal((await go(chat, "q2", false)).kind, "moved");
-    await until(async () => (await waiting(root)).length === 0);
-    await until(async () => !(await chat.working()));
-    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 1), "late"]);
   });
 
   it("starts no run for what an agent sent before the move", async () => {
@@ -1079,9 +1062,11 @@ describe("a person in the tree", () => {
         context,
       );
       await until(async () => (await waiting(root)).length === 1);
-      return fauxAssistantMessage("", { stopReason: "error" });
+      void root.abort(context);
+      return fauxAssistantMessage("too late");
     });
-    assert.equal((await go(chat, "q2", true)).kind, "failed");
+    assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
+    assert.deepEqual(await waiting(root), ["report"]);
     assert.equal((await go(chat, "q2")).kind, "moved");
     assert.deepEqual(await waiting(root), ["report"]);
     assert.equal(await chat.working(), false);
@@ -1090,6 +1075,28 @@ describe("a person in the tree", () => {
       "report",
       "q4",
     ]);
+  });
+
+  it("wakes the chat with an agent's report after a cancel, as the CLI does", async () => {
+    const opened = await open();
+    const { root, chat, script } = opened;
+    await talk(opened, 1, 3);
+    script(async (_ctx, options) => {
+      void root.submit(
+        { type: "input", content: "report", onAbort: "keep" },
+        context,
+      );
+      await until(async () => (await waiting(root)).length === 1);
+      void chat.cancelMove();
+      await new Promise<void>((resolve) =>
+        options?.signal?.addEventListener("abort", () => resolve()),
+      );
+      return fauxAssistantMessage("too late");
+    }, fauxAssistantMessage("to the report"));
+    assert.deepEqual(await go(chat, "q2", true), { kind: "cancelled" });
+    await until(async () => (await waiting(root)).length === 0);
+    await until(async () => !(await chat.working()));
+    assert.deepEqual(said(opened.requests.at(-1)), [...pairs(1, 3), "report"]);
   });
 
   it("goes on after a restart, with the message", async () => {

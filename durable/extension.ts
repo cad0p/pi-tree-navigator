@@ -164,12 +164,8 @@ export function createTree(
         app.changed?.(id);
         return chatOf(id, cwd).summarizeAndGo(order, hold);
       },
-      ended: (id, answer) => {
-        if (answer.kind === "failed") {
-          app.notify(id, `Summarizing failed: ${answer.error}`, "error");
-        }
-        app.changed?.(id);
-      },
+      ended: (id) => app.changed?.(id),
+      log: app.log,
     }),
   };
   const host = createTreeHost(app, () => models, idleWake, moves);
@@ -357,7 +353,7 @@ export function createTree(
         app.context,
       );
       if (!harness || !chat) return undefined;
-      if (docs) await freeChat(harness, docs, chat.id, app.context);
+      if (docs) await freeChat(harness, docs, chat.id, app);
       return chatOf(id, (await chat.agent(app.context)).cwd);
     },
     close() {
@@ -370,7 +366,7 @@ export function createTree(
       const ids = [ROOT, ...submissions.map((each) => each.conversationId)];
       for (const id of new Set(ids)) {
         if (await harness.conversation(id, app.context)) {
-          await freeChat(harness, docs, id, app.context);
+          await freeChat(harness, docs, id, app);
         }
       }
     },

@@ -6,9 +6,14 @@
  * dependencies) still exists with the required shape in the installed
  * @earendil-works/pi-coding-agent / @earendil-works/pi-agent-core.
  *
- * The one private spot (#79, #99, #124): `ExtensionRunner.prototype`'s
+ * The first private spot (#79, #99, #124): `ExtensionRunner.prototype`'s
  * `createContext` is wrapped to remember which runner made a handler's
  * `ctx`, and that runner's `emit` sends `session_tree` after a rewind.
+ *
+ * The second: `InteractiveMode.prototype`'s `queueCompactionMessage` and
+ * `AgentSession.prototype`'s `navigateTree` and `abort` are wrapped, so that
+ * what waits for a `/tree` summary goes out when that fails, but not into a
+ * session that closes.
  *
  * Load-bearing host ordering (#80): the in-band rewind completes in a
  * `turn_end` handler and returns its continuation as a boundary entry with
@@ -185,6 +190,34 @@ try {
       typeof desc?.value,
     );
   }
+  // --- 7e. what waits for a /tree summary goes out when it fails ---
+  const screen = codingAgent.InteractiveMode?.prototype ?? {};
+  for (const name of ["queueCompactionMessage", "flushCompactionQueue"]) {
+    const desc = Object.getOwnPropertyDescriptor(screen, name);
+    check(
+      `InteractiveMode.${name} is a writable prototype method`,
+      typeof desc?.value === "function" && desc.writable === true,
+      typeof desc?.value,
+    );
+  }
+  check(
+    "AgentSession.navigateTree is a prototype method that holds _branchSummaryAbortController",
+    typeof codingAgent.AgentSession?.prototype?.navigateTree === "function" &&
+      /async navigateTree\([\s\S]*?this\._branchSummaryAbortController = abortController/.test(
+        sessionSrc,
+      ),
+  );
+  const runtimeSrc = readFileSync(
+    path.join(path.dirname(codingAgentDist), "core/agent-session-runtime.js"),
+    "utf8",
+  );
+  check(
+    "a closing session is aborted before its session_shutdown (two places)",
+    runtimeSrc.match(
+      /await this\.session\.abort\(\);\s*await emitSessionShutdownEvent\(/g,
+    )?.length === 2 &&
+      typeof codingAgent.AgentSession?.prototype?.abort === "function",
+  );
   check(
     "navigateTree emits session_tree (#79 payload parity)",
     /type:\s*"session_tree"/.test(sessionSrc),
