@@ -1,5 +1,5 @@
-/* "Go back here" beside the end of a turn (turn-action.tsx): as small as the answer's own Copy and Quote, and a
- * finger's room on a phone, never over the words above it. */
+/* "Go back here" beside the end of a turn (turn-action.tsx): the answer's own Copy and Quote, a finger's room on a
+ * phone as an invisible box, never over the words above it. */
 
 .turn {
   display: inline-flex;
@@ -8,25 +8,32 @@
 }
 
 .button {
-  /* A finger's own box (44 px), the icon as bright as the foot's other actions: never reading as disabled. */
-  position: relative;
+  /* Copy and Quote's own look, byte for byte with rows.module.css (the transcript's own footer): no box, no fill, the
+   * icon at the row's size and the 60% dim of a live action (Elanor's disabled 40% is not this), full on hover, focus or
+   * press. Only the touch area is ours: a finger's 44 px, drawn by nothing. */
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-inline-size: 44px;
   min-block-size: 44px;
-  color: var(--semantic-color-text-secondary);
-  cursor: pointer;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  opacity: var(--semantic-number-opacity-message-pending);
+  transition: opacity var(--semantic-transition-fade-content-duration)
+    var(--semantic-transition-fade-content-timing-function);
 }
 
-.button:hover {
-  color: var(--semantic-color-text-primary);
+.button:is(:hover, :focus-visible, :active) {
+  opacity: 1;
 }
 
-.button:focus-visible {
-  outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
-  outline-offset: 2px;
-  border-radius: var(--semantic-dimension-radius-small);
+.button svg {
+  inline-size: var(--semantic-dimension-size-icon);
+  block-size: var(--semantic-dimension-size-icon);
 }
 
 .note {
