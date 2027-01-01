@@ -25,6 +25,7 @@ import type {
 } from "@earendil-works/pi-durable";
 import type { MoveAnswer } from "./chat.ts";
 import type { EntryWriter, MoveOrder } from "./host.ts";
+import { KINDS } from "./mirror.ts";
 import { writerOf } from "./writer.ts";
 
 export const MOVE_KIND = "tree.move-summary";
@@ -118,7 +119,7 @@ export function createMoveTask(options: {
   /** The models of the task, which the summary's request needs. */
   models(models: HookApi["models"]): void;
   /** The move has ended. */
-  ended(chat: number, answer: MoveAnswer): void;
+  ended(chat: number): void;
 }): MoveTask & AnyTask {
   const { docs } = options;
   /** End the task: in one commit the chat comes free and what waits is sent. */
@@ -135,6 +136,17 @@ export function createMoveTask(options: {
     const end = (send: boolean) =>
       runtime.commit(async (tx) => {
         await letGo(tx, docs, chat, runtime.taskId);
+        if (
+          outcome.status === "completed" &&
+          outcome.result.kind === "failed"
+        ) {
+          // Above the message it sends, as in the CLI.
+          const text = `Summarizing failed: ${outcome.result.error}`;
+          await writerOf(tx).appendEntry(chat as unknown as number, {
+            kind: KINDS.notice,
+            data: { line: { text, level: "error" } },
+          });
+        }
         if (send && handle) await sendWaiting(tx, docs, handle, waiting);
         return { status: "terminal", outcome };
       }, context);
@@ -145,10 +157,7 @@ export function createMoveTask(options: {
       // The chat must come free whatever keeps the message from going.
       await end(false);
     }
-    options.ended(
-      chat as unknown as number,
-      outcome.status === "completed" ? outcome.result : { kind: "cancelled" },
-    );
+    options.ended(chat as unknown as number);
   };
   const finish = (
     { input, state }: Running,

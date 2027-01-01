@@ -164,12 +164,7 @@ export function createTree(
         app.changed?.(id);
         return chatOf(id, cwd).summarizeAndGo(order, hold);
       },
-      ended: (id, answer) => {
-        if (answer.kind === "failed") {
-          app.notify(id, `Summarizing failed: ${answer.error}`, "error");
-        }
-        app.changed?.(id);
-      },
+      ended: (id) => app.changed?.(id),
     }),
   };
   const host = createTreeHost(app, () => models, idleWake, moves);
