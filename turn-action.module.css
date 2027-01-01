@@ -1,0 +1,46 @@
+/* "Go back here" beside the end of a turn (turn-action.tsx): as small as the answer's own Copy and Quote, and a
+ * finger's room on a phone, never over the words above it. */
+
+.turn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--semantic-dimension-space-gap-small);
+}
+
+.button {
+  /* The same size as the foot's other icons, and a finger's target on a phone. */
+  position: relative;
+  color: color-mix(
+    in oklab,
+    var(--semantic-color-text-secondary) 88%,
+    var(--semantic-color-background-canvas)
+  );
+}
+
+@media (pointer: coarse) {
+  .button::after {
+    content: "";
+    position: absolute;
+    inset-block: calc(-1 * var(--semantic-dimension-space-gap-small));
+    inset-inline: calc(-1 * var(--semantic-dimension-space-gap-small));
+  }
+}
+
+.note {
+  font: var(--semantic-typography-ui-tertiary);
+  color: var(--semantic-color-text-secondary);
+  white-space: nowrap;
+}
+
+.modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-small);
+  inline-size: min(92vw, 30rem);
+}
+
+.choices {
+  display: flex;
+  gap: var(--semantic-dimension-space-gap-small);
+  justify-content: flex-end;
+}

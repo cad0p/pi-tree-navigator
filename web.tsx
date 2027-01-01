@@ -7,6 +7,7 @@ import { Marker } from "@earendil-works/elanor-react";
 import type { Entry } from "@earendil-works/pi-durable";
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import { command, HistoryIcon } from "@earendil-works/pi-roam/v1/web";
+import * as transcript from "@earendil-works/pi-roam/v1/web/transcript";
 import {
   composerPart,
   type EntryRendererProps,
@@ -15,7 +16,7 @@ import {
   sidePart,
   toolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { FieldPart } from "./composer.ts";
 import { TreePaneToken } from "./contract.web.ts";
 import { ForkFrom, OpenTree, TreeCommands } from "./double-escape.tsx";
@@ -24,6 +25,13 @@ import styles from "./line.module.css";
 import { messages, showMessages } from "./messages.ts";
 import { TreePane } from "./pane.tsx";
 import { navigateTreePlugin } from "./plugin.ts";
+import { TurnAction, type TurnEndPlace } from "./turn-action.tsx";
+
+/** What the base's end-of-turn slot takes (Pi Roam's `TurnAction`, pc-tenant patch 0251). */
+interface TurnSlot {
+  readonly part: string;
+  readonly of: (place: TurnEndPlace) => ReactNode;
+}
 
 /**
  * Every kind the extension writes (KINDS in durable/mirror.ts, which a browser
@@ -147,6 +155,19 @@ export default defineFacet((_host, self) => {
       commands: TreeCommands,
     }),
   ]);
+  // "Go back here" beside the end of every turn: the pane's own move, where the person is reading (pc-tenant patch
+  // 0251). A Pi Roam without that slot draws no button and nothing here fails: it is the one call into a patched base.
+  const turnAction = (
+    transcript as unknown as {
+      turnAction?: (self: unknown, action: TurnSlot) => void;
+    }
+  ).turnAction;
+  if (typeof turnAction === "function") {
+    turnAction(self, {
+      part: navigateTreePlugin.id("go-back"),
+      of: (place) => <TurnAction {...place} />,
+    });
+  }
   command(self, OpenTree);
   command(self, ForkFrom);
   command(self, ExportChat);

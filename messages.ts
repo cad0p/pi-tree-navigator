@@ -59,6 +59,11 @@ export const messages = navigateTreePlugin.messages({
       "Your message did not go back in the box: it already had text. Copy it from here.",
     forkNothing: "Nothing comes before this message.",
     allRows: "Whole tree",
+    goBackHere: "Go back here",
+    goBackSummary: "Go back with a summary",
+    goBackMine: "With a summary, my instructions",
+    goBack: "Go back",
+    failedUnknown: "Could not go back: try again from the tree.",
   },
 });
 
