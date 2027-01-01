@@ -9,6 +9,12 @@
   vertical-align: middle;
 }
 
+/* Roam's own finger rule for the foot's actions (.answerActions > *::after, rows.module.css, coarse pointer) would
+ * also lay its 48 px over this span, and so over the button inside it: this span is the one it must not. */
+.turn.turn::after {
+  content: none;
+}
+
 .button {
   /* Copy and Quote's own look, from rows.module.css (the transcript's own footer): no box, no fill, the icon at the row's
    * size and the 60% dim of a live action (Elanor's disabled 40% is not this), full on hover, focus or press. */
@@ -23,26 +29,27 @@
   border: 0;
   background: none;
   box-shadow: none;
-  color: inherit;
-  opacity: var(--semantic-number-opacity-message-pending);
-  transition: opacity var(--semantic-transition-fade-content-duration)
-    var(--semantic-transition-fade-content-timing-function);
-}
-
-/* The finger's own box: an unseen 44 px around the icon. It is a pseudo-element, so the button's own box stays the
- * icon's and the row it stands on keeps its line — beside Copy and Quote, and alone on a turn's time row. */
-.button::after {
-  content: "";
-  position: absolute;
-  inset-block-start: 50%;
-  inset-inline-start: 50%;
-  inline-size: 44px;
-  block-size: 44px;
-  transform: translate(-50%, -50%);
-}
-
-.button:is(:hover, :focus-visible, :active) {
+  /* Copy and Quote's own colour, read off them in the browser: --semantic-color-text-primary (oklch(97.31% 0 0)); the
+   * foot's text colour inherited here is the dimmer secondary, which made the icon read fainter than its neighbours. */
+  color: var(--semantic-color-text-primary);
+  /* Not dimmed here: beside Copy and Quote the foot's own rule dims the whole span to 60% and lights it to 1 on hover,
+   * focus or press, and a dim of ours on top would leave the icon at 36% (a reader's finding). */
   opacity: 1;
+}
+
+/* A finger's own box, and only where a finger presses (Roam's own rule for the foot's actions, rows.module.css): an
+ * unseen 44 px around the icon, never a layer over the Copy or Quote beside it. Its own box stays the icon's, so the row
+ * it stands on keeps its line. */
+@media (pointer: coarse) {
+  .button::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-start: 50%;
+    inline-size: 44px;
+    block-size: 44px;
+    transform: translate(-50%, -50%);
+  }
 }
 
 .button:focus-visible {

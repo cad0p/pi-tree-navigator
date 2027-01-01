@@ -1,0 +1,63 @@
+.line {
+	margin: 0;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+
+/* The colours pi's terminal gives the same lines (rows.ts): a cache miss is a
+   warning, a failed rewind an error, everything else stays quiet. */
+.line[data-level="warning"] {
+	color: var(--semantic-color-text-warning);
+}
+
+.line[data-level="error"] {
+	color: var(--semantic-color-text-negative);
+}
+
+.line > summary {
+	cursor: pointer;
+}
+
+.line > .more {
+	color: var(--semantic-color-text-secondary);
+}
+
+[data-row-key]:has(.none) {
+	display: none;
+}
+
+/* On a phone the end says how much was left out: a second line, not "…". */
+.mark {
+	white-space: normal;
+	text-align: center;
+	text-wrap: balance;
+}
+
+.jump {
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: var(--semantic-dimension-radius-small);
+	background: none;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+
+.jump:hover {
+	color: var(--semantic-color-text-primary);
+}
+
+/* The page's own font, as Pi Roam sets it for its answers. */
+.more {
+	--semantic-typography-prose-primary-font-family: var(
+		--semantic-typography-ui-primary-font-family
+	);
+	--semantic-typography-prose-secondary-font-family: var(
+		--semantic-typography-ui-secondary-font-family
+	);
+	white-space: normal;
+	padding-block: 6px;
+}

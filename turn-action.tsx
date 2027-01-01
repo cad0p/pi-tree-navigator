@@ -62,7 +62,8 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
   const moving = useAction(mover);
 
   const go = async (summarize: boolean, instructions?: string) => {
-    if (mover === undefined) return;
+    // One move at a time: a second press while the first still runs would clear its own line and start beside it.
+    if (mover === undefined || busy) return;
     setAsking(false);
     setNote(undefined);
     setBusy(true);
@@ -82,6 +83,8 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
     if (result.kind === "busy") return;
     if (result.kind !== "done") {
       setNote(result.kind === "failed" ? t("failedUnknown") : t("working"));
+      // The person's own instructions stay in the box: the sheet comes back with them, as the pane leaves them.
+      if (instructions !== undefined) setAsking(true);
       return;
     }
     // Cast: `goTo` answers a MoveAnswer, `unknown` on the wire.
@@ -89,7 +92,6 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
     if (answer === null) return;
     switch (answer.kind) {
       case "moved":
-      case "already":
         // The person's own words go back into the box, as the tree pane does.
         if (
           answer.text !== undefined &&
@@ -97,14 +99,20 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
         )
           setNote(t("boxTaken"));
         return;
+      case "already":
+        // Nothing moved because there was nothing to move: say so, rather than leave the press without an answer.
+        setNote(t("already"));
+        return;
       case "cancelled":
         setNote(t("cancelled"));
         return;
       case "failed":
         setNote(t("failed", answer.error));
+        if (instructions !== undefined) setAsking(true);
         return;
       case "refused":
         setNote(t(answer.why === "moving" ? "underWay" : answer.why));
+        if (instructions !== undefined) setAsking(true);
     }
   };
 
@@ -122,7 +130,7 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
         onValueChange={(next) => {
           if (next === null) return;
           if (next === MINE) {
-            setWords("");
+            // What was typed before is still there: a refused move must not cost the person their words.
             setAsking(true);
           } else void go(next === SUMMARY);
         }}

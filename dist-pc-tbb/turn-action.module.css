@@ -1,0 +1,83 @@
+/* "Go back here" beside the end of a turn (turn-action.tsx): the answer's own Copy and Quote, and a finger's room on a
+ * phone as an area the box does not take: 44 px reachable, nothing drawn, no line of its own. */
+
+.turn {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+  padding: 0;
+  vertical-align: middle;
+}
+
+/* Roam's own finger rule for the foot's actions (.answerActions > *::after, rows.module.css, coarse pointer) would
+ * also lay its 48 px over this span, and so over the button inside it: this span is the one it must not. */
+.turn.turn::after {
+  content: none;
+}
+
+.button {
+  /* Copy and Quote's own look, from rows.module.css (the transcript's own footer): no box, no fill, the icon at the row's
+   * size and the 60% dim of a live action (Elanor's disabled 40% is not this), full on hover, focus or press. */
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--semantic-dimension-size-icon);
+  block-size: var(--semantic-dimension-size-icon);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  /* Copy and Quote's own colour, read off them in the browser: --semantic-color-text-primary (oklch(97.31% 0 0)); the
+   * foot's text colour inherited here is the dimmer secondary, which made the icon read fainter than its neighbours. */
+  color: var(--semantic-color-text-primary);
+  /* Not dimmed here: beside Copy and Quote the foot's own rule dims the whole span to 60% and lights it to 1 on hover,
+   * focus or press, and a dim of ours on top would leave the icon at 36% (a reader's finding). */
+  opacity: 1;
+}
+
+/* A finger's own box, and only where a finger presses (Roam's own rule for the foot's actions, rows.module.css): an
+ * unseen 44 px around the icon, never a layer over the Copy or Quote beside it. Its own box stays the icon's, so the row
+ * it stands on keeps its line. */
+@media (pointer: coarse) {
+  .button::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-start: 50%;
+    inline-size: 44px;
+    block-size: 44px;
+    transform: translate(-50%, -50%);
+  }
+}
+
+.button:focus-visible {
+  outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--semantic-dimension-radius-small);
+}
+
+.button svg {
+  inline-size: var(--semantic-dimension-size-icon);
+  block-size: var(--semantic-dimension-size-icon);
+}
+
+.note {
+  font: var(--semantic-typography-ui-tertiary);
+  color: var(--semantic-color-text-secondary);
+  white-space: nowrap;
+}
+
+.modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--semantic-dimension-space-gap-small);
+  inline-size: min(92vw, 30rem);
+}
+
+.choices {
+  display: flex;
+  gap: var(--semantic-dimension-space-gap-small);
+  justify-content: flex-end;
+}
