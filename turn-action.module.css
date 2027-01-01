@@ -44,25 +44,23 @@
   opacity: 1;
 }
 
-/* A finger's own box, and only where a finger presses (Roam's own rule for the foot's actions, rows.module.css): an
- * unseen 44 px around the icon, never a layer over the Copy or Quote beside it. Its own box stays the icon's, so the row
- * it stands on keeps its line. */
+/* A finger's own box, and only where a finger presses: the foot's own rule (rows.module.css, "> *::after" under
+ * (pointer: coarse)), in its own tokens -- as tall as x-large and as wide as half the gap to each neighbour, so Copy and
+ * Quote keep their own targets and none is laid over another (a reader's finding: a fixed 44 px then reached 2 px over
+ * Quote's). The span's own reach stays cancelled above: our note's words stand in it, and they are the text's to press. */
 @media (pointer: coarse) {
   .button::after {
     content: "";
     position: absolute;
-    inset-block-start: 50%;
-    inset-inline-start: 50%;
-    inline-size: 44px;
-    block-size: 44px;
-    transform: translate(-50%, -50%);
+    inset-block: calc((var(--semantic-dimension-size-x-large, 3rem) - 100%) / -2);
+    inset-inline: calc(var(--action-gap, 0.5rem) / -2);
   }
 }
 
 .button:focus-visible {
-  outline: var(--semantic-dimension-border-width-focus-ring) solid var(--semantic-color-focus-ring);
+  outline: var(--semantic-dimension-border-width-focus-ring, 2px) solid var(--semantic-color-focus-ring, currentColor);
   outline-offset: 2px;
-  border-radius: var(--semantic-dimension-radius-small);
+  border-radius: var(--semantic-dimension-radius-small, 0.25rem);
 }
 
 .button svg {
