@@ -165,6 +165,7 @@ export function createTree(
         return chatOf(id, cwd).summarizeAndGo(order, hold);
       },
       ended: (id) => app.changed?.(id),
+      log: app.log,
     }),
   };
   const host = createTreeHost(app, () => models, idleWake, moves);

@@ -120,6 +120,7 @@ export function createMoveTask(options: {
   models(models: HookApi["models"]): void;
   /** The move has ended. */
   ended(chat: number): void;
+  log(text: string): void;
 }): MoveTask & AnyTask {
   const { docs } = options;
   /** End the task: in one commit the chat comes free and what waits is sent. */
@@ -136,25 +137,15 @@ export function createMoveTask(options: {
     const end = (send: boolean) =>
       runtime.commit(async (tx) => {
         await letGo(tx, docs, chat, runtime.taskId);
-        if (
-          outcome.status === "completed" &&
-          outcome.result.kind === "failed"
-        ) {
-          // Above the message it sends, as in the CLI.
-          const text = `Summarizing failed: ${outcome.result.error}`;
-          await writerOf(tx).appendEntry(chat as unknown as number, {
-            kind: KINDS.notice,
-            data: { line: { text, level: "error" } },
-          });
-        }
         if (send && handle) await sendWaiting(tx, docs, handle, waiting);
         return { status: "terminal", outcome };
       }, context);
     try {
       await end(true);
-    } catch {
+    } catch (error) {
       runtime.signal.throwIfAborted();
       // The chat must come free whatever keeps the message from going.
+      options.log(`navigate_tree: what waited was not sent: ${String(error)}`);
       await end(false);
     }
     options.ended(chat as unknown as number);
@@ -229,7 +220,25 @@ export function createMoveTask(options: {
         if (stored) return;
         // Stopped, or the app closes: `abort` ends it, or the next start does.
         runtime.signal.throwIfAborted();
-        await runtime.commit(() => release(answer), context);
+        const failed = answer.kind === "failed" ? answer.error : undefined;
+        await runtime.commit(async (tx) => {
+          // Above the message that goes out next, as in the CLI.
+          if (failed !== undefined) {
+            await writerOf(tx).appendEntry(
+              runtime.conversationId as unknown as number,
+              {
+                kind: KINDS.notice,
+                data: {
+                  line: {
+                    text: `Summarizing failed: ${failed}`,
+                    level: "error",
+                  },
+                },
+              },
+            );
+          }
+          return release(answer);
+        }, context);
       },
       release: (task: Running, runtime: Runtime, context: Context) =>
         finish(task, runtime, context),
