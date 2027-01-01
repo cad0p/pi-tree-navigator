@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { STOOD_KIND, standMessages, stoodAtEnd } from "./pi-stood.ts";
+import { neverSent } from "./pi-waiting.ts";
 
 /**
  * A stand-in for pi's screen and session: the queues of the screen, the session
@@ -121,8 +122,34 @@ describe("a message that waited when the run is stopped", () => {
     screen.box = "a draft";
     await screen.restoreQueuedMessagesToEditor({ abort: true });
     await settle();
-    // The stopped run's own answer comes first, then the person's messages.
+    // The stopped run's own answer comes first, then the person's messages,
+    // each after the two markers this file writes.
+    assert.deepEqual(
+      sm
+        .getBranch()
+        .map((entry) =>
+          entry.type === "custom"
+            ? `custom:${entry.customType.replace("navigate-tree-", "")}`
+            : entry.type === "message"
+              ? `message:${entry.message.role}`
+              : entry.type,
+        ),
+      [
+        "message:assistant",
+        "custom:waiting",
+        "custom:waiting",
+        "custom:waiting",
+        "custom:stood",
+        "message:user",
+        "custom:stood",
+        "message:user",
+        "custom:stood",
+        "message:user",
+      ],
+    );
     assert.deepEqual(branchTexts(sm), ["one", "two", "three"]);
+    // Nothing waits for the next start once they stand here.
+    assert.deepEqual(neverSent(sm.getEntries()), []);
     assert.deepEqual(screen.drawn, ["one", "two", "three"]);
     assert.equal(screen.box, "a draft");
     assert.equal(screen.session.startedFrom, undefined);
@@ -154,6 +181,17 @@ describe("a message that waited when the run is stopped", () => {
     assert.deepEqual(screen.drawn, ["one", "two"]);
     assert.equal(screen.box, "");
     assert.equal(stoodAtEnd(sm.getBranch()), 2);
+  });
+
+  it("is not lost when the CLI is closed before the run has ended", async () => {
+    const { screen, sm } = screenOf(["one", "two"]);
+    // The stopped run never writes its last word: the process ends first.
+    screen.session.abort = () => new Promise<void>(() => {});
+    screen.restoreQueuedMessagesToEditor({ abort: true });
+    await settle();
+    assert.deepEqual(branchTexts(sm), []);
+    // The next start finds them and puts them into the box (pi-waiting.ts).
+    assert.deepEqual(neverSent(sm.getEntries()), ["one", "two"]);
   });
 
   it("leaves a run that is not stopped to pi", async () => {

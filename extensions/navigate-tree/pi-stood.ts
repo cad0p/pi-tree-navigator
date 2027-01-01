@@ -1,10 +1,12 @@
 /**
  * A message that waited stands in the chat when the run is stopped.
  *
- * pi's own Stop gathers everything that waited into the message box: Esc, an
- * extension's `ctx.abort()` and `/branch` all end in
+ * pi's own Stop gathers everything that waited into the message box: Esc and
+ * an extension's `ctx.abort()` (a session closing too) all end in
  * `InteractiveMode.restoreQueuedMessagesToEditor({ abort: true })`, which joins
- * every steering and follow-up text into ONE editor text. Here each of them
+ * every steering and follow-up text into ONE editor text. A move in the tree
+ * calls that method WITHOUT the option and keeps pi's behaviour: it is a move,
+ * not a Stop, and nothing of it is a decision of the person's. Here each of them
  * instead becomes the person's own message in the chat, in the order it was
  * written, and the box is left exactly as it was — a draft in it stays a draft.
  * Nothing is sent: the run is stopped and no request goes out.
@@ -40,6 +42,7 @@ import {
   type SessionEntry,
   type SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import { neverSent, WAITING_KIND } from "./pi-waiting.ts";
 
 /** The session entry that marks a message a Stop put into the chat. */
 export const STOOD_KIND = "navigate-tree-stood";
@@ -87,6 +90,11 @@ interface Screen {
     onSubmit?: (text: string) => unknown;
     onEscape?: () => void;
   };
+  readonly editor?: {
+    getText?(): string;
+    getExpandedText?(): string;
+    setText?(text: string): void;
+  };
   getAllQueuedMessages?(): {
     steering: readonly string[];
     followUp: readonly string[];
@@ -117,13 +125,6 @@ const owed = new WeakMap<SessionManager, string[]>();
 const screens = new WeakMap<SessionManager, Screen>();
 /** The context pi gave for a session, for the line above the box. */
 const contexts = new WeakMap<SessionManager, ExtensionContext>();
-/** pi's own restore, for a session that cannot be written. */
-let restoreInPi:
-  | ((
-      this: Screen,
-      options?: { abort?: boolean; currentText?: string },
-    ) => number)
-  | undefined;
 
 /**
  * How many messages a Stop put into the chat still stand, unanswered, at the
@@ -174,16 +175,41 @@ function refresh(sm: SessionManager): void {
   setLine(sm, stands(sm));
 }
 
-/** A session that can't be written keeps pi's way: the message goes into the box. */
+/**
+ * A session that can't be written keeps pi's own last resort: the text goes
+ * into the box, joined as pi joins it, the current draft kept below.
+ */
 function intoBox(screen: Screen, texts: readonly string[]): void {
+  const editor = screen.editor;
+  if (!editor?.setText) return;
+  const current = editor.getExpandedText?.() ?? editor.getText?.() ?? "";
+  editor.setText([...texts, current].filter((one) => one.trim()).join("\n\n"));
+  screen.ui?.requestRender?.();
+}
+
+/**
+ * Write down what a Stop takes out of pi's queues, so a CLI that is closed in
+ * the moment before they reach the chat does not take them with it: the next
+ * start finds them and puts them into the box (pi-waiting.ts's own rule). A
+ * text that already waits there has its entry and gets no second one.
+ */
+function keepIfClosed(sm: SessionManager, texts: readonly string[]): void {
+  const owedAlready = new Map<string, number>();
+  for (const text of neverSent(sm.getEntries())) {
+    owedAlready.set(text, (owedAlready.get(text) ?? 0) + 1);
+  }
   for (const text of texts) {
+    const count = owedAlready.get(text) ?? 0;
+    if (count > 0) {
+      owedAlready.set(text, count - 1);
+      continue;
+    }
     try {
-      screen.session.steer(text);
+      sm.appendCustomEntry(WAITING_KIND, { text });
     } catch {
-      // Nothing else to try: the box is pi's own last resort.
+      // The disk is full: the text still stands once the run has ended.
     }
   }
-  restoreInPi?.call(screen, {});
 }
 
 /** Put the messages that stood into the chat, each as the person's own. */
@@ -257,6 +283,8 @@ async function goOn(screen: Screen): Promise<void> {
   try {
     await started;
   } catch (error) {
+    // No run reached agent_start, so no settled end clears what stands.
+    refresh(screen.sessionManager);
     screen.showError?.(error instanceof Error ? error.message : String(error));
   }
 }
@@ -264,8 +292,15 @@ async function goOn(screen: Screen): Promise<void> {
 /** A Stop keeps what waited in the chat, in the order it was written. */
 function wrapStop(proto: Screen): void {
   const restore = proto.restoreQueuedMessagesToEditor;
-  if (typeof restore !== "function") return;
-  restoreInPi = restore;
+  // Not the shape this file needs: pi's own Stop stays, whole.
+  if (
+    typeof restore !== "function" ||
+    typeof proto.getAllQueuedMessages !== "function" ||
+    typeof proto.clearAllQueues !== "function" ||
+    typeof proto.addMessageToChat !== "function"
+  ) {
+    return;
+  }
   proto.restoreQueuedMessagesToEditor = function (this: Screen, options) {
     // Alt+Up, /fork and everything that is not a Stop: pi's own.
     if (!options?.abort) return restore.call(this, options);
@@ -275,6 +310,8 @@ function wrapStop(proto: Screen): void {
     const sm = this.sessionManager;
     screens.set(sm, this);
     // Nothing goes out and nothing stays queued: the run is stopped first.
+    keepIfClosed(sm, texts);
+    // The wrap above ran only because every one of these is there.
     this.clearAllQueues?.();
     this.updatePendingMessagesDisplay?.();
     owed.set(sm, [...(owed.get(sm) ?? []), ...texts]);
@@ -343,7 +380,13 @@ function wrapSummaryStop(mover: Mover): void {
     const screen = sm ? screens.get(sm) : undefined;
     const queued = screen?.getAllQueuedMessages?.();
     const texts = [...(queued?.steering ?? []), ...(queued?.followUp ?? [])];
-    if (sm && screen && texts.length > 0) {
+    if (
+      sm &&
+      screen &&
+      typeof screen.clearAllQueues === "function" &&
+      texts.length > 0
+    ) {
+      keepIfClosed(sm, texts);
       screen.clearAllQueues?.();
       screen.updatePendingMessagesDisplay?.();
       owed.set(sm, [...(owed.get(sm) ?? []), ...texts]);
