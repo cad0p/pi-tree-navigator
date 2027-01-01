@@ -1399,6 +1399,14 @@ export class Chat {
     });
   }
 
+  /**
+   * The tree's name for an entry: a transcript hands its Durable entry's number (the foot's own control,
+   * cad0p/pc-tenant patch 0251), and every move names entries as pi's text ("d12").
+   */
+  piId(id: string): string {
+    return /^\d+$/.test(id) ? this.#mirror.piIdOf(Number(id)) : id;
+  }
+
   /** The full text of an entry, to copy. */
   textOf(id: string): Promise<string | undefined> {
     return this.#locked(async () => {
