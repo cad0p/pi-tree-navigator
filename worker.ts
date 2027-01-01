@@ -405,7 +405,7 @@ export default defineFacet((host) => {
           if (!(await chat.moving()) && (await chat.working())) {
             await stopConversation(await opened(ctx), conversation, ctx);
           }
-          const answer = await chat.goTo(id, {
+          const answer = await chat.goTo(chat.piId(id), {
             summarize,
             instructions,
             signal: ctx.abortSignal ?? new AbortController().signal,
