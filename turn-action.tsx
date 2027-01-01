@@ -70,7 +70,8 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
       mover.goTo(
         {
           conversation,
-          id: entry,
+          // The transcript hands a durable entry id, a number; the tree's own call names it as text.
+          id: String(entry),
           summarize,
           ...(instructions === undefined ? {} : { instructions }),
         },
