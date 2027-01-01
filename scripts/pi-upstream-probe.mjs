@@ -218,6 +218,53 @@ try {
     )?.length === 2 &&
       typeof codingAgent.AgentSession?.prototype?.abort === "function",
   );
+  // --- 7f. a Stop keeps what waited in the chat (pi-stood.ts) ---
+  // The stop path, the empty-Enter path and the drawing/redrawing this file
+  // leans on. A run with no new message goes through _startRun/_prepareRun;
+  // a summary's Stop is abortBranchSummary, since Esc there calls that.
+  for (const name of [
+    "restoreQueuedMessagesToEditor",
+    "setupEditorSubmitHandler",
+    "getAllQueuedMessages",
+    "clearAllQueues",
+    "addMessageToChat",
+    "renderInitialMessages",
+  ]) {
+    const desc = Object.getOwnPropertyDescriptor(screen, name);
+    check(
+      `InteractiveMode.${name} is a writable prototype method`,
+      typeof desc?.value === "function" && desc.writable === true,
+      typeof desc?.value,
+    );
+  }
+  for (const name of [
+    "_startRun",
+    "_prepareRun",
+    "_refreshFinalizedContext",
+    "abortBranchSummary",
+  ]) {
+    const desc = Object.getOwnPropertyDescriptor(
+      codingAgent.AgentSession?.prototype ?? {},
+      name,
+    );
+    check(
+      `AgentSession.${name} is a writable prototype method`,
+      typeof desc?.value === "function" && desc.writable === true,
+      typeof desc?.value,
+    );
+  }
+  check(
+    "_startRun starts the run and its post-run loop; _prepareRun builds its messages",
+    /async _startRun\(trigger, onStarted\)[\s\S]*?await this\.agent\.prompt\(messages\)[\s\S]*?await this\.agent\.continue\(\)/.test(
+      sessionSrc,
+    ) &&
+      /async _prepareRun\(trigger\)[\s\S]*?return messages;/.test(
+        sessionSrc,
+      ) &&
+      /_refreshFinalizedContext\(\) \{[\s\S]*?this\.agent\.state\.messages = projection\.messages;/.test(
+        sessionSrc,
+      ),
+  );
   check(
     "navigateTree emits session_tree (#79 payload parity)",
     /type:\s*"session_tree"/.test(sessionSrc),

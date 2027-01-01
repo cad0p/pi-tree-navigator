@@ -30,6 +30,11 @@
  * when that summary fails or is cancelled. If pi renames one, the message waits
  * for the next move, as in pi alone.
  *
+ * `restoreQueuedMessagesToEditor({ abort: true })` and `abortBranchSummary` are
+ * wrapped too (pi-stood.ts): a Stop keeps what waited in the chat as the
+ * person's own messages instead of joining them into the box. If a name there
+ * is not the shape it expects, pi's own Stop behaviour stays.
+ *
  * Verified against pi 1.12.0 via `scripts/pi-upstream-probe.mjs`.
  * pi builds every request from the session; request-view.ts edits it in
  * the public `context_with_system` event, with no reflection. The rewind summary is written in-band by the live model
@@ -45,6 +50,7 @@ import {
 } from "./core.ts";
 import "./pi-bind.ts";
 import { rememberRunners } from "./pi-session.ts";
+import { registerStood } from "./pi-stood.ts";
 import { registerWaiting } from "./pi-waiting.ts";
 import { registerRows } from "./rows.ts";
 
@@ -65,6 +71,7 @@ export function createNavigateTreeExtension(
   createNavigateTreeCore(pi, readEnv, deps);
   registerRows(pi);
   registerWaiting(pi);
+  registerStood(pi);
 }
 
 /**

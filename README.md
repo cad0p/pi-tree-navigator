@@ -48,7 +48,7 @@ This repo uses [`cad0p/semver-calver-release`](https://github.com/cad0p/semver-c
   - `@earendil-works/pi-ai >=0.87.0` (`isContextOverflow` / `isRecoverableLength`, the overflow checks rewind-driven compaction shares with pi)
   - `typebox ^1.0.0` (used to declare the tool's parameter schema; bundled with pi but listed explicitly so a standalone install resolves correctly).
 - Runtime dependency: [`@cad0p/pi-background-work`](https://github.com/cad0p/pi-background-work), loaded on first use by the [idle rewind](#idle-rewind) for `maxBackgroundWait`. If it cannot be loaded, the idle rewind stays off; nothing else uses it.
-- After a rewind the extension emits `session_tree` to the other extensions (see [Other extensions hear of a rewind](#other-extensions-hear-of-a-rewind)). pi has no public call for that, so `ExtensionRunner.prototype.createContext` is wrapped to remember which runner made a handler's `ctx`. Edits to the request run through the **public** `context_with_system` event (see “The request is edited, not rebuilt” below). A message written while `/tree` summarizes a branch goes out at once also when that summary fails or is cancelled (pi alone keeps it above the box until the next move or compaction); pi tells nobody that such a summary ended, so `InteractiveMode.prototype.queueCompactionMessage` and `navigateTree` and `abort` of `AgentSession.prototype` are wrapped too (`pi-waiting.ts`). The rewind's same-run continuation relies on pi's `turn_end` boundary contract (handlers awaited before the steering drain, returned entries committed, `continue` honoured; public since 0.87). `scripts/pi-upstream-probe.mjs` checks all of it against a pi version.
+- After a rewind the extension emits `session_tree` to the other extensions (see [Other extensions hear of a rewind](#other-extensions-hear-of-a-rewind)). pi has no public call for that, so `ExtensionRunner.prototype.createContext` is wrapped to remember which runner made a handler's `ctx`. Edits to the request run through the **public** `context_with_system` event (see “The request is edited, not rebuilt” below). A message written while `/tree` summarizes a branch goes out at once also when that summary fails or is cancelled (pi alone keeps it above the box until the next move or compaction); pi tells nobody that such a summary ended, so `InteractiveMode.prototype.queueCompactionMessage` and `navigateTree` and `abort` of `AgentSession.prototype` are wrapped too (`pi-waiting.ts`). A Stop while messages wait keeps each of them in the chat as the person's own message (`pi-stood.ts`, see [A Stop keeps what waited in the chat](#a-stop-keeps-what-waited-in-the-chat)). The rewind's same-run continuation relies on pi's `turn_end` boundary contract (handlers awaited before the steering drain, returned entries committed, `continue` honoured; public since 0.87). `scripts/pi-upstream-probe.mjs` checks all of it against a pi version.
 
 ## What you get
 
@@ -330,6 +330,18 @@ agent: ...continues with the freed context, the next API call is back at ~4%...
 ```
 
 The freed context is available to the **next assistant turn within the same `prompt()` call**, not just on the next user prompt. This is the key feature — autonomous agents don't have to wait for a user round-trip to benefit from a rewind.
+
+## A Stop keeps what waited in the chat
+
+pi alone gives everything that waited back, joined into one text in the message box. Here, pressing Esc (or an extension's Stop) while messages wait leaves each of them in the chat as the person's own message, in the order it was written, unanswered: nothing goes back into the box — a half-written draft in it stays exactly as it is — and no request goes out. pi's stop still happens: the answer that was streaming ends as it would.
+
+Going on reads them all in one request. Either the next message the person writes (they are ordinary messages in the history) or Enter on an empty box, and only while such messages stand, unanswered, at the end of the conversation: one dim line above the box says `Press Enter to go on with them` for exactly that long. There is no Ctrl+Enter — many terminals cannot tell it from Enter — and Enter on an empty box in any other chat does nothing, as in pi alone. Going on is pi's own "carry on with no new text", the call it makes after a provider error (`agent.continue()`), started through `AgentSession._startRun` so the session counts as busy, compacts and emits `before_agent_start` as any run does.
+
+They are real session entries, so a session opened again shows them and the line works there too; a small `navigate-tree-stood` entry in front of each says it stood after a Stop (markers only, never sent to the model). A Stop during a session-tree summary is the same rule: pi's Esc there calls `abortBranchSummary`, so that is wrapped as well — the message stands and nothing is sent. A summary that *fails* still sends what waited at once, as before.
+
+Alt+Up (`dequeue`) does not come through the stop path and keeps pi's behaviour: the queued messages go back into the box to be edited. Not covered, with an issue of its own: messages that wait when the CLI is closed or crashes are still lost.
+
+Every method and field this uses is checked, and one that is not the expected shape makes `pi-stood.ts` step aside quietly: pi's own behaviour (into the box) then stays. `scripts/pi-upstream-probe.mjs` checks the names against a pi version.
 
 ## Pi Roam
 
