@@ -287,7 +287,10 @@ export function createTreeHost(
         },
         async sendWaiting() {
           if (!moves) return;
-          await chat.commit((tx) => sendWaiting(tx, moves.docs, chat), context);
+          await chat.commit(
+            (tx) => sendWaiting(tx, moves.docs, chat, { moved: true }),
+            context,
+          );
         },
         async wakeAt(due) {
           const { tasks } = await harness.inspect(context);

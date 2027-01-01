@@ -6,9 +6,12 @@
  * dependencies) still exists with the required shape in the installed
  * @earendil-works/pi-coding-agent / @earendil-works/pi-agent-core.
  *
- * The one private spot (#79, #99, #124): `ExtensionRunner.prototype`'s
+ * The first private spot (#79, #99, #124): `ExtensionRunner.prototype`'s
  * `createContext` is wrapped to remember which runner made a handler's
  * `ctx`, and that runner's `emit` sends `session_tree` after a rewind.
+ *
+ * The second: `InteractiveMode.prototype`'s `queueCompactionMessage` is
+ * wrapped, so that what waits for a `/tree` summary goes out when that fails.
  *
  * Load-bearing host ordering (#80): the in-band rewind completes in a
  * `turn_end` handler and returns its continuation as a boundary entry with
@@ -185,6 +188,22 @@ try {
       typeof desc?.value,
     );
   }
+  // --- 7e. what waits for a /tree summary goes out when it fails ---
+  const screen = codingAgent.InteractiveMode?.prototype ?? {};
+  for (const name of ["queueCompactionMessage", "flushCompactionQueue"]) {
+    const desc = Object.getOwnPropertyDescriptor(screen, name);
+    check(
+      `InteractiveMode.${name} is a writable prototype method`,
+      typeof desc?.value === "function" && desc.writable === true,
+      typeof desc?.value,
+    );
+  }
+  check(
+    "a /tree summary holds _branchSummaryAbortController, and its end resolves waitForIdle",
+    /finally\s*\{[^}]*?_branchSummaryAbortController === abortController[\s\S]{0,160}?_resolveIdleWaitIfIdle\(\)/.test(
+      sessionSrc,
+    ) && typeof codingAgent.AgentSession?.prototype?.waitForIdle === "function",
+  );
   check(
     "navigateTree emits session_tree (#79 payload parity)",
     /type:\s*"session_tree"/.test(sessionSrc),

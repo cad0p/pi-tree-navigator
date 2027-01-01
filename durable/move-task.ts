@@ -1,12 +1,13 @@
 /**
  * A move with a summary, as a stored task of its chat.
  *
- * In pi's CLI a message sent while the summary is written waits, and is sent
- * from the new place. pi-durable keeps messages in a chat's inbox, but only
- * while the chat has a run (`pi.live.run`); Pi Roam draws that inbox with Edit
- * and Cancel. So the task holds the run for as long as it lives, as the tasks
- * after an answer do, and lets it go at its end. pi-durable lets go of the runs
- * of its own tasks only: every end of this one goes through `letGo`.
+ * As in the CLI, a message sent while the summary is written waits, and is sent
+ * when that ends: from the new place, or from where the chat still is when the
+ * summary failed or was cancelled. pi-durable keeps messages in a chat's inbox,
+ * but only while the chat has a run (`pi.live.run`); Pi Roam draws that inbox
+ * with Edit and Cancel. So the task holds the run for as long as it lives, as
+ * the tasks after an answer do, and lets it go at its end. pi-durable lets go of
+ * the runs of its own tasks only: every end of this one goes through `letGo`.
  */
 import type { Context } from "@earendil-works/chord/context";
 import type {
@@ -78,21 +79,19 @@ async function letGo(
 }
 
 /**
- * Send what waits in the inbox of a chat that has just moved. What an agent
- * sent before the move (`queued`; without it, all of it) starts no run of its
- * own: the person may be writing at the new place. It goes with the next input.
+ * Send what waits in the inbox of a chat whose move has just ended. What an
+ * agent sent before the move (`queued`; without it, all of it) starts no run of
+ * its own: the person may be writing meanwhile. It goes with the next input.
  */
 export async function sendWaiting(
   tx: Tx,
   docs: RunDocs,
   chat: Pick<Conversation, "id" | "admit">,
-  queued?: readonly number[],
+  { moved, queued }: { moved: boolean; queued?: readonly number[] },
 ): Promise<void> {
   const live = await tx.doc(docs.live, chat.id);
   // A run takes it along.
   if (live.run) return;
-  // The next run would begin where the failed one did, on the branch left.
-  delete live.runFailure;
   const { items } = await tx.doc(docs.inbox, chat.id);
   const send = items.some(
     (item) =>
@@ -101,6 +100,9 @@ export async function sendWaiting(
       (item.onAbort !== "keep" ||
         (queued && !queued.includes(item.id as unknown as number))),
   );
+  // The next run would begin where the failed one did: on the branch left, or
+  // before a message that is a new question.
+  if (moved || send) delete live.runFailure;
   if (send) await chat.admit(tx, { type: "continue" });
 }
 
@@ -119,36 +121,50 @@ export function createMoveTask(options: {
   ended(chat: number, answer: MoveAnswer): void;
 }): MoveTask & AnyTask {
   const { docs } = options;
-  const finish = async (
+  /** End the task: in one commit the chat comes free and what waits is sent. */
+  const endWith = async (
+    outcome:
+      | { status: "completed"; result: MoveAnswer }
+      | { status: "aborted" },
+    waiting: { moved: boolean; queued?: readonly number[] },
+    runtime: Runtime,
+    context: Context,
+  ) => {
+    const chat = runtime.conversationId;
+    const handle = await runtime.conversation(chat, context);
+    const end = (send: boolean) =>
+      runtime.commit(async (tx) => {
+        await letGo(tx, docs, chat, runtime.taskId);
+        if (send && handle) await sendWaiting(tx, docs, handle, waiting);
+        return { status: "terminal", outcome };
+      }, context);
+    try {
+      await end(true);
+    } catch {
+      runtime.signal.throwIfAborted();
+      // The chat must come free whatever keeps the message from going.
+      await end(false);
+    }
+    options.ended(
+      chat as unknown as number,
+      outcome.status === "completed" ? outcome.result : { kind: "cancelled" },
+    );
+  };
+  const finish = (
     { input, state }: Running,
     runtime: Runtime,
     context: Context,
   ) => {
     const { answer } = state.checkpoint as State & { phase: "release" };
-    const chat = runtime.conversationId;
-    const moved = answer.kind === "moved" || answer.kind === "already";
-    const handle = await runtime.conversation(chat, context);
-    const end = (send: boolean) =>
-      runtime.commit(async (tx) => {
-        await letGo(tx, docs, chat, runtime.taskId);
-        // As in pi's CLI, what waits is sent only when the chat has moved.
-        // Otherwise it stays in the inbox: the next move sends it, or the
-        // next input takes it along.
-        if (send && handle) await sendWaiting(tx, docs, handle, input.queued);
-        return {
-          status: "terminal",
-          outcome: { status: "completed", result: answer },
-        };
-      }, context);
-    try {
-      await end(moved);
-    } catch (error) {
-      runtime.signal.throwIfAborted();
-      if (!moved) throw error;
-      // The chat must come free whatever keeps the message from going.
-      await end(false);
-    }
-    options.ended(chat as unknown as number, answer);
+    return endWith(
+      { status: "completed", result: answer },
+      {
+        moved: answer.kind === "moved" || answer.kind === "already",
+        queued: input.queued,
+      },
+      runtime,
+      context,
+    );
   };
   const definition = {
     name: MOVE_KIND,
@@ -211,13 +227,8 @@ export function createMoveTask(options: {
       if (task.state.checkpoint.phase === "release") {
         return finish(task, runtime, context);
       }
-      await runtime.commit(async (tx) => {
-        await letGo(tx, docs, runtime.conversationId, runtime.taskId);
-        return { status: "terminal", outcome: { status: "aborted" } };
-      }, context);
-      options.ended(runtime.conversationId as unknown as number, {
-        kind: "cancelled",
-      });
+      // Cancel sends the person's messages; Stop has taken them back already.
+      return endWith({ status: "aborted" }, { moved: false }, runtime, context);
     },
   };
   return { definition } as unknown as MoveTask & AnyTask;
@@ -246,7 +257,7 @@ export async function startMove(
 
 /**
  * Free a chat whose move pi-durable itself has ended (a fault, a definition
- * that was away), which leaves the run held for ever.
+ * that was away), which leaves the run held for ever, and send what waits.
  */
 export async function freeChat(
   harness: Harness,
@@ -258,5 +269,11 @@ export async function freeChat(
   if (held === undefined) return;
   const task = await harness.commit((tx) => tx.task(held), context);
   if (task?.kind !== MOVE_KIND || task.state.status !== "terminal") return;
-  await harness.commit((tx) => letGo(tx, docs, chat, held), context);
+  const handle = await harness.conversation(chat, context);
+  await harness.commit(async (tx) => {
+    const live = await tx.doc(docs.live, chat);
+    if (live.run?.taskId !== held) return;
+    await letGo(tx, docs, chat, held);
+    if (handle) await sendWaiting(tx, docs, handle, { moved: false });
+  }, context);
 }

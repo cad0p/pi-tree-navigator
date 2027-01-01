@@ -24,6 +24,11 @@
  * `session_tree` after a rewind. If pi renames it, a rewind still works, the
  * person gets one notice and `historyRewriteNotified` is false.
  *
+ * `InteractiveMode.prototype.queueCompactionMessage` is wrapped the same way
+ * (pi-waiting.ts): a message written while `/tree` summarizes goes out also
+ * when that summary fails or is cancelled. If pi renames it, the message waits
+ * for the next move, as in pi alone.
+ *
  * Verified against pi 1.12.0 via `scripts/pi-upstream-probe.mjs`.
  * pi builds every request from the session; request-view.ts edits it in
  * the public `context_with_system` event, with no reflection. The rewind summary is written in-band by the live model
@@ -39,6 +44,7 @@ import {
 } from "./core.ts";
 import "./pi-bind.ts";
 import { rememberRunners } from "./pi-session.ts";
+import { registerWaiting } from "./pi-waiting.ts";
 import { registerRows } from "./rows.ts";
 
 export * from "./core.ts";
@@ -57,6 +63,7 @@ export function createNavigateTreeExtension(
   rememberRunners();
   createNavigateTreeCore(pi, readEnv, deps);
   registerRows(pi);
+  registerWaiting(pi);
 }
 
 /**
