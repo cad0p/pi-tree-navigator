@@ -154,13 +154,15 @@ export function createMoveTask(options: {
     { input, state }: Running,
     runtime: Runtime,
     context: Context,
+    stopped = false,
   ) => {
     const { answer } = state.checkpoint as State & { phase: "release" };
     return endWith(
       { status: "completed", result: answer },
       {
         moved: answer.kind === "moved" || answer.kind === "already",
-        queued: input.queued,
+        // After a Stop an agent's report starts nothing.
+        ...(stopped ? {} : { queued: input.queued }),
       },
       runtime,
       context,
@@ -220,12 +222,13 @@ export function createMoveTask(options: {
         runtime.signal.throwIfAborted();
         await runtime.commit(() => release(answer), context);
       },
-      release: finish,
+      release: (task: Running, runtime: Runtime, context: Context) =>
+        finish(task, runtime, context),
     },
     async abort(task: Running, runtime: Runtime, context: Context) {
       // Too late: the move is written.
       if (task.state.checkpoint.phase === "release") {
-        return finish(task, runtime, context);
+        return finish(task, runtime, context, true);
       }
       // Cancel sends the person's messages; Stop has taken them back already.
       return endWith({ status: "aborted" }, { moved: false }, runtime, context);
