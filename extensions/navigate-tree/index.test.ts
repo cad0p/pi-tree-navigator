@@ -12910,18 +12910,33 @@ describe("idle rewind (#153)", () => {
     });
 
     it("reads prices from the current model (model switch)", async () => {
-      const h = idleHarness();
-      // A model ~80x cheaper than Opus at this 200k context: the same
-      // rewind no longer pays (it would from ~478k).
-      if (h.ctx.model) {
-        h.ctx.model.cost = {
+      // A gateway that bills a cache read like a miss: at this 200k context
+      // the rewind's own two reads of the prompt cost what the miss it spares
+      // would, so it never pays. What moves the firing point is a ratio of the
+      // model's prices, not their level (#253).
+      const dear = idleHarness();
+      if (dear.ctx.model) {
+        dear.ctx.model.cost = {
+          input: 0.05,
+          output: 0.2,
+          cacheRead: 0.05,
+          cacheWrite: 0.05,
+        };
+      }
+      assert.equal(await fires(dear), 0);
+      // The same 200k context on a model ~80x below Opus with ordinary
+      // ratios does pay: as the fixed $0.01 it was skipped here, which is
+      // what #253 is about.
+      const cheap = idleHarness();
+      if (cheap.ctx.model) {
+        cheap.ctx.model.cost = {
           input: 0.05,
           output: 0.2,
           cacheRead: 0.005,
           cacheWrite: 0.05,
         };
       }
-      assert.equal(await fires(h), 0);
+      assert.equal(await fires(cheap), 1);
     });
 
     it("fires on a cheap model the $0.05 floor skipped (#171)", async () => {

@@ -35,11 +35,13 @@ export const PI_IDLE_WARMING_MINUTES = 30;
 export const IDLE_REWIND_CONFIRM_DELAY_MS = 1_000;
 
 /**
- * The note prints a cost only from this many dollars up. A floor below what
- * a fired rewind can produce, by construction: the gate's $0.01 over the
- * 0.65 return probability means `missAvoided` is at least $0.0154, and the
- * note prints two decimals, so the smallest figure it can show is (~$0.02).
- * Belt and braces rather than a reachable branch (#171).
+ * The note prints a cost only from this many dollars up, and names no sum
+ * below it (#253). The branch is live: a model cheap enough carries a floor
+ * of a fraction of a cent ({@link IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS_TOKENS}
+ * at its own price), so a fired rewind on it can spare less than half a cent,
+ * and two decimals would print `(~$0.00)` — "no dollar sum" reads truer than
+ * "$0.00" does. Until #253 the floor was dead code: an absolute $0.01 over
+ * the 0.65 return probability meant `missAvoided` was at least $0.0154.
  */
 export const IDLE_REWIND_MIN_NOTE_COST = 0.005;
 
@@ -194,16 +196,25 @@ export function isIdleCacheWarm(
 export const IDLE_REWIND_RETURN_PROBABILITY = 0.65;
 
 /**
- * The idle rewind fires only when it is expected to save at least this many
- * dollars. pi's `CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS` is $0.05; this floor
- * is a fifth of it (#171), because the gate is absolute dollars against a
- * per-token price: at $0.05 a model priced 15-20× below Opus needed a 300k
- * prompt to fire (Opus 5.5: 43k), so the feature never ran there. $0.01
- * fires on that cheap model's ordinary contexts (80k at $0.3/M input; the
- * expected saving at 100k is 3.1× the rewind's own cost) and still skips a
- * model ~80× below Opus at a 200k context (it would fire from ~478k).
+ * The idle rewind fires only when the rewind is expected to save at least
+ * the price of this many tokens at the session model's own cache-write price
+ * (`input` when the model has none) (#253).
+ *
+ * It is a number of tokens and not a sum of money because a dollar floor is
+ * absolute against a per-token price, so it quietly selects a price tier: the
+ * fixed $0.01 this floor was (#171) asked a $0.3/M model for a 79k prompt
+ * where Opus 5.5 fired at 29k, and mistral-5-flash for 146k (5k kept, both).
+ * Priced in tokens the floor travels with the model, and only the ratios
+ * between its prices still move the firing point — never how expensive the
+ * model is: a model that costs twice what Opus does fires at exactly the same
+ * prompt, and this floor is $0.06 on a $30/M model and $0.0002 on a $0.1/M
+ * one (the same decision, at a different size).
+ *
+ * 2,000 tokens at Opus 5.5's $5/M cache write is exactly $0.01, so Opus fires
+ * where it fired before; the same 2,000 tokens at the other prices put the
+ * rest of the fleet at about the same chat length (README has the table).
  */
-export const IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS = 0.01;
+export const IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS_TOKENS = 2_000;
 
 /** The summary's share of the context after the rewind (~4,000 chars). */
 export const IDLE_REWIND_SUMMARY_TOKENS = 1_200;
@@ -247,6 +258,12 @@ export interface IdleRewindEconomics {
   missAvoided: number;
   /** The idle turn, the summary turn and the turn after the rewind. */
   rewindCost: number;
+  /**
+   * What the rewind must save to fire: the price of
+   * {@link IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS_TOKENS} at this model's own
+   * cache-write price (#253).
+   */
+  minimumExpectedSavings: number;
   returnProbability: number;
   expectedSavings: number;
   economicsAvailable: boolean;
@@ -255,9 +272,10 @@ export interface IdleRewindEconomics {
 
 /**
  * Whether the idle rewind pays for itself (#157), with pi's cache-warming
- * model: `returnProbability × missAvoided − rewindCost ≥`
- * {@link IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS} (pi's floor is $0.05, ours
- * $0.01 since #171).
+ * model: `returnProbability × missAvoided − rewindCost ≥` the price of
+ * {@link IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS_TOKENS} at the model's own
+ * cache-write price (#253) — a positive expected saving, whatever the model
+ * costs. pi's own cache-warming floor stays a flat $0.05.
  *
  * - The user's return after the cache expired writes the whole prompt
  *   (`cacheWrite`, or `input` when the model has no cache-write price):
@@ -287,6 +305,9 @@ export function evaluateIdleRewind(
     hasCacheWritePrice ? { cacheWrite: tokens } : { input: tokens };
   const missFull = price(write(p));
   const missAvoided = Math.max(0, missFull - price(write(after)));
+  const minimumExpectedSavings = price(
+    write(IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS_TOKENS),
+  );
   // A cold idle turn writes the prompt the expired entry held; the summary
   // turn, one turn later, reads that entry back.
   const idleTurn = warmAtFire ? { cacheRead: p } : write(p);
@@ -311,11 +332,10 @@ export function evaluateIdleRewind(
     afterTokens: after,
     missAvoided,
     rewindCost,
+    minimumExpectedSavings,
     returnProbability: IDLE_REWIND_RETURN_PROBABILITY,
     expectedSavings,
     economicsAvailable,
-    fire:
-      economicsAvailable &&
-      expectedSavings >= IDLE_REWIND_MINIMUM_EXPECTED_SAVINGS,
+    fire: economicsAvailable && expectedSavings >= minimumExpectedSavings,
   };
 }
