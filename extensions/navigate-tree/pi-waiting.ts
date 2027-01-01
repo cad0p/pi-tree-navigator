@@ -25,6 +25,14 @@ export const WAITING_KIND = "navigate-tree-waiting";
 
 // On the prototype and once per process, as in pi-session.ts.
 const WRAPPED_KEY = Symbol.for("pi-tree-navigator.queue-wrapped.v1");
+const CLOSING_KEY = Symbol.for("pi-tree-navigator.closing-sessions.v1");
+
+/** Sessions that pi closes: that cancels their summary too, and sends nothing. */
+function closing(): WeakSet<object> {
+  const shared = globalThis as { [CLOSING_KEY]?: WeakSet<object> };
+  shared[CLOSING_KEY] ??= new WeakSet();
+  return shared[CLOSING_KEY];
+}
 
 /** What is used of pi's screen; private there. scripts/pi-upstream-probe.mjs checks the names. */
 interface Screen {
@@ -48,8 +56,10 @@ async function sendAfterSummary(screen: Screen): Promise<void> {
   while (session.isCompacting) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  // Another session is open: pi has dropped the list.
-  if (screen.session !== session) return;
+  // pi quits or opens another session; the text comes back with this one.
+  if (screen.session !== session || closing().has(session.sessionManager)) {
+    return;
+  }
   await screen.flushCompactionQueue({ willRetry: false });
 }
 
@@ -104,7 +114,11 @@ export function neverSent(entries: readonly SessionEntry[]): string[] {
 /** Put what was never sent back into the box of a session opened again. */
 export function registerWaiting(pi: ExtensionAPI): void {
   sendWaitingMessages();
+  pi.on("session_shutdown", (_event, ctx) => {
+    closing().add(ctx.sessionManager);
+  });
   pi.on("session_start", ({ reason }, ctx) => {
+    closing().delete(ctx.sessionManager);
     if (!ctx.hasUI || (reason !== "startup" && reason !== "resume")) return;
     const lost = neverSent(ctx.sessionManager.getEntries());
     if (lost.length === 0) return;
