@@ -189,7 +189,7 @@ function intoBox(screen: Screen, texts: readonly string[]): void {
 /** Put the messages that stood into the chat, each as the person's own. */
 function stand(screen: Screen, texts: readonly string[]): void {
   const sm = screen.sessionManager;
-  let written = 0;
+  const kept: string[] = [];
   for (const text of texts) {
     const message: UserMessage = {
       role: "user",
@@ -200,14 +200,19 @@ function stand(screen: Screen, texts: readonly string[]): void {
       sm.appendCustomEntry(STOOD_KIND, { text });
       sm.appendMessage(message);
     } catch {
-      intoBox(screen, [text]);
+      kept.push(text);
       continue;
     }
-    written++;
-    // pi's own drawing of a user message, above its own spacer.
-    screen.addMessageToChat?.(message);
+    try {
+      // pi's own drawing of a user message, above its own spacer.
+      screen.addMessageToChat?.(message);
+    } catch {
+      // The session has it, which is what the next turn reads.
+    }
   }
-  if (written > 0) {
+  // Whatever the session would not take goes back to the box, in one piece.
+  if (kept.length > 0) intoBox(screen, kept);
+  if (kept.length < texts.length) {
     // The session is the truth; the agent's own list must have them too, or
     // the next request would be built without them.
     screen.session._refreshFinalizedContext?.();
