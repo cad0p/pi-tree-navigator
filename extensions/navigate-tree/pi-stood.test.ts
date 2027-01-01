@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { STOOD_KIND, standMessages, stoodAtEnd } from "./pi-stood.ts";
-import { neverSent } from "./pi-waiting.ts";
+import { neverSent, WAITING_KIND } from "./pi-waiting.ts";
 
 /**
  * A stand-in for pi's screen and session: the queues of the screen, the session
@@ -160,13 +160,21 @@ describe("a message that waited when the run is stopped", () => {
       followUp: [],
     });
     assert.equal(stoodAtEnd(sm.getBranch()), 3);
-    // One marker in front of each message, and nothing else.
+    // Each text was written down as it left pi's queue, and each message has
+    // its stood marker. Nothing else was written.
     assert.deepEqual(
       sm
         .getBranch()
         .filter((entry) => entry.type === "custom")
         .map((entry) => entry.customType),
-      [STOOD_KIND, STOOD_KIND, STOOD_KIND],
+      [
+        WAITING_KIND,
+        WAITING_KIND,
+        WAITING_KIND,
+        STOOD_KIND,
+        STOOD_KIND,
+        STOOD_KIND,
+      ],
     );
   });
 
