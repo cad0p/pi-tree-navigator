@@ -22,8 +22,15 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: var(--semantic-dimension-size-icon);
-  block-size: var(--semantic-dimension-size-icon);
+  /* Copy and Quote's own box, in their own tokens: rows.module.css gives every action of the foot the small size
+   * (".answerActions > *", min-inline-size/min-block-size) and the glyph inside it the icon size ("... svg"). Our own
+   * span already takes the foot's small box as a child of .answerActions; the button inside it was left at the icon's
+   * size, so its 24 px of room was the only thing to press and its glyph a third smaller than Copy's. The fallbacks are
+   * those two tokens' own values, for a page where a plugin's stylesheet does not see them. */
+  inline-size: var(--semantic-dimension-size-small, 1.5rem);
+  block-size: var(--semantic-dimension-size-small, 1.5rem);
+  min-inline-size: var(--semantic-dimension-size-small, 1.5rem);
+  min-block-size: var(--semantic-dimension-size-small, 1.5rem);
   margin: 0;
   padding: 0;
   border: 0;
@@ -59,8 +66,9 @@
 }
 
 .button svg {
-  inline-size: var(--semantic-dimension-size-icon);
-  block-size: var(--semantic-dimension-size-icon);
+  /* The glyph is Copy's own size, from the same token rows.module.css gives its svg, and the same fallback. */
+  inline-size: var(--semantic-dimension-size-icon, 1.25rem);
+  block-size: var(--semantic-dimension-size-icon, 1.25rem);
 }
 
 .note {
