@@ -278,7 +278,7 @@ describe("idle-rewind expected savings (#157)", () => {
     assert.equal(e.fire, true);
     // The whole point: pi's $0.05 floor did not fire here.
     assert.ok(e.expectedSavings < 0.05);
-    // The 4,000-token floor is not a dollar floor: at 20k this loses money.
+    // The floor is not a dollar amount at 20k either way: this loses money.
     const small = evaluateIdleRewind(20_000, 14_000, cheap, false);
     assert.equal(small.fire, false);
     assert.ok(small.expectedSavings < 0);
