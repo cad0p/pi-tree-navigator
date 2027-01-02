@@ -14,7 +14,12 @@
  */
 import type { SessionId } from "@earendil-works/pi-roam/v1";
 import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
 
 /**
  * What the feet know about the place: `pending` until the first read answers,
@@ -283,8 +288,10 @@ export function useStanding(
     };
   }, [store, read, changes]);
   // The newest foot is the only one that can stand at the place, so this foot is one of the two the
-  // store must count before it can answer anything.
-  useEffect(() => {
+  // store must count before it can answer anything. A LAYOUT effect, not an effect: the first render
+  // of the last foot does not know yet that it is the last one, and the browser must not paint that
+  // frame — a button that appears and goes again on the last message is the fault this file exists for.
+  useLayoutEffect(() => {
     enter(store, entry);
     return () => {
       leave(store, entry);
