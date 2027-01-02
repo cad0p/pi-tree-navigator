@@ -257,7 +257,10 @@ async function open({
         readEnv: () => undefined,
         ...(account === undefined
           ? {}
-          : { accountOf: (id: string) => (id === PROVIDER ? account : undefined) }),
+          : {
+              accountOf: (id: string) =>
+                id === PROVIDER ? account : undefined,
+            }),
         notify: (_id, text) => notices.push(text),
         log: (text) => logs.push(text),
         ...(startedAt === undefined ? {} : { processStartedAt: startedAt }),
