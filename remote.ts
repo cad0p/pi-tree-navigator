@@ -58,6 +58,15 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
       }),
       unknown(),
     ),
+    /**
+     * Where the chat stands (`{here}`): the tree's own `here`, as the
+     * transcript names entries (a Durable entry id), or null while the tree
+     * shows no place.
+     */
+    place: method(
+      obj({ conversation: ConversationKey }),
+      obj({ here: union([str({ max: 100 }), nul()]) }),
+    ),
     /** The full text of an entry; null when it has none. */
     text: method(obj(At), unknown()),
     /** pi's export page (`PageAnswer`). */
@@ -103,6 +112,7 @@ export const TreeRemote = navigateTreePlugin.remote("tree", {
         "changes",
         "doubleEscape",
         "tree",
+        "place",
         "text",
         "exportPage",
         "exported",

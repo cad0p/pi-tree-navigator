@@ -214,12 +214,12 @@ function searchText(node: SessionTreeNode, said: Said): string {
   return parts.join(" ").toLowerCase();
 }
 
-function passes(
-  node: SessionTreeNode,
+function shown(
+  entry: SessionEntry,
   filter: TreeFilter,
   leaf: string | null,
+  label?: string,
 ): boolean {
-  const { entry } = node;
   if (entry.type === "message" && entry.message.role === "assistant") {
     const { content, stopReason } = entry.message;
     const ended =
@@ -236,7 +236,7 @@ function passes(
     case "no-tools":
       return !isBookkeeping(entry) && role !== "toolResult";
     case "labeled-only":
-      return node.label !== undefined;
+      return label !== undefined;
     case "all":
       return entry.type !== "usage";
     default:
@@ -287,7 +287,7 @@ export function treeView(
       }
     }
     if (
-      passes(node, filter, leaf) &&
+      shown(entry, filter, leaf, node.label) &&
       (words.length === 0 ||
         words.every((word) => searchText(node, said).includes(word)))
     ) {
@@ -363,6 +363,26 @@ export function treeView(
     }
   }
   return { rows, here };
+}
+
+/**
+ * The row the chat shows at the tip of its active branch, without the rows:
+ * treeView's `here` is the last shown entry on the branch from the root to the
+ * leaf, and with the chat's own filter (`default`) walking that branch
+ * backwards finds it. A search and the pane's `treeFilterMode` are not taken:
+ * this is where the chat stands, not where the pane's filter put it.
+ */
+export function hereOf(
+  sm: Pick<SessionManager, "getLeafId" | "getBranch">,
+): string | null {
+  const leaf = sm.getLeafId();
+  if (leaf === null) return null;
+  const branch = sm.getBranch(leaf);
+  for (let i = branch.length - 1; i >= 0; i -= 1) {
+    const entry = branch[i] as SessionEntry;
+    if (shown(entry, "default", leaf)) return entry.id;
+  }
+  return null;
 }
 
 /**

@@ -78,6 +78,7 @@ import {
 } from "./prompt-front.ts";
 import {
   copyText,
+  hereOf,
   moveLine,
   pick,
   type Said,
@@ -1396,6 +1397,24 @@ export class Chat {
         return drawn ? { ...row, drawn } : row;
       });
       return { ...view, rows, stay, exact };
+    });
+  }
+
+  /**
+   * Where the chat stands, in the transcript's own entry ids: the tree's own
+   * `here` (the entry treeView shows at the tip of the active branch), moved to
+   * the Durable entry the chat draws it on. Only that entry is looked for: the
+   * row list `tree` builds would answer the same id and nothing else. The
+   * default filter is the chat's own (what Pi Roam draws); pi's treeFilterMode
+   * narrows only the pane's rows, so it must not move the place a foot is
+   * judged by.
+   */
+  place(): Promise<string | null> {
+    return this.#locked(async () => {
+      await this.#refresh();
+      const here = hereOf(this.#mirror.sm);
+      const native = here === null ? undefined : this.#mirror.nativeOf(here);
+      return native === undefined ? null : String(native);
     });
   }
 
