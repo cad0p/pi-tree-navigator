@@ -23,19 +23,22 @@ import {
   useMessages,
   usePopup,
 } from "@earendil-works/pi-roam/v1/web";
+import { useSessionSide } from "@earendil-works/pi-roam/v1/web/transcript";
 import { useMemo, useState } from "react";
 import { giveBack } from "./composer.ts";
+import { TreePaneToken } from "./contract.web.ts";
 import type { MoveAnswer } from "./durable/chat.ts";
+import { type FootChoice, footMenu } from "./foot.ts";
 import { messages } from "./messages.ts";
 import { useStanding } from "./place.ts";
 import { TreeRemote } from "./remote.ts";
 import styles from "./turn-action.module.css";
 
-/** The three choices, in the order pier named them. */
-const HERE = "here";
+/** The choices the button presses on, by the names `foot.ts` gives them (the order is its own). */
 const SUMMARY = "summary";
 const MINE = "mine";
-type Choice = typeof HERE | typeof SUMMARY | typeof MINE;
+const TREE = "tree";
+type Choice = FootChoice;
 
 /** What a turn's end needs to offer the move back to it (the transcript's own `TurnActionPlace`). */
 export interface TurnEndPlace {
@@ -46,9 +49,16 @@ export interface TurnEndPlace {
 }
 
 /**
- * The branch button and its choices: no summary, a summary, or a summary with
- * the person's own instructions. Drawn only for someone the tree lets move the
- * chat (`can.stop`), so a viewer of a shared chat sees the turn as before.
+ * The branch button and its choices: no summary, a summary, a summary with the
+ * person's own instructions, and the tree's own view. Drawn only for someone
+ * the tree lets move the chat (`can.stop`), so a viewer of a shared chat sees
+ * the turn as before.
+ *
+ * On the foot the chat stands at there is nothing below to go back from, and
+ * that foot keeps the button all the same, offering the one press that still
+ * means something there: the tree's own view, the tab the session area's "+"
+ * menu opens (Pier, 2027-01-02 05:14Z). Which foot that is, and what it
+ * offers, is the rule in `foot.ts`.
  */
 export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
   const { t } = useMessages(messages);
@@ -58,6 +68,9 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
   // reader's finding: the button must be drawn as before, never missing).
   const hold = useHeld(TreeRemote, { session }, []);
   const ticks = useHeld(TreeRemote, { session }, ["changes"]);
+  // The session area around the chat, which opens a view in it: none where a chat shows without one (a hosted view, a
+  // chat on its own), where the tree has no tab to open and the foot the chat stands at draws no button.
+  const side = useSessionSide();
   const popup = usePopup();
   const [asking, setAsking] = useState(false);
   const [words, setWords] = useState("");
@@ -142,17 +155,26 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
   };
 
   if (mover === undefined) return null;
-  // No button on the foot the chat already stands at (the tree's own `here`): there is nothing newer
-  // below it to go back from (Pier, 2027-01-02 03:35Z). Only the newest foot can be that one, so the
-  // older feet are drawn at once and the newest is hidden until the shared read has judged it
-  // (place.ts); a read that keeps failing draws every button as before, because a missing control is
-  // the worse fault, and so does someone who may move the chat but not read it.
-  if (standing.hidden) return null;
-  const items: { value: Choice; label: string }[] = [
-    { value: HERE, label: t("goBackHere") },
-    { value: SUMMARY, label: t("goBackSummary") },
-    { value: MINE, label: t("goBackMine") },
-  ];
+  // Every foot that has history below it keeps the three moves back and gains the tree's own view after them; nothing
+  // newer stands below this foot (the tree's own `here`), so it offers that one alone. A foot with no area to open the
+  // tree in offers no tree, and the last one then draws no button at all, as before this rule (place.ts says which foot
+  // that is; a read that keeps failing draws every button as before, because a missing control is the worse fault, and
+  // so does someone who may move the chat but not read it).
+  const choices = footMenu({
+    last: standing.hidden,
+    mayOpenTree: side !== undefined,
+  });
+  if (choices.length === 0) return null;
+  const labels: Record<FootChoice, string> = {
+    here: t("goBackHere"),
+    summary: t("goBackSummary"),
+    mine: t("goBackMine"),
+    tree: t("openTree"),
+  };
+  const items: { value: Choice; label: string }[] = choices.map((value) => ({
+    value,
+    label: labels[value],
+  }));
   return (
     <span className={styles.turn}>
       <Dropdown.Root<Choice>
@@ -160,6 +182,11 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
         onOpenChange={popup.onOpenChange}
         onValueChange={(next) => {
           if (next === null) return;
+          if (next === TREE) {
+            // The tree's own view, in the area around the chat: the tab, and the pane's words, that its "+" menu opens.
+            side?.open(TreePaneToken);
+            return;
+          }
           if (next === MINE) {
             // What was typed before is still there: a refused move must not cost the person their words.
             setAsking(true);
@@ -168,7 +195,7 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
         open={popup.open}
       >
         <Dropdown.Trigger
-          aria-label={t("goBackHere")}
+          aria-label={choices[0] === TREE ? t("openTree") : t("goBackHere")}
           className={styles.button}
         >
           <CallSplitIcon />
