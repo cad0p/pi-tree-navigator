@@ -62,6 +62,7 @@ export const messages = navigateTreePlugin.messages({
     goBackHere: "Go back here",
     goBackSummary: "Go back with a summary",
     goBackMine: "With a summary, my instructions",
+    openTree: "Open the session tree",
     goBack: "Go back",
     failedUnknown: "Could not go back: try again from the tree.",
   },
