@@ -24,7 +24,7 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/durable" "$stage/extensions/navigate-tree"
 cd "$root"
 cp pc.json plugin.json *.module.css README.md CHANGELOG.md LICENSE "$stage/"
-cp plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx export.tsx folds.ts fork-ask.ts pane.tsx rights.ts server.ts turn-action.tsx web.tsx worker.ts "$stage/"
+cp plugin.ts remote.ts messages.ts contract.web.ts composer.ts double-escape.tsx export.tsx folds.ts fork-ask.ts pane.tsx place.ts rights.ts server.ts turn-action.tsx web.tsx worker.ts "$stage/"
 cp durable/*.ts "$stage/durable/"
 rm -f "$stage"/durable/*.test.ts "$stage/durable/test-types.ts"
 # Some packages inside are CommonJS and ask for node's modules with require().

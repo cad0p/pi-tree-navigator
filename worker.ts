@@ -380,6 +380,9 @@ export default defineFacet((host) => {
             skipPrompt: skipPrompt === true,
           };
         },
+        place: async ({ conversation }, ctx) => ({
+          here: await (await chatOf(conversation, ctx)).place(),
+        }),
         text: async ({ conversation, id }, ctx) =>
           (await (await chatOf(conversation, ctx)).textOf(id)) ?? null,
         exportPage: async (): Promise<PageAnswer> => ({

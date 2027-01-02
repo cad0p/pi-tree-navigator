@@ -23,10 +23,11 @@ import {
   useMessages,
   usePopup,
 } from "@earendil-works/pi-roam/v1/web";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { giveBack } from "./composer.ts";
 import type { MoveAnswer } from "./durable/chat.ts";
 import { messages } from "./messages.ts";
+import { useStanding } from "./place.ts";
 import { TreeRemote } from "./remote.ts";
 import styles from "./turn-action.module.css";
 
@@ -51,15 +52,39 @@ export interface TurnEndPlace {
  */
 export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
   const { t } = useMessages(messages);
+  // Two holds: the rights (does this person move the chat, and may they read its place), and the
+  // worker's own counter, which is a read of its own. Asked together, a grant without `changes` would
+  // make the whole hold unavailable and take the button away from someone allowed to use it (a
+  // reader's finding: the button must be drawn as before, never missing).
   const hold = useHeld(TreeRemote, { session }, []);
+  const ticks = useHeld(TreeRemote, { session }, ["changes"]);
   const popup = usePopup();
   const [asking, setAsking] = useState(false);
   const [words, setWords] = useState("");
   const [note, setNote] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const held = hold.kind === "ready" ? hold.held : undefined;
   // Who may take the chat back is the tree's own tick, refused on the server for anybody else.
-  const mover = hold.kind === "ready" ? hold.held.can.stop : undefined;
+  const mover = held?.can.stop;
+  const reader = mover === undefined ? undefined : held?.can.read;
   const moving = useAction(mover);
+  const reading = useAction(reader);
+  const { overlap } = reading;
+  const read = useMemo(
+    () =>
+      reader === undefined
+        ? undefined
+        : () => overlap((ctx) => reader.place({ conversation }, ctx)),
+    [reader, overlap, conversation],
+  );
+  const changes = ticks.kind === "ready" ? ticks.held.data.changes : undefined;
+  const standing = useStanding(
+    session,
+    conversation,
+    String(entry),
+    changes,
+    read,
+  );
 
   const go = async (summarize: boolean, instructions?: string) => {
     // One move at a time: a second press while the first still runs would clear its own line and start beside it.
@@ -117,6 +142,12 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
   };
 
   if (mover === undefined) return null;
+  // No button on the foot the chat already stands at (the tree's own `here`): there is nothing newer
+  // below it to go back from (Pier, 2027-01-02 03:35Z). Only the newest foot can be that one, so the
+  // older feet are drawn at once and the newest is hidden until the shared read has judged it
+  // (place.ts); a read that keeps failing draws every button as before, because a missing control is
+  // the worse fault, and so does someone who may move the chat but not read it.
+  if (standing.hidden) return null;
   const items: { value: Choice; label: string }[] = [
     { value: HERE, label: t("goBackHere") },
     { value: SUMMARY, label: t("goBackSummary") },
