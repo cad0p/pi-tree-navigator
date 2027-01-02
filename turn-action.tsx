@@ -52,8 +52,12 @@ export interface TurnEndPlace {
  */
 export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
   const { t } = useMessages(messages);
-  // The place is one read per chat, keyed by the worker's own counter (place.ts).
-  const hold = useHeld(TreeRemote, { session }, ["changes"]);
+  // Two holds: the rights (does this person move the chat, and may they read its place), and the
+  // worker's own counter, which is a read of its own. Asked together, a grant without `changes` would
+  // make the whole hold unavailable and take the button away from someone allowed to use it (a
+  // reader's finding: the button must be drawn as before, never missing).
+  const hold = useHeld(TreeRemote, { session }, []);
+  const ticks = useHeld(TreeRemote, { session }, ["changes"]);
   const popup = usePopup();
   const [asking, setAsking] = useState(false);
   const [words, setWords] = useState("");
@@ -73,11 +77,12 @@ export function TurnAction({ session, conversation, entry }: TurnEndPlace) {
         : () => overlap((ctx) => reader.place({ conversation }, ctx)),
     [reader, overlap, conversation],
   );
+  const changes = ticks.kind === "ready" ? ticks.held.data.changes : undefined;
   const standing = useStanding(
     session,
     conversation,
     String(entry),
-    held?.data.changes,
+    changes,
     read,
   );
 

@@ -192,6 +192,15 @@ function leave(store: Store, entry: string): void {
 /** A foot wants the place for `changes`; the first ask starts the one read. */
 function want(store: Store, changes: number): void {
   store.wanted = changes;
+  // A tick no answer covers yet: the newest foot waits for this read, exactly as it does on first load,
+  // or a foot the chat has just moved to would draw its button for one round trip and then hide it
+  // (a reader's finding). The place the feet still know is the last answer's, and it keeps the foot
+  // standing there hidden meanwhile.
+  if (store.judged.size > 0 && changes !== store.readAt) {
+    store.judged = new Set();
+    store.judgedAt += 1;
+    notify(store);
+  }
   kick(store);
 }
 
