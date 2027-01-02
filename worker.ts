@@ -58,6 +58,7 @@ import { KINDS } from "./durable/mirror.ts";
 import { bindCore } from "./durable/pi.ts";
 import { roamAccounts } from "./durable/roam-accounts.ts";
 import { plainText, TREE_FILTERS, type TreeFilter } from "./durable/tree.ts";
+import { cacheTouch } from "./durable/warming.ts";
 import { navigateTreePlugin } from "./plugin.ts";
 import { type PageAnswer, TreeRemote } from "./remote.ts";
 import { MENTIONS_MAX, ReadersRights } from "./rights.ts";
@@ -286,6 +287,9 @@ export default defineFacet((host) => {
         harness: open,
         readEnv: (name) => process.env[name],
         processStartedAt: performance.timeOrigin,
+        // pc-cache-warming keeps the chat's prompt cache warm over a restart and
+        // records when it was last answered from it (warming.ts).
+        cacheTouchedAt: async (id) => cacheTouch(runtime.value.dir, id),
         accountOf: (provider) => accounts.accountOf(provider),
         aliases: () => aliasesOf(accounts.groups()),
         notify: (id, text, level) => {
