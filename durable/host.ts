@@ -4,11 +4,20 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import type { MoveAnswer } from "./chat.ts";
 import type { NativeDraft, NativeEntry, StoredInput } from "./mirror.ts";
+import type { CacheTouch } from "./warming.ts";
 
 /** A chat's model, and the provider name the person's settings know it by. */
 export interface ChatModel {
   readonly model: Model<Api>;
   readonly account: string;
+  /**
+   * The provider as the app's model reference names it. Pi Roam holds a provider's own id there (a
+   * thing's id, not the kind of API a reply is stamped with nor the name a person reads in Settings),
+   * and a request's model is that same key - so it is what a warming record of this chat's prompt
+   * cache has to equal (warming.ts, `cacheTouchedAt`). Undefined where an app names its models
+   * another way: no comparison then, and today's rule counts.
+   */
+  readonly refProvider?: string | undefined;
 }
 
 /** A move with a summary, as the person asked for it. */
@@ -90,6 +99,14 @@ export interface TreeHost {
    * `cacheExpired`). Without it each start counts as a restart.
    */
   readonly processStartedAt?: number | undefined;
+  /**
+   * When a request of this chat was last answered from its prompt cache, in an
+   * app whose warming goes on over a restart (pc-cache-warming writes it beside
+   * its kept request; see warming.ts). The stored idle rewind reads it to know
+   * whether the entry it waited for is still there, whatever the restarts did.
+   * An app without such a warming leaves this out: today's rule counts then.
+   */
+  cacheTouchedAt?(id: number): Promise<CacheTouch | undefined>;
   /** Provider account -> the provider it is an account of. */
   aliases?(): Readonly<Record<string, string>>;
   /**

@@ -88,6 +88,9 @@ export function modelOf(
     model && {
       model,
       account: host.accountOf?.(ref.provider) ?? model.provider,
+      // The key the reference holds: what a request's model carries, and so what the warming
+      // records. Pi Roam's is a provider thing's id, and an account switch moves it.
+      refProvider: ref.provider,
     }
   );
 }
@@ -158,6 +161,7 @@ export function createTreeHost(
     settings: () => app.settings(),
     readEnv: (name) => app.readEnv(name),
     processStartedAt: app.processStartedAt,
+    cacheTouchedAt: async (id) => app.cacheTouchedAt?.(id),
     aliases: () => app.aliases?.() ?? {},
     said: (input, content) => app.said?.(input, content),
     isPersonInput,

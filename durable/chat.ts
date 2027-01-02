@@ -87,6 +87,7 @@ import {
   type TreeView,
   treeView,
 } from "./tree.ts";
+import type { CacheTouch } from "./warming.ts";
 
 /** pi's functions a chat needs besides the core's own. */
 export interface ChatKit extends MirrorKit {
@@ -279,8 +280,17 @@ const ALIAS_MAP_REQUEST_EVENT = "pi-fallback-provider:aliases:request";
 
 /**
  * Whether the prompt cache is gone when a stored idle timer is taken up again.
- * Its refreshes end with the process that sent the last request. A plugin
- * update starts this code anew in the same process: they go on then.
+ *
+ * WHEN THE WARMING SAYS, IT DECIDES (`touchedAt`). A cache kept warm across a
+ * restart is refreshed by another plugin, in another process or beside this one,
+ * so neither how late this wake is nor when this process started says anything
+ * about the entry: the age of its last touch does. A wake whose due moment fell
+ * inside the downtime is then taken up as any other, because the entry it was
+ * waiting for is still there.
+ *
+ * OTHERWISE, TODAY'S RULE. The refreshes end with the process that sent the last
+ * request; a plugin update starts this code anew in the same process, so they go
+ * on then; and a wake more than a minute late finds the entry gone.
  */
 export function cacheExpired(at: {
   readonly now: number;
@@ -288,7 +298,16 @@ export function cacheExpired(at: {
   readonly repliedAt: number;
   readonly lifetimeMs: number;
   readonly processStartedAt: number | undefined;
+  /**
+   * When a request of the chat was last answered from that cache (ms), from an
+   * app whose warming goes on over a restart (host.ts `cacheTouchedAt`,
+   * warming.ts); undefined when no such warming is known.
+   */
+  readonly touchedAt?: number | undefined;
 }): boolean {
+  if (at.touchedAt !== undefined) {
+    return at.now - at.touchedAt > at.lifetimeMs;
+  }
   if (at.now - at.due > LATE_MS) return true;
   const { processStartedAt: started } = at;
   if (started !== undefined && started <= at.repliedAt) return false;
@@ -354,6 +373,8 @@ export class Chat {
   #model: Model<Api> | undefined;
   /** The person's name for the model's provider. */
   #account: string | undefined;
+  /** The provider as the model reference names it: Pi Roam's provider thing's id. */
+  #refProvider: string | undefined;
   #signal: AbortSignal | undefined;
   #subagent = false;
   /** The provider name in the replies, by the name the app lists it under. */
@@ -531,6 +552,7 @@ export class Chat {
       this.#account === now.account && this.#model?.provider === provider;
     this.#model = { ...now.model, provider };
     this.#account = now.account;
+    this.#refProvider = now.refProvider;
     if (!same) this.#sendAliases();
   }
 
@@ -672,21 +694,70 @@ export class Chat {
       if (!last) return undefined;
       const { reply, model, wait, due } = last;
       if (due > now) return due;
+      const record = await this.#cacheTouch();
+      // Another provider's or model's entry is not the one this wake would send.
+      const touch =
+        record !== undefined && this.#names(record, model) ? record : undefined;
       const cold = cacheExpired({
         now,
         due,
         repliedAt: reply.timestamp,
-        lifetimeMs: (this.#kit.promptCacheLifetime(model) ?? wait) * MINUTE_MS,
+        // The entry's own life, when the warming that touched it says it: a
+        // long retention outlives what the model alone answers.
+        lifetimeMs:
+          touch?.ttlMs ??
+          (this.#kit.promptCacheLifetime(model) ?? wait) * MINUTE_MS,
         processStartedAt: this.#host.processStartedAt,
+        touchedAt: touch?.at,
       });
       this.#resumed = {
         cold: cold
-          ? `navigate_tree: no rewind after ${formatIdleMinutes(wait)} idle: a restart stopped the prompt cache's refreshes, so it has expired`
+          ? `navigate_tree: no rewind after ${formatIdleMinutes(wait)} idle: ${
+              touch === undefined
+                ? "a restart stopped the prompt cache's refreshes, so it has expired"
+                : "the prompt cache has not been refreshed since, so it has expired"
+            }`
           : undefined,
       };
       await this.#emit("agent_settled", { aborted: false });
       return undefined;
     });
+  }
+
+  /**
+   * When this chat's prompt cache was last answered from, when the app keeps it
+   * warm over a restart (warming.ts). A failure is an unknown fact, never a cold
+   * one.
+   */
+  async #cacheTouch(): Promise<CacheTouch | undefined> {
+    try {
+      return await this.#host.cacheTouchedAt?.(this.id);
+    } catch (error) {
+      this.#host.log(
+        `navigate_tree: the last warm touch of chat ${this.id}'s prompt cache is unknown: ${String(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether a warming record is of this chat's own model, compared on the one
+   * key both sides really keep: the provider as the model reference names it.
+   *
+   * NOT the other names Pi Roam has for a provider - the kind of API a reply is
+   * stamped with (`model.provider`), or the account a person reads in Settings
+   * (`#account`). Pi Roam keys a request's model by the provider's own id (a
+   * thing's id, roam-accounts.ts), and the reference holds that same id; the
+   * names are not it, which is why a record compared against them was never
+   * taken. Nor would they be safe: two accounts of one provider are two
+   * providers there, and a prompt cache belongs to one account, so an account
+   * that changed between the reply and the wake must read as no touch.
+   */
+  #names(record: CacheTouch, model: Model<Api>): boolean {
+    if (record.model !== model.id) return false;
+    return (
+      this.#refProvider !== undefined && record.provider === this.#refProvider
+    );
   }
 
   /** The idle rewind's moment counted from the last reply, for a process that didn't see it come. */

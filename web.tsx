@@ -16,7 +16,13 @@ import {
   sidePart,
   toolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
-import { type ReactNode, useState } from "react";
+import {
+  Component,
+  type ReactNode,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { FieldPart } from "./composer.ts";
 import { TreePaneToken } from "./contract.web.ts";
 import { ForkFrom, OpenTree, TreeCommands } from "./double-escape.tsx";
@@ -49,11 +55,94 @@ const KINDS = [
 
 /** The data of durable/lines.ts. */
 interface LineData {
-  readonly line?: {
-    readonly text: string;
-    readonly level: string;
-    readonly more?: string;
+  readonly line?: DrawnLine;
+  /** pi's own entry, as dataOf() keeps it beside the line: `customType` is the name the line was written under. */
+  readonly pi?: { readonly customType?: unknown };
+}
+
+/** A line's data as pi-tree-navigator stores it (durable/lines.ts). */
+interface DrawnLine {
+  readonly text: string;
+  readonly level: string;
+  readonly more?: string;
+}
+
+/** One plugin's way of drawing its own lines (pc-napkin's drawing-door.ts: the same shape, the same symbol). */
+interface Drawing {
+  draw(line: DrawnLine): ReactNode;
+  mine?(text: string): boolean;
+}
+
+/** The page's one door: the drawings by name, this page's listeners, and the version they are told about. */
+interface DrawingDoor {
+  readonly drawings: ReadonlyMap<string, Drawing>;
+  readonly listeners: Set<() => void>;
+  version: number;
+}
+
+/**
+ * A LINE MAY HAVE ITS OWN DRAWING (Pier, 2027-01-02). Every line here is drawn the same way — its first line
+ * folded, the rest as Markdown — but a plugin whose line says something else (pc-napkin's vault text, kept for it
+ * after a jump back) asks to be drawn by that plugin instead, by the NAME its worker gave the line. The map and its
+ * listeners live on the page, and BOTH SIDES BUILD THE SAME LITTLE OBJECT: pc-napkin's drawing-door.ts has a copy of
+ * this shape under the same Symbol.for, because no plugin may import another — Pi Roam builds each facet alone, in no
+ * order it promises. Whoever loads first makes the door, the other finds it, and a plugin that brings its drawing
+ * while this page is open tells every listener, so a line drawn before it is drawn again rather than left with the
+ * fallback for good.
+ */
+const DRAWINGS = Symbol.for("pi-tree-navigator.drawings");
+
+function drawingDoor(): DrawingDoor {
+  const page = globalThis as unknown as Record<symbol, DrawingDoor | undefined>;
+  const made = page[DRAWINGS];
+  if (made !== undefined) return made;
+  const door: DrawingDoor = {
+    drawings: new Map(),
+    listeners: new Set(),
+    version: 0,
   };
+  page[DRAWINGS] = door;
+  return door;
+}
+
+/** The drawings there are now; the page draws its lines again when one arrives. */
+function useDrawings(): ReadonlyMap<string, Drawing> {
+  const version = useSyncExternalStore(
+    (told) => {
+      const door = drawingDoor();
+      door.listeners.add(told);
+      return () => void door.listeners.delete(told);
+    },
+    () => drawingDoor().version,
+  );
+  return useMemo(() => drawingDoor().drawings, [version]);
+}
+
+/** The drawing a line gets: the one made under its name, else the first that says the text is its own. */
+function drawingOf(
+  drawings: ReadonlyMap<string, Drawing>,
+  name: unknown,
+  whole: string,
+): Drawing | undefined {
+  if (typeof name === "string") {
+    const named = drawings.get(name);
+    if (named !== undefined) return named;
+  }
+  for (const each of drawings.values())
+    if (each.mine?.(whole) === true) return each;
+  return undefined;
+}
+
+/**
+ * A line's text as the fold shows it: the line's own label is the first line, so a body that starts with it says
+ * nothing twice (Pier read "From the vault as it is now, in place of any older version above:" under the same words).
+ */
+function bodyOf(line: DrawnLine): string | undefined {
+  if (line.more === undefined) return undefined;
+  const cut = line.more.indexOf("\n");
+  if (cut < 0 || line.more.slice(0, cut).trim() !== line.text.trim())
+    return line.more;
+  return line.more.slice(cut + 1).replace(/^\s*\n/, "");
 }
 
 /** An entry with nothing for a person: its row goes too, padding included. */
@@ -62,22 +151,89 @@ function None() {
 }
 
 function Line({ entry }: EntryRendererProps<never>) {
-  const line = (entry.data as LineData | undefined)?.line;
+  const data = entry.data as LineData | undefined;
+  const line = data?.line;
+  const drawings = useDrawings();
   if (!line) return <None />;
+  // A line of a plugin that draws its own: its look, whole (its own fold included), and this page's not at all.
+  // WHICH DRAWING IT IS, AND THE DRAWING ITSELF, ARE BOTH INSIDE THE WALL (Drawn): asking a plugin's drawing
+  // whether a text is its own runs its code (Drawing.mine), and code that throws must cost this line its look, never
+  // the transcript.
+  return (
+    <DrawingKept
+      key={line.more ?? line.text}
+      fallback={<FoldLine line={line} />}
+    >
+      <Drawn
+        drawings={drawings}
+        name={data?.pi?.customType}
+        fallback={<FoldLine line={line} />}
+        line={line}
+      />
+    </DrawingKept>
+  );
+}
+
+/** A line's own look, for one this page draws itself or a plugin's drawing that cannot: its first line folded. */
+function FoldLine({ line }: { readonly line: DrawnLine }) {
   if (line.more === undefined)
     return (
       <p className={styles.line} data-level={line.level}>
         {line.text}
       </p>
     );
+  const body = bodyOf(line);
   return (
     <details className={styles.line} data-level={line.level}>
       <summary>{line.text}</summary>
-      <div className={styles.more}>
-        <Markdown text={line.more} />
-      </div>
+      {body === undefined || body === "" ? null : (
+        <div className={styles.more}>
+          <Markdown text={body} />
+        </div>
+      )}
     </details>
   );
+}
+
+/**
+ * The drawing this line gets — looked up, then made — inside its own wall (below), so a throw is that line's and no
+ * other's: both the lookup (`mine`, a plugin's code) and the drawing are the plugin's.
+ */
+function Drawn(props: {
+  readonly drawings: ReadonlyMap<string, Drawing>;
+  readonly name: unknown;
+  readonly line: DrawnLine;
+  readonly fallback: ReactNode;
+}) {
+  const drawing = drawingOf(
+    props.drawings,
+    props.name,
+    props.line.more ?? props.line.text,
+  );
+  if (drawing === undefined) return props.fallback;
+  const drawn = drawing.draw(props.line);
+  return drawn === undefined ? props.fallback : drawn;
+}
+
+/**
+ * WHATEVER A PLUGIN'S DRAWING DOES, THE CHAT STANDS: a drawing that throws — a plugin whose code changed under an open
+ * page, a page that cannot find it any more — shows this line's own look in its place, never a blank row and never the
+ * transcript's end. This covers the lookup as well as the drawing (Drawn): `mine` is the plugin's code too. The `key`
+ * above is the line's text, so a drawing that arrives later is tried afresh.
+ */
+class DrawingKept extends Component<
+  { readonly fallback: ReactNode; readonly children: ReactNode },
+  { readonly failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
 }
 
 /** The jump itself, drawn as Pi Roam's own "Context compacted": a press shows the summary. */

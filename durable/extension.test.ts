@@ -136,6 +136,16 @@ function kept(storage: Storage): Storage {
   });
 }
 
+/**
+ * The provider as Pi Roam names it: a session's model reference holds the provider thing's own id,
+ * and a request's model is keyed by it too (roam-accounts.ts, pi-fallback-provider's providers.ts).
+ * Nothing here spells a provider the way an account or a kind of provider is spelled.
+ */
+const PROVIDER = "0f1d6f0a-2f1b-5d3c-9e77-3a5b6c7d8e9f";
+
+/** What that provider is called where a person reads it: the account. */
+const ACCOUNT = "an-account";
+
 interface Options {
   files?: Record<string, unknown>;
   storage?: Storage;
@@ -144,8 +154,21 @@ interface Options {
   updates?: boolean;
   /** What another plugin says after a rewind; only with `updates`. */
   rewound?: HarnessHost["rewound"];
-  /** The app lists the model under this provider, as Pi Roam does; replies say "faux". */
-  listedAs?: string;
+  /**
+   * The account the app lists the model under, as Pi Roam does (its reference names the provider's
+   * own id, the composed model names the account, a reply names the kind); undefined: no account,
+   * the model keeps the provider's own name. Replies say "faux".
+   */
+  account?: string;
+  /** When the app's process started: the restart an idle wake is taken up after. */
+  startedAt?: number;
+  /** The prompt cache's last warm touch, in an app whose warming goes on over a restart: this chat's model unless said. */
+  touch?: {
+    readonly at: number;
+    readonly ttlMs?: number;
+    readonly provider?: string;
+    readonly model?: string;
+  };
 }
 
 async function open({
@@ -154,7 +177,9 @@ async function open({
   extension = true,
   updates = false,
   rewound,
-  listedAs,
+  account,
+  startedAt,
+  touch,
 }: Options = {}) {
   const piDir = mkdtempSync(join(tmpdir(), "tree-"));
   cleanups.push(() => rmSync(piDir, { recursive: true, force: true }));
@@ -178,15 +203,33 @@ async function open({
   const models = createModels();
   const { provider } = faux;
   models.setProvider(
-    listedAs === undefined
+    account === undefined
       ? provider
       : {
           ...provider,
-          id: listedAs,
+          id: account,
           getModels: () =>
-            provider.getModels().map((m) => ({ ...m, provider: listedAs })),
+            provider.getModels().map((m) => ({ ...m, provider: account })),
         },
   );
+  // PI ROAM'S OWN NAMES, and its own adapter between them: a session's model reference holds the
+  // provider's id (a thing's id, roam-accounts.ts) while the models are registered under the account
+  // a person reads, so the app resolves one to the other on every lookup. The test resolves them the
+  // same way and invents no third name.
+  const modelsOf = new Proxy(models, {
+    get(target, name) {
+      const value = Reflect.get(target, name, target) as unknown;
+      if (typeof value !== "function") return value;
+      if (name === "getModel" || name === "getModelOfType")
+        return (id: string, ...rest: unknown[]) =>
+          (value as (...args: unknown[]) => unknown).call(
+            target,
+            id === PROVIDER ? (account ?? provider.id) : id,
+            ...rest,
+          );
+      return (value as (...args: unknown[]) => unknown).bind(target);
+    },
+  }) as typeof models;
   const requests: Message[][] = [];
   const script = (...steps: FauxResponseStep[]) => {
     faux.appendResponses(
@@ -212,8 +255,27 @@ async function open({
         context,
         harness: () => harness,
         readEnv: () => undefined,
+        ...(account === undefined
+          ? {}
+          : {
+              accountOf: (id: string) =>
+                id === PROVIDER ? account : undefined,
+            }),
         notify: (_id, text) => notices.push(text),
         log: (text) => logs.push(text),
+        ...(startedAt === undefined ? {} : { processStartedAt: startedAt }),
+        ...(touch === undefined
+          ? {}
+          : {
+              cacheTouchedAt: async () => ({
+                // What pc-cache-warming writes: the provider as the request's model names it, which
+                // is the reference's own key.
+                provider: PROVIDER,
+                model: faux.getModel().id,
+                ttlMs: 5 * 60_000,
+                ...touch,
+              }),
+            }),
         rewound,
       },
       bindCore({ agentDir: piDir, settings }),
@@ -235,7 +297,7 @@ async function open({
   const opened = await Harness.open(
     storage ?? new MemoryStorage(),
     {
-      models,
+      models: modelsOf,
       registry,
       settings: { compaction: { enabled: false, keepRecentTokens: 1 } },
     },
@@ -251,9 +313,9 @@ async function open({
   cleanups.push(close);
   const model = faux.getModel();
   const root = await harness.root(context, {
-    agent: {
-      model: { provider: listedAs ?? model.provider, modelId: model.id },
-    },
+    // The reference names the provider's own id, as Pi Roam's does, whatever the composed model's
+    // provider says.
+    agent: { model: { provider: PROVIDER, modelId: model.id } },
   });
   const background = (input: { steps: number[] }): Promise<TaskId<null>> =>
     opened.commit(
@@ -465,12 +527,12 @@ describe("the extension on pi-durable", () => {
     assert.deepEqual(requests.at(-1)?.slice(0, at), requests[1]?.slice(0, at));
   });
 
-  for (const listedAs of [undefined, "an-account"]) {
-    const under = listedAs ? ", listed under an account" : "";
+  for (const account of [undefined, ACCOUNT]) {
+    const under = account ? ", listed under an account" : "";
     it(`rewinds by itself when the context is too long${under}`, async () => {
       const { root, script, requests, logs } = await open({
         files: { "tree-navigator.json": { rewindHintReserveTokens: 20_000 } },
-        listedAs,
+        account,
       });
       await work({ root, script });
       script(
@@ -583,6 +645,200 @@ describe("the extension on pi-durable", () => {
     assert.match(second.notices[0] ?? "", /no rewind after 3s idle/);
   });
 
+  /**
+   * A later process takes up the stored idle wake of `closedWhileIdle`: how long
+   * ago the reply was, and — when the app keeps a chat's cache warm over a
+   * restart — when its entry was last answered from and how long it lives.
+   */
+  async function restarted({
+    replyAgo,
+    startedAgo,
+    touchAgo,
+    ttlMs = 5 * 60_000,
+    touchProvider,
+    touchModel,
+  }: {
+    replyAgo: number;
+    startedAgo?: number;
+    touchAgo?: number;
+    ttlMs?: number;
+    touchProvider?: string;
+    touchModel?: string;
+  }) {
+    const { storage, files } = await closedWhileIdle(Date.now() - replyAgo);
+    return {
+      storage,
+      files,
+      chat: await open({
+        storage,
+        files,
+        updates: true,
+        ...(startedAgo === undefined
+          ? {}
+          : { startedAt: Date.now() - startedAgo }),
+        ...(touchAgo === undefined
+          ? {}
+          : {
+              touch: {
+                at: Date.now() - touchAgo,
+                ttlMs,
+                ...(touchProvider === undefined
+                  ? {}
+                  : { provider: touchProvider }),
+                ...(touchModel === undefined ? {} : { model: touchModel }),
+              },
+            }),
+      }),
+    };
+  }
+
+  /** The rewind the taken-up wake starts: its call, its summary, and the turn after it. */
+  function scriptRewind(chat: Opened) {
+    chat.script(
+      rewind("work-start"),
+      fauxAssistantMessage(SUMMARY),
+      fauxAssistantMessage("waiting for you"),
+    );
+  }
+
+  async function rewound(chat: Opened) {
+    scriptRewind(chat);
+    await until(() => chat.faux.getPendingResponseCount() === 0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(chat.logs, []);
+    assert.equal(chat.requests.length, 3);
+    assert.ok(!textOf(chat.requests.at(-1) ?? []).includes("filler"));
+  }
+
+  async function left(chat: Opened) {
+    await until(() => chat.notices.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.deepEqual(chat.logs, []);
+    assert.equal(chat.requests.length, 0);
+    assert.match(chat.notices[0] ?? "", /no rewind after 3s idle/);
+  }
+
+  // (a) Away over the wake and back long before it: the touch says the entry is
+  // alive, so the wake is taken up although this process started long after the
+  // reply — the case the process clock got wrong.
+  it("takes up a wake whose due moment fell inside a restart", async () => {
+    const { chat } = await restarted({
+      replyAgo: 30 * 60_000,
+      startedAgo: 19 * 60_000,
+      touchAgo: 30_000,
+    });
+    await rewound(chat);
+  });
+
+  // (b) Back a minute after the wake was due, the entry refreshed just before the
+  // restart: a minute of lateness is not the cache's death.
+  it("takes up a wake a minute late its cache outlived", async () => {
+    const { chat } = await restarted({
+      replyAgo: 31 * 60_000,
+      startedAgo: 0,
+      touchAgo: 3.5 * 60_000,
+    });
+    await rewound(chat);
+  });
+
+  // (c) Seven minutes away on a five-minute entry: nothing refreshed it since, so
+  // the wake would pay for the whole prompt instead of saving it.
+  it("skips a wake whose cache died in the restart", async () => {
+    const { chat } = await restarted({
+      replyAgo: 32 * 60_000,
+      startedAgo: 0,
+      touchAgo: 7 * 60_000,
+    });
+    await left(chat);
+  });
+
+  // (d) Two restarts: the one in between comes and goes before the wake is due,
+  // so its stored task sleeps on, and the touch the last one left is the one read.
+  it("reads the touch a second restart left", async () => {
+    const { storage, files, chat } = await restarted({
+      replyAgo: 21 * 60_000,
+      startedAgo: 10 * 60_000,
+      touchAgo: 11 * 60_000,
+    });
+    await chat.close();
+    const again = await open({
+      storage,
+      files,
+      updates: true,
+      startedAt: Date.now() - 60_000,
+      touch: { at: Date.now() - 30_000, ttlMs: 5 * 60_000 },
+    });
+    await rewound(again);
+  });
+
+  // (g) The record names another provider's or another model's entry, or a name
+  // that provider is known by but is not the entry's key: that is not the cache
+  // this wake would send, so today's rule counts and it is cold. The account and
+  // the kind are the two names the first draft compared against, and a record
+  // naming either was taken - which no record the warming writes ever was.
+  it("ignores a warming record of another provider", async () => {
+    const { chat } = await restarted({
+      replyAgo: 30 * 60_000,
+      startedAgo: 19 * 60_000,
+      touchAgo: 30_000,
+      touchProvider: "another-provider",
+    });
+    await left(chat);
+  });
+
+  it("ignores a warming record of another model", async () => {
+    const { chat } = await restarted({
+      replyAgo: 30 * 60_000,
+      startedAgo: 19 * 60_000,
+      touchAgo: 30_000,
+      touchModel: "another-model",
+    });
+    await left(chat);
+  });
+
+  // The names a provider has BESIDES the one its model reference holds are not
+  // the entry's key, and a record naming one is no touch: the account a person
+  // reads (two accounts of one provider are two providers in Pi Roam, and a
+  // cache belongs to one) and the kind of provider a reply carries.
+  it("ignores a warming record naming the account instead of the provider", async () => {
+    const { chat } = await restarted({
+      replyAgo: 30 * 60_000,
+      startedAgo: 19 * 60_000,
+      touchAgo: 30_000,
+      touchProvider: ACCOUNT,
+    });
+    await left(chat);
+  });
+
+  it("ignores a warming record naming the kind of provider", async () => {
+    const { chat } = await restarted({
+      replyAgo: 30 * 60_000,
+      startedAgo: 19 * 60_000,
+      touchAgo: 30_000,
+      touchProvider: "faux",
+    });
+    await left(chat);
+  });
+
+  // (e) An update that replaces this code in a process that goes on: its refreshes
+  // never stopped, and the wake goes out as it always did.
+  it("takes up the wake after a plugin update in the same process", async () => {
+    const { chat } = await restarted({
+      replyAgo: 2_000,
+      startedAgo: 45 * 60_000,
+    });
+    await rewound(chat);
+  });
+
+  // (f) No warming across the restart: today's rule, and it is cold.
+  it("skips the wake when no warming outlived the restart", async () => {
+    const { chat } = await restarted({
+      replyAgo: 30 * 60_000,
+      startedAgo: 19 * 60_000,
+    });
+    await left(chat);
+  });
+
   it("knows a plugin update from a restart", () => {
     const minute = 60_000;
     const facts = { now: 30 * minute, due: 30 * minute, repliedAt: 0 };
@@ -594,6 +850,69 @@ describe("the extension on pi-durable", () => {
     assert.equal(cold(-10 * minute), false);
     assert.equal(cold(-10 * minute, { now: 32 * minute }), true);
     assert.equal(cold(undefined, { lifetimeMs: 60 * minute }), false);
+  });
+
+  /**
+   * The warm touch of a cache kept warm over a restart decides, and the process
+   * clock does not: a wake whose due moment fell inside the downtime is taken up
+   * when the entry is still alive, however long ago this process started. Without
+   * a touch, the rule from before counts.
+   */
+  it("decides a wake after a restart by the cache's last warm touch", () => {
+    const minute = 60_000;
+    // Reply at 0, wake due at 30, an entry of five minutes.
+    const facts = { now: 30 * minute, due: 30 * minute, repliedAt: 0 };
+    const lifetimeMs = 5 * minute;
+    const cold = (more = {}) =>
+      cacheExpired({
+        ...facts,
+        lifetimeMs,
+        processStartedAt: -10 * minute,
+        ...more,
+      });
+    // (a) Restart at minute 10, back at 11, a refresh at 29.5: the restart says
+    // nothing, the touch does, and the wake goes out.
+    assert.equal(
+      cold({ processStartedAt: 11 * minute, touchedAt: 29.5 * minute }),
+      false,
+    );
+    // (b) Back at 31 with the last touch at 27.5: one minute late, still warm.
+    assert.equal(
+      cold({
+        now: 31 * minute,
+        processStartedAt: 31 * minute,
+        touchedAt: 27.5 * minute,
+      }),
+      false,
+    );
+    // (c) Gone seven minutes on a five-minute entry: the last touch is older
+    // than the entry's life, so nothing refreshes it any more.
+    assert.equal(
+      cold({
+        now: 32 * minute,
+        processStartedAt: 32 * minute,
+        touchedAt: 25 * minute,
+      }),
+      true,
+    );
+    // (d) Two restarts, the touch written after the second.
+    assert.equal(
+      cold({ processStartedAt: 21 * minute, touchedAt: 29.5 * minute }),
+      false,
+    );
+    // (e) A plugin update in the same process: as before, and the touch agrees.
+    assert.equal(cold({ processStartedAt: -10 * minute }), false);
+    assert.equal(
+      cold({ processStartedAt: -10 * minute, touchedAt: 29.5 * minute }),
+      false,
+    );
+    // (f) Warming switched off, a dated restart: today's rule, and it is cold.
+    assert.equal(cold({ processStartedAt: 11 * minute }), true);
+    // A late wake with no touch is still cold, a minute past its due.
+    assert.equal(
+      cold({ now: 32 * minute, processStartedAt: -10 * minute }),
+      true,
+    );
   });
 
   it("stops its idle timer when an update replaces it", async () => {
