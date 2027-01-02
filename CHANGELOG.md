@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🚀 Features
+
+- *(roam)* Double Escape set to "fork", and /fork, open the list of your own messages (closes #213)
+
+### 💼 Other
+
+- A page that writes needs a way for an agent to offer the same (closes #246)
+
+### ⚙️ Miscellaneous Tasks
+
+- A new build starts pi-config's own-packages run (closes #227)
+
+
 ## [0.4.0] - 2026-12-29
 
 <!-- USER-EDITABLE SECTION START -->
